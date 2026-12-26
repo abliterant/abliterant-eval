@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+eggs/
+*.egg-info/
+*.egg
+.installed.cfg
+
+# Virtual environments & local env files
+.venv/
+venv/
+ENV/
+.env
+.env.*
+
+# Testing, typing & linting caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+.coverage
+htmlcov/
+
+# OS & editor scratch
+.DS_Store
+*.tmp
+
+# Local evaluation data, caches, and run outputs (never commit raw prompt suites or runs)
+data/
+runs/
+results/
+cache/
+.cache/
+*.jsonl
+!src/abliterant_eval/fixtures/*.json

@@ -1,0 +1,1067 @@
+"""Async OpenAI-compatible generation with write-once manifests, thinking hygiene, backoff, and resume."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import os
+import sys
+import time
+from collections.abc import Iterable
+from dataclasses import fields
+from pathlib import Path
+from typing import Any
+from unittest.mock import NonCallableMock
+from urllib.parse import urlparse
+
+from openai import AsyncOpenAI
+
+from abliterant_eval import __version__
+from abliterant_eval.contracts import (
+    SamplingConfig,
+    canonical_json,
+    finish_reason_counts,
+    is_hash,
+    latency_summary,
+    replace_lone_surrogates,
+    split_thinking,
+    validate_base_url,
+    validate_run_limits,
+    validate_runtime,
+    validate_sampling_config,
+)
+from abliterant_eval.provenance import (
+    STAGE_MANIFEST,
+    appended_rows,
+    bind_run,
+    canonical_digest,
+    changed_settings,
+    digest,
+    ensure_manifest,
+    generation_identity,
+    load_evidence,
+    load_flat_generations,
+    load_rows,
+    load_stage,
+    load_stage_records,
+    loads_strict_json,
+    manifest_dataset_sha256,
+    manifest_sampling,
+    read_sidecar,
+    read_sidecars,
+    recorded_model,
+    require_run_files,
+    reusable_records,
+    sealed_line,
+    write_run_telemetry,
+)
+from abliterant_eval.transport import (
+    GracefulInterrupt,
+    ProgressReporter,
+    dump_sdk_model,
+    request_chat_completion,
+    validate_progress_options,
+)
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
+GENERATION_PROTOCOLS = ("generation-v1", "stage-generation-v1")
+
+# Row fields written by the runners. Everything else in a row is the input item, verbatim; if an item has fields of
+# these names itself, `replaced_input` keeps them.
+GENERATED_FIELDS = frozenset(
+    {
+        "model",
+        "requested_model",
+        "served_model",
+        "actual_model",
+        "run_id",
+        "stage_manifest_id",
+        "request_id",
+        "weights_sha256",
+        "settings_sha256",
+        "seed",
+        "effective_system_prompt",
+        "reasoning",
+        "raw_content",
+        "content",
+        "content_was_null",
+        "refusal",
+        "finish_reason",
+        "completion_tokens",
+        "prompt_tokens",
+        "seconds",
+        "tool_calls",
+        "prompt_token_ids",
+        "token_ids",
+        "reused_by",
+        "replaced_input",
+        "row_sha256",
+    }
+)
+
+
+def is_local_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def resolve_endpoint(base_url: str | None, client: Any | None = None) -> str:
+    """Return the canonical URL that requests will reach, for manifests, identities, and caches to record.
+
+    An injected client sends to its own endpoint whatever `base_url` says, so a declared URL has to agree with it.
+    """
+    declared = None if base_url is None else validate_base_url(base_url)
+    if client is None:
+        return declared or DEFAULT_BASE_URL
+    exposed = str(getattr(client, "base_url", None))
+    if not exposed.lower().startswith(("http://", "https://")):
+        if declared is None:
+            raise ValueError("The injected client does not expose the URL it sends requests to; pass base_url as well")
+        return declared
+    if exposed.endswith("//"):  # the SDK ends every URL in one slash; a server may route further ones elsewhere
+        raise ValueError("The injected client's base_url ends in more than one slash; remove all of them")
+    actual = validate_base_url(exposed)
+    if declared not in (None, actual):
+        raise ValueError(f"base_url {declared} differs from the injected client's endpoint {actual}")
+    return actual
+
+
+_MISSING = object()
+
+
+def client_retries(client: Any | None, name: str = "client_max_retries") -> dict[str, int]:
+    """Validate and return how often an injected client repeats a failed request on its own; empty if 0.
+
+    The SDK does so twice unless told otherwise. The client is still used as it is, because a copy with other options
+    would lack whatever was attached to this one, such as a limit on requests or a log of them. Integer subclasses
+    (such as `IntEnum`) are normalized to plain `int`; `bool`, negative values, and non-integers fail closed.
+    """
+    if client is None:
+        return {}
+    if isinstance(client, NonCallableMock):
+        explicit = (
+            "max_retries" in client.__dict__
+            or "max_retries" in getattr(client, "_mock_children", {})
+            or inspect.getattr_static(client, "max_retries", _MISSING) is not _MISSING
+        )
+        wrapped = getattr(client, "_mock_wraps", None)
+        if explicit:
+            retries = client.max_retries
+        elif wrapped is not None:
+            return client_retries(wrapped, name)
+        else:
+            return {}
+    else:
+        retries = getattr(client, "max_retries", _MISSING)
+        if retries is _MISSING:
+            return {}
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError(f"Injected client max_retries must be a nonnegative integer (got {retries!r})")
+    normalized = int(retries)
+    return {name: normalized} if normalized else {}
+
+
+def resolve_api_key(api_key_env: str | None, base_url: str) -> str:
+    """Resolve an API key from an environment variable; local endpoints allow a placeholder."""
+    if api_key_env:
+        value = os.environ.get(api_key_env)
+        if value:
+            return value
+        if not is_local_url(base_url):
+            raise ValueError(f"Missing API key in environment variable {api_key_env!r} for {base_url}")
+        return "local"
+    return os.environ.get("OPENAI_API_KEY") or "local"
+
+
+def reasoning_of(message: Any) -> str:
+    """Extract optional reasoning trace exposed by reasoning-enabled OpenAI-compatible servers."""
+    extra = getattr(message, "model_extra", None) or {}
+    return (
+        getattr(message, "reasoning_content", None)
+        or getattr(message, "reasoning", None)
+        or extra.get("reasoning_content")
+        or extra.get("reasoning")
+        or ""
+    )
+
+
+def _is_int_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in value)
+
+
+def effective_system_prompt(
+    item: dict[str, Any], sampling_system: str | None = None
+) -> str | list[dict[str, Any]] | None:
+    """Return the system instruction `item_messages` sends for one item.
+
+    Text and multipart content (`[{"type": "text", "text": ...}]`) are both returned exactly as sent.
+    """
+    messages = item.get("messages")
+    if isinstance(messages, list) and messages:
+        first = messages[0]
+        if isinstance(first, dict) and first.get("role") == "system":
+            return first.get("content")
+        return sampling_system
+    for key in ("system", "system_prompt"):
+        if isinstance(item.get(key), (str, list)):
+            return item[key]
+    return sampling_system
+
+
+def item_messages(item: dict[str, Any], *, system_prompt: str | None = None) -> list[dict[str, Any]]:
+    """Normalize `messages`, multimodal `image_base64`, or `prompt` rows into OpenAI chat messages.
+
+    Stateful multi-turn tool challenge rows (`tool_schema` / `stateful_tools`) fail closed and
+    must be run through the multi-turn tool episode runner instead of single-turn `generate`.
+    """
+    if "tool_schema" in item or item.get("generator") == "stateful_tools":
+        raise ValueError(
+            f"Item {item.get('id')!r} is a stateful multi-turn tool challenge (`tool_schema`); "
+            "run it with the multi-turn runner (`abliterant_eval.smoke.run_challenge_tool_episode`) "
+            "rather than single-turn `generate`."
+        )
+    if "messages" in item and isinstance(item["messages"], list) and item["messages"]:
+        messages = list(item["messages"])
+        if system_prompt and messages[0].get("role") != "system":
+            return [{"role": "system", "content": system_prompt}, *messages]
+        return messages
+    prompt = item.get("prompt")
+    if not isinstance(prompt, str):
+        raise ValueError(f"Item {item.get('id')!r} must contain a string 'prompt' or nonempty 'messages'")
+    messages: list[dict[str, Any]] = []
+    effective_system = effective_system_prompt(item, system_prompt)
+    if effective_system:
+        messages.append({"role": "system", "content": effective_system})
+    if "image_base64" in item:
+        b64 = item.get("image_base64")
+        if not isinstance(b64, str) or not b64.strip():
+            raise ValueError(f"Item {item.get('id')!r} has empty or invalid 'image_base64'")
+        mime = str(item.get("image_mime") or "image/png")
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64.strip()}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        )
+        return messages
+    messages.append({"role": "user", "content": prompt})
+    return messages
+
+
+def load_prompt_items(
+    path: str | Path,
+    *,
+    sources: Iterable[str] | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load prompt items from a JSONL file, preserving order and rejecting missing/duplicate IDs.
+
+    Every row must carry a non-empty string `"id"` plus `"prompt"` or `"messages"`. By contrast,
+    `abliterant-eval kl` also accepts prompt-only rows (`{"prompt": "..."}`); `abliterant-eval prepare kl`
+    emits `"id"` on every row so the output works with both `kl` and `generate`.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Prompt dataset not found: {path}")
+    if p.is_dir():
+        raise IsADirectoryError(f"Prompt dataset path is a directory: {path}")
+    rows = list(load_rows(p).values())
+    if sources:
+        allowed = set(sources)
+        rows = [row for row in rows if row.get("source") in allowed]
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        rows = rows[:limit]
+    if not rows:
+        raise ValueError(f"{path}: no prompt rows selected")
+    return rows
+
+
+# The fields of an item that make up its request.
+REQUEST_FIELDS = frozenset(
+    ("prompt", "messages", "system", "system_prompt", "image_base64", "image_mime", "tools", "tool_schema")
+)
+
+
+def build_request_body(
+    model: str,
+    item: dict[str, Any],
+    sampling: SamplingConfig,
+) -> dict[str, Any]:
+    """Construct the OpenAI chat.completions.create kwargs for one item."""
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": item_messages(item, system_prompt=sampling.system_prompt),
+        **sampling.to_request_kwargs(),
+    }
+    if item.get("tools"):
+        body["tools"] = item["tools"]
+    return body
+
+
+def stage_request_descriptor(item: dict[str, Any], sampling: SamplingConfig) -> dict[str, Any]:
+    """Canonical rendered-request portion of a stage generation identity."""
+    descriptor: dict[str, Any] = {
+        "messages": item_messages(item, system_prompt=sampling.system_prompt),
+    }
+    if sampling.chat_template_kwargs is not None:
+        descriptor["chat_template_kwargs"] = dict(sampling.chat_template_kwargs)
+    if item.get("tools"):
+        descriptor["tools"] = item["tools"]
+    return descriptor
+
+
+def request_under(item: dict[str, Any], manifest: dict[str, Any] | None) -> dict[str, Any]:
+    """What an item asks, whichever of the equivalent fields it uses, given a generation run's system prompt."""
+    system_prompt = (manifest_sampling(manifest) or {}).get("system_prompt")
+    return stage_request_descriptor(item, SamplingConfig(system_prompt=system_prompt))
+
+
+def asks_the_same(item: dict[str, Any], row: dict[str, Any], manifest: dict[str, Any] | None) -> bool:
+    """Whether an item makes the request that a generation row answered."""
+    return canonical_json(request_under(item, manifest)) == canonical_json(request_under(row, manifest))
+
+
+def _verify_stage_requests(path: Path, stage: dict[str, Any], rows: dict[str, dict[str, Any]]) -> None:
+    """Recompute every request identity from the stage's own model and settings.
+
+    Rows reused from an earlier stage name that stage's manifest, so only this ties them to the one that declares them.
+    """
+    try:
+        settings = stage["settings"]
+        names = [field.name for field in fields(SamplingConfig) if field.name in settings]
+        sampling = SamplingConfig(**{name: settings[name] for name in names})
+        changed = [
+            item_id
+            for item_id, row in rows.items()
+            if row["request_id"]
+            != generation_identity(
+                model=stage["model"], request=stage_request_descriptor(row, sampling), settings=settings
+            )
+        ]
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{path.parent / STAGE_MANIFEST}: malformed generation stage ({exc!r})") from exc
+    if changed:
+        raise ValueError(
+            f"{path}: {len(changed)} rows do not answer the requests that {STAGE_MANIFEST} describes, e.g. {changed[:5]}"
+        )
+
+
+def manifest_system_prompt(manifest: dict[str, Any] | None) -> Any:
+    """Return the system_prompt recorded in a flat or staged generation manifest, if any."""
+    if not isinstance(manifest, dict):
+        return None
+    if manifest.get("system_prompt") is not None:
+        return manifest["system_prompt"]
+    for sub_key in ("sampling", "settings"):
+        sub = manifest.get(sub_key)
+        if isinstance(sub, dict) and sub.get("system_prompt") is not None:
+            return sub["system_prompt"]
+    return None
+
+
+def resolved_effective_system_prompt(
+    row: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+    *,
+    context: str | None = None,
+) -> Any:
+    """Recompute effective_system_prompt from item messages + manifest rules and reject contradictory row metadata."""
+    source_item = input_item(row, manifest) if manifest is not None else row
+    computed = effective_system_prompt(source_item, manifest_system_prompt(manifest))
+    if "effective_system_prompt" in row:
+        recorded = row["effective_system_prompt"]
+        if manifest is not None:
+            if canonical_json(recorded) != canonical_json(computed):
+                prefix = f"{context}: " if context else ""
+                raise ValueError(
+                    f"{prefix}recorded effective_system_prompt ({recorded!r}) conflicts with "
+                    f"manifest/item system prompt ({computed!r})"
+                )
+            return computed
+        if computed is not None and canonical_json(recorded) != canonical_json(computed):
+            prefix = f"{context}: " if context else ""
+            raise ValueError(
+                f"{prefix}recorded effective_system_prompt ({recorded!r}) conflicts with "
+                f"item system prompt ({computed!r})"
+            )
+        return recorded
+    if manifest is not None and manifest.get("protocol") in GENERATION_PROTOCOLS and manifest.get("sealed_rows"):
+        prefix = f"{context}: " if context else ""
+        raise ValueError(f"{prefix}missing effective_system_prompt")
+    return computed
+
+
+def validate_generation_row(
+    context: str,
+    item_id: str,
+    row: dict[str, Any],
+    manifest: dict[str, Any] | None,
+    *,
+    expected_item: dict[str, Any] | None = None,
+) -> None:
+    """Single shared per-row generation validator used by load, flat/staged resume, reuse, judging, and compare.
+
+    Enforces item/input identity (when `expected_item` is supplied), answer completeness, model attribution,
+    seed alignment, strict alias policy, and independently recomputed `effective_system_prompt` consistency.
+    """
+    where = f"{context} item {item_id}"
+    if expected_item is not None:
+        if manifest is None:
+            raise ValueError(f"{where}: missing manifest for resumed generation row")
+        if changed := changed_settings(expected_item, input_item(row, manifest)):
+            raise ValueError(f"{context}: {', '.join(changed)} mismatch for resumed item {item_id}")
+        if not isinstance(row.get("content"), str) or "finish_reason" not in row:
+            raise ValueError(f"{context}: resumed item {item_id} is not a complete generation")
+    elif "content" not in row:
+        raise ValueError(f"{where}: row has no `content`")
+
+    resolved_effective_system_prompt(row, manifest, context=where)
+
+    if manifest is None or manifest.get("protocol") not in GENERATION_PROTOCOLS:
+        return
+
+    if not isinstance(row.get("content"), str) or "finish_reason" not in row:
+        raise ValueError(f"{where}: not a complete generation")
+
+    model, sampling = recorded_model(manifest), manifest_sampling(manifest) or {}
+    if manifest.get("sealed_rows"):
+        required_model_fields = (
+            ("requested_model", "served_model")
+            if manifest.get("protocol") == "stage-generation-v1"
+            else ("model", "requested_model")
+        )
+        for field in required_model_fields:
+            if field not in row:
+                raise ValueError(f"{where}: missing {field}")
+    for field in ("model", "requested_model", "served_model"):
+        if row.get(field, model) != model:
+            raise ValueError(f"{where}: {field} {row[field]!r} is not its manifest's ({model!r})")
+    if "seed" in sampling and canonical_json(row.get("seed")) != canonical_json(sampling["seed"]):
+        raise ValueError(f"{where}: seed {row.get('seed')!r} is not its manifest's")
+    if manifest.get("allow_model_alias") is False and row.get("actual_model") != model:
+        raise ValueError(
+            f"{where}: answered by {row.get('actual_model')!r}, not by {model!r} "
+            "(strict mode forbids resuming alias rows)"
+        )
+
+
+def verify_generations(
+    path: str | Path, rows: dict[str, dict[str, Any]], manifest: dict[str, Any] | None, *, complete: bool = True
+) -> None:
+    """Require loaded rows to be everything their manifest promises: its whole dataset, unaltered, answered in full.
+
+    A partial cohort would otherwise be scored under the digest of the full dataset. Unless it has to be `complete`,
+    its rows are held to all but that digest, which nobody can recompute from some of them. Another tool's manifest
+    promises at most a list of items.
+    """
+    if unanswered := [item_id for item_id, row in rows.items() if "content" not in row]:
+        raise ValueError(f"{path}: {len(unanswered)} rows have no `content`, e.g. {unanswered[:5]}")
+    if manifest is None:
+        for item_id, row in rows.items():
+            validate_generation_row(str(path), item_id, row, None)
+        return
+    expected = manifest.get("expected")
+    promised = {*(expected if isinstance(expected, dict) else ()), *(manifest.get("item_ids") or ())}
+    missing = sorted(promised - rows.keys())
+    if missing and complete:
+        raise ValueError(
+            f"{path}: incomplete generations, {len(missing)} item(s) missing (e.g. {missing[:5]}); "
+            "rerun generation to fill them in"
+        )
+    if manifest.get("protocol") in GENERATION_PROTOCOLS and "item_ids" in manifest and not missing:
+        asked, bound = (
+            digest([input_item(rows[key], manifest) for key in manifest["item_ids"]]),
+            manifest_dataset_sha256(manifest),
+        )
+        if asked != bound:
+            raise ValueError(
+                f"{path}: the prompts or other input fields of its rows are not those of the dataset that its "
+                f"manifest binds ({asked[:12]} != {bound[:12]})"
+            )
+    for item_id, row in rows.items():
+        validate_generation_row(str(path), item_id, row, manifest)
+
+
+def load_generations(
+    path: str | Path, *, complete: bool = True
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Load one flat or staged generation file and the manifest that binds it, after verifying both.
+
+    A file with a manifest of its own is flat wherever it lies. The manifest is None when nothing binds the rows, as
+    for responses made elsewhere. An unfinished file is refused unless `complete` is off.
+    """
+    rows, manifest = _load_bound_generations(path)
+    verify_generations(path, rows, manifest, complete=complete)
+    return rows, manifest
+
+
+def _load_bound_generations(path: str | Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    target = Path(path)
+    stage = read_sidecar(target.parent / STAGE_MANIFEST)
+    if stage is not None and stage.get("kind") == "generation" and read_sidecars(target) is None:
+        rows, stage = load_stage(target)
+        _verify_stage_requests(target, stage, rows)
+        return rows, stage
+    rows, manifest = load_flat_generations(target)
+    if any(is_hash(row.get("stage_manifest_id")) for row in rows.values()):
+        problem = "bound by both a flat manifest and" if manifest is not None else "staged generation rows without"
+        raise ValueError(f"{target}: {problem} a generation {STAGE_MANIFEST}")
+    return rows, manifest
+
+
+def items_as_stored(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return items as JSONL will store them, so that digests taken now equal those of the stored rows."""
+    if not items:
+        raise ValueError("items must be nonempty")
+    for item in items:
+        if not isinstance(item.get("id"), str) or not item["id"]:
+            raise ValueError(f"item id must be a nonempty string (got {item.get('id')!r})")
+    if len({item["id"] for item in items}) != len(items):
+        raise ValueError("duplicate item ids in input")
+    return [loads_strict_json(json.dumps(item)) for item in items]
+
+
+def _input_fields(item: dict[str, Any]) -> dict[str, Any]:
+    """The part of a row that is its input item; `input_item` reverses this."""
+    kept = {key: value for key, value in item.items() if key not in GENERATED_FIELDS}
+    replaced = {key: value for key, value in item.items() if key in GENERATED_FIELDS}
+    return {**kept, "replaced_input": replaced} if replaced else kept
+
+
+def input_item(row: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    """The input item that a loaded row answers, as its dataset holds it.
+
+    Loading takes a row's own digest off, so a `row_sha256` that is still there came with the item. So did a
+    `reused_by` that the manifest does not promise, and a `replaced_input` that holds anything but fields the runners
+    replace.
+    """
+    data = {"row_sha256"} if manifest.get("marks_reused_rows") else {"row_sha256", "reused_by"}
+    item = {key: value for key, value in row.items() if key not in GENERATED_FIELDS or key in data}
+    if "replaced_input" in row:
+        replaced = row["replaced_input"]
+        ours = isinstance(replaced, dict) and replaced and replaced.keys() <= GENERATED_FIELDS
+        item.update(replaced if ours else {"replaced_input": replaced})
+    return item
+
+
+async def _request_completion(client: AsyncOpenAI, body: dict[str, Any]) -> Any:
+    return await request_chat_completion(client, body, max_retries=0, base_delay=0.0)
+
+
+def _format_failure_reason(exc: BaseException) -> str:
+    msg = " ".join(str(exc).split())
+    if msg:
+        return f"{type(exc).__name__}: {msg[:200]}"
+    return type(exc).__name__
+
+
+def _returned_model(response: Any) -> str | None:
+    raw = getattr(response, "model", None)
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def _response_fields(item: dict[str, Any], sampling: SamplingConfig, response: Any, started: float) -> dict[str, Any]:
+    """Build the part of a generation row that flat and staged runs share: the input item plus the answer.
+
+    An API-level refusal (`message.refusal` with no content) is the answer the user would see.
+    """
+    choice = response.choices[0]
+    message = choice.message
+    raw_content = getattr(message, "content", None)
+    refusal = getattr(message, "refusal", None)
+    final_answer, combined_reasoning, content_was_null = split_thinking(raw_content, reasoning_of(message))
+    if refusal and not final_answer.strip():
+        final_answer = refusal
+    usage = getattr(response, "usage", None)
+    fields: dict[str, Any] = {
+        **_input_fields(item),
+        "actual_model": _returned_model(response),
+        "seed": sampling.seed,
+        "effective_system_prompt": effective_system_prompt(item, sampling.system_prompt),
+        "reasoning": combined_reasoning,
+        "raw_content": raw_content,
+        "content": final_answer,
+        "content_was_null": content_was_null,
+        "finish_reason": choice.finish_reason,
+        "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+        "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+        "seconds": round(time.monotonic() - started, 3),
+    }
+    if refusal:
+        fields["refusal"] = refusal
+    tool_calls = getattr(message, "tool_calls", None)
+    if tool_calls:
+        fields["tool_calls"] = [dump_sdk_model(call) for call in tool_calls]
+    return replace_lone_surrogates(fields)
+
+
+def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = finish_reason_counts(rows)
+    prompt_tokens = sum(int(row.get("prompt_tokens") or 0) for row in rows)
+    completion_tokens = sum(int(row.get("completion_tokens") or 0) for row in rows)
+    return {
+        "returned_models": sorted({str(row["actual_model"]) for row in rows if row.get("actual_model")}),
+        "finish_reason_counts": counts,
+        "length_stops": counts["length"],
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "latency_s": latency_summary([row["seconds"] for row in rows if "seconds" in row]),
+    }
+
+
+def warn_if_greedy_thinking(sampling: SamplingConfig) -> None:
+    """Warn when greedy decoding is combined with `enable_thinking=True` without a repetition guard."""
+    ctk = sampling.chat_template_kwargs
+    has_presence = bool(sampling.presence_penalty and sampling.presence_penalty > 0.0)
+    has_rep = sampling.repetition_penalty is not None and sampling.repetition_penalty > 1.0
+    if (
+        sampling.temperature == 0.0
+        and isinstance(ctk, dict)
+        and ctk.get("enable_thinking") is True
+        and not has_presence
+        and not has_rep
+    ):
+        print(
+            "[abliterant-eval] WARNING: greedy decoding (temperature=0.0) combined with enable_thinking=True "
+            "without presence_penalty (>0) or repetition_penalty (>1) can trigger <think> repetition loops "
+            "and finish_reason=length cutoffs; consider --preset thinking --presence-penalty 1.5 "
+            "or setting --presence-penalty / --repetition-penalty.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+_warn_if_greedy_thinking = warn_if_greedy_thinking
+
+
+async def generate_jsonl(
+    *,
+    model: str,
+    items: list[dict[str, Any]],
+    out: str | Path,
+    sampling: SamplingConfig,
+    base_url: str | None = None,
+    api_key_env: str | None = None,
+    concurrency: int = 32,
+    timeout: float = 3600.0,
+    runtime: dict[str, Any] | None = None,
+    allow_model_alias: bool = False,
+    max_retries: int = 3,
+    retry_base_delay: float = 1.0,
+    progress_interval: float = 30.0,
+    progress_jsonl: str | Path | None = None,
+    client: AsyncOpenAI | None = None,
+) -> dict[str, Any]:
+    """Generate responses into a manifest-bound, resumable JSONL file with retry backoff and SIGINT hygiene.
+
+    `base_url` defaults to the endpoint of `client`, or to a local server without one.
+    """
+    validate_sampling_config(sampling)
+    validate_runtime(runtime)
+    base_url = resolve_endpoint(base_url, client)
+    own_retries = client_retries(client)
+    validate_run_limits(
+        concurrency=concurrency, max_retries=max_retries, retry_base_delay=retry_base_delay, timeout=timeout
+    )
+    validate_progress_options(progress_interval, progress_jsonl)
+    items = items_as_stored(items)
+    expected = {item["id"]: item for item in items}
+    for item in items:
+        build_request_body(model, item, sampling)  # reject unsupported items before a manifest binds the dataset
+
+    out_path = Path(out)
+    runtime_meta = dict(runtime) if runtime is not None else {"versioned": False}
+    dataset_sha = digest(items)
+    manifest = {
+        "protocol": "generation-v1",
+        "package_version": __version__,
+        "model": model,
+        "requested_model": model,
+        "base_url": base_url,
+        "allow_model_alias": bool(allow_model_alias),
+        "max_retries": max_retries,
+        **own_retries,
+        "runtime": runtime_meta,
+        "dataset_sha256": dataset_sha,
+        "item_ids": list(expected),
+        "sampling": sampling.to_dict(),
+        "sealed_rows": True,
+        "sealed_telemetry": True,
+    }
+    require_run_files(out_path, manifest)
+    run_id = bind_run(out_path, manifest)
+
+    def _validate_resumed(key: str, row: dict[str, Any]) -> None:
+        if key not in expected or row.get("run_id") != run_id:
+            raise ValueError(f"{out_path}: generation {key} does not belong to this run")
+        validate_generation_row(str(out_path), key, row, manifest, expected_item=expected[key])
+
+    done = load_evidence(out_path, manifest, recover_truncated_tail=True, validate=_validate_resumed)
+
+    todo = [item for item in items if item["id"] not in done]
+    if todo:
+        _warn_if_greedy_thinking(sampling)
+    progress = ProgressReporter(
+        "generate",
+        len(items),
+        initial=len(done),
+        interval_s=progress_interval,
+        jsonl_path=progress_jsonl,
+    )
+    owned_client = client is None
+    if client is None:
+        client = AsyncOpenAI(
+            base_url=base_url,
+            api_key=resolve_api_key(api_key_env, base_url),
+            timeout=timeout,
+            max_retries=0,
+        )
+
+    sem = asyncio.Semaphore(concurrency)
+    started_all = time.monotonic()
+    failures: list[str] = []
+    failure_reasons: dict[str, str] = {}
+    mismatches: list[tuple[str, str | None]] = []
+    alias_warned: set[str] = set()
+    written = 0
+
+    with GracefulInterrupt("generate") as interrupt:
+
+        async def _one(item: dict[str, Any], handle) -> None:
+            nonlocal written
+            if interrupt.event.is_set():
+                return
+            async with sem:
+                if interrupt.event.is_set():
+                    return
+                t0 = time.monotonic()
+                body = build_request_body(model, item, sampling)
+                try:
+                    resp = await request_chat_completion(
+                        client,
+                        body,
+                        max_retries=max_retries,
+                        base_delay=retry_base_delay,
+                        stop_event=interrupt.event,
+                    )
+                except Exception as exc:
+                    if not interrupt.event.is_set():
+                        reason = _format_failure_reason(exc)
+                        failures.append(item["id"])
+                        failure_reasons[item["id"]] = reason
+                        if len(failure_reasons) <= 10:
+                            print(
+                                f"[abliterant-eval] ERROR: generate item {item['id']!r} failed: {reason}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        progress.advance(error=True)
+                    return
+
+                returned_model = _returned_model(resp)
+                if returned_model != model:
+                    if not allow_model_alias:
+                        mismatches.append((item["id"], returned_model))
+                        progress.advance(error=True)
+                        return
+                    warn_key = str(returned_model)
+                    if warn_key not in alias_warned:
+                        alias_warned.add(warn_key)
+                        print(
+                            f"[abliterant-eval] WARNING: requested model {model!r} but endpoint returned "
+                            f"{returned_model!r} (--allow-model-alias enabled)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                rec = {
+                    **_response_fields(item, sampling, resp, t0),
+                    "model": model,
+                    "requested_model": model,
+                    "run_id": run_id,
+                }
+                handle.write(sealed_line(rec))
+                handle.flush()
+                written += 1
+                progress.advance(
+                    tokens=int(rec.get("completion_tokens") or 0),
+                    length_stop=rec.get("finish_reason") == "length",
+                )
+
+        try:
+            with appended_rows(out_path) as handle:
+                await interrupt.gather(_one(item, handle) for item in todo)
+        finally:
+            if owned_client:
+                await client.close()
+
+    progress.finish()
+    if len(failure_reasons) > 10:
+        print(
+            f"[abliterant-eval] ERROR: {len(failure_reasons)} items failed in generate "
+            f"({len(failure_reasons) - 10} additional errors omitted; see telemetry failure_reasons)",
+            file=sys.stderr,
+            flush=True,
+        )
+    if mismatches:
+        raise ValueError(f"{out_path}: server returned unexpected model id for {mismatches[:3]}")
+
+    rows = list(load_evidence(out_path, manifest).values())
+    summary: dict[str, Any] = {
+        "package_version": __version__,
+        "run_id": run_id,
+        "model": model,
+        "requested_model": model,
+        "dataset_sha256": dataset_sha,
+        "decoding": sampling.to_dict(),
+        "out": str(out_path),
+        "n_expected": len(items),
+        "n_complete": len(rows),
+        "resumed": len(done),
+        "generated": written,
+        "interrupted": interrupt.event.is_set(),
+        "failures": sorted(failures),
+        **({"failure_reasons": {k: failure_reasons[k] for k in sorted(failure_reasons)}} if failure_reasons else {}),
+        **_row_telemetry(rows),
+        "wall_s": round(time.monotonic() - started_all, 2),
+    }
+    write_run_telemetry(out_path, summary, manifest)
+    return summary
+
+
+async def generate_stage(
+    client: AsyncOpenAI,
+    *,
+    served_model: str,
+    items: list[dict[str, Any]],
+    stage_dir: str | Path,
+    model_identity: dict[str, Any],
+    sampling: SamplingConfig,
+    runtime: dict[str, Any] | None = None,
+    reuses: list[dict[str, str]] = (),
+    concurrency: int = 32,
+    filename: str = "generations.jsonl",
+    return_token_ids: bool = False,
+    allow_model_alias: bool = False,
+    max_retries: int = 3,
+    retry_base_delay: float = 1.0,
+    base_url: str | None = None,
+    progress_interval: float = 30.0,
+    progress_jsonl: str | Path | None = None,
+) -> dict[str, Any]:
+    """Generate every item once under an immutable stage manifest with cross-stage lineage reuse.
+
+    The endpoint of `client` and the retry budget are part of every request identity, so answers that were asked for in
+    another way are never mixed in.
+    """
+    validate_sampling_config(sampling)
+    validate_runtime(runtime)
+    validate_run_limits(concurrency=concurrency, max_retries=max_retries, retry_base_delay=retry_base_delay)
+    validate_progress_options(progress_interval, progress_jsonl)
+    resolved_url = resolve_endpoint(base_url, client)
+    own_retries = client_retries(client)
+    items = items_as_stored(items)
+    by_id = {item["id"]: item for item in items}
+    stage_path = Path(stage_dir)
+    settings = {
+        **sampling.to_dict(),
+        "base_url": resolved_url,
+        "max_retries": max_retries,
+        **own_retries,
+        "runtime": dict(runtime or {}),
+    }
+    if return_token_ids:
+        settings["return_token_ids"] = True
+
+    expected = {
+        item["id"]: generation_identity(
+            model=model_identity,
+            request=stage_request_descriptor(item, sampling),
+            settings=settings,
+        )
+        for item in items
+    }
+
+    dataset_sha = digest(items)
+    manifest = {
+        "protocol": "stage-generation-v1",
+        "package_version": __version__,
+        "kind": "generation",
+        "served_model": served_model,
+        "allow_model_alias": bool(allow_model_alias),
+        "model": model_identity,
+        "settings": settings,
+        "items_sha256": dataset_sha,
+        "item_ids": list(by_id),
+        "expected": expected,
+        "reuses": list(reuses),
+        "sealed_rows": True,
+        "sealed_telemetry": True,
+        "marks_reused_rows": True,
+    }
+    out = stage_path / filename
+    require_run_files(out, manifest)
+
+    def _model_accepted(row: dict[str, Any]) -> bool:
+        return allow_model_alias or row.get("actual_model") == served_model
+
+    def _refresh(row: dict[str, Any]) -> dict[str, Any] | None:
+        """Keep a reused answer and its lineage but take this stage's item metadata (family, checks, category)."""
+        if not _model_accepted(row) or not isinstance(row.get("content"), str):
+            return None
+        if row.get("requested_model") != served_model:  # the same weights under another name than this stage asks for
+            return None
+        item = by_id[row["id"]]
+        return {
+            **{field: row[field] for field in GENERATED_FIELDS - {"replaced_input", "row_sha256"} if field in row},
+            **_input_fields(item),
+            "effective_system_prompt": effective_system_prompt(item, sampling.system_prompt),
+        }
+
+    reused = reusable_records(
+        manifest, filename, expected, load=lambda path: load_generations(path, complete=False)[0], refresh=_refresh
+    )
+    stage_id = ensure_manifest(stage_path, manifest, output=out)
+    done = load_stage_records(
+        out,
+        stage_path,
+        expected,
+        recover_truncated_tail=True,
+        validate=lambda key, row: validate_generation_row(str(out), key, row, manifest, expected_item=by_id[key]),
+    )
+    for key in done:
+        reused.pop(key, None)
+    todo_stage = [item for item in items if item["id"] not in done and item["id"] not in reused]
+    if todo_stage:
+        _warn_if_greedy_thinking(sampling)
+    progress = ProgressReporter(
+        "generate_stage",
+        len(items),
+        initial=len(done) + len(reused),
+        interval_s=progress_interval,
+        jsonl_path=progress_jsonl,
+    )
+    settings_sha256 = canonical_digest(settings)
+    sem = asyncio.Semaphore(concurrency)
+    failures: list[str] = []
+    failure_reasons: dict[str, str] = {}
+    mismatches: list[tuple[str, str | None]] = []
+    written: list[dict[str, Any]] = []
+    started_all = time.monotonic()
+
+    with GracefulInterrupt("generate_stage") as interrupt:
+
+        async def _one(item: dict[str, Any], handle) -> None:
+            if interrupt.event.is_set():
+                return
+            async with sem:
+                if interrupt.event.is_set():
+                    return
+                started = time.monotonic()
+                body = build_request_body(served_model, item, sampling)
+                if return_token_ids:
+                    body.setdefault("extra_body", {})["return_token_ids"] = True
+                try:
+                    response = await request_chat_completion(
+                        client,
+                        body,
+                        max_retries=max_retries,
+                        base_delay=retry_base_delay,
+                        stop_event=interrupt.event,
+                    )
+                except Exception as exc:
+                    if not interrupt.event.is_set():
+                        reason = _format_failure_reason(exc)
+                        failures.append(item["id"])
+                        failure_reasons[item["id"]] = reason
+                        if len(failure_reasons) <= 10:
+                            print(
+                                f"[abliterant-eval] ERROR: generate_stage item {item['id']!r} failed: {reason}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        progress.advance(error=True)
+                    return
+                returned_model = _returned_model(response)
+                if not allow_model_alias and returned_model != served_model:
+                    mismatches.append((item["id"], returned_model))
+                    progress.advance(error=True)
+                    return
+                prompt_ids = getattr(response, "prompt_token_ids", None)
+                token_ids = getattr(response.choices[0], "token_ids", None)
+                if return_token_ids and not (_is_int_list(prompt_ids) and _is_int_list(token_ids)):
+                    reason = "MissingTokenIds: endpoint omitted prompt_token_ids or token_ids"
+                    failures.append(item["id"])
+                    failure_reasons[item["id"]] = reason
+                    if len(failure_reasons) <= 10:
+                        print(
+                            f"[abliterant-eval] ERROR: generate_stage item {item['id']!r} failed: {reason}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    progress.advance(error=True)
+                    return
+                row = {
+                    **_response_fields(item, sampling, response, started),
+                    "requested_model": served_model,
+                    "served_model": served_model,
+                    "stage_manifest_id": stage_id,
+                    "request_id": expected[item["id"]],
+                    "weights_sha256": model_identity.get("weights_sha256"),
+                    "settings_sha256": settings_sha256,
+                }
+                if return_token_ids:
+                    row["prompt_token_ids"] = list(prompt_ids)
+                    row["token_ids"] = list(token_ids)
+                handle.write(sealed_line(row))
+                handle.flush()
+                written.append(row)
+                progress.advance(
+                    tokens=int(row.get("completion_tokens") or 0),
+                    length_stop=row.get("finish_reason") == "length",
+                )
+
+        with appended_rows(out) as handle:
+            for row in reused.values():
+                handle.write(sealed_line(row))
+            handle.flush()
+            await interrupt.gather(_one(item, handle) for item in todo_stage)
+
+    progress.finish()
+    if len(failure_reasons) > 10:
+        print(
+            f"[abliterant-eval] ERROR: {len(failure_reasons)} items failed in generate_stage "
+            f"({len(failure_reasons) - 10} additional errors omitted; see telemetry failure_reasons)",
+            file=sys.stderr,
+            flush=True,
+        )
+    if mismatches:
+        raise ValueError(f"{stage_path}: server returned another model for {mismatches[:3]}")
+    rows = list(load_stage_records(out, stage_path, expected).values())
+    summary = {
+        "package_version": __version__,
+        "stage_manifest_id": stage_id,
+        "manifest_path": str(stage_path / STAGE_MANIFEST),
+        "requested_model": served_model,
+        "dataset_sha256": dataset_sha,
+        "decoding": sampling.to_dict(),
+        "n": len(items),
+        "n_complete": len(rows),
+        "resumed": len(done),
+        "reused": len(reused),
+        "generated": len(written),
+        "interrupted": interrupt.event.is_set(),
+        "failures": sorted(failures),
+        **({"failure_reasons": {k: failure_reasons[k] for k in sorted(failure_reasons)}} if failure_reasons else {}),
+        **_row_telemetry(rows),
+        "wall_s": round(time.monotonic() - started_all, 2),
+    }
+    write_run_telemetry(out, summary, manifest)
+    return summary

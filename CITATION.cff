@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "abliterant-eval"
+message: "If you use abliterant-eval in your work, please cite it as below."
+type: software
+authors:
+  - name: "Abliterant"
+version: "0.1.0"
+date-released: "2026-12-26"
+license: Apache-2.0
+url: "https://abliterant.ai"
+repository-code: "https://github.com/abliterant/abliterant-eval"
+abstract: "An evaluation harness that compares language models on refusals, false refusals, capability retention, sandboxed code, vision and tool use, and quantization fidelity, and records the provenance of every result."
+keywords:
+  - llm-evaluation
+  - evaluation-harness
+  - refusal
+  - benchmarking
+  - quantization-fidelity
+  - kl-divergence

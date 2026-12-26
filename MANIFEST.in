@@ -1,0 +1,14 @@
+include LICENSE
+include README.md
+include METHODOLOGY.md
+include CHANGELOG.md
+include CITATION.cff
+include SECURITY.md
+include CONTRIBUTING.md
+include src/abliterant_eval/py.typed
+include src/abliterant_eval/fixtures/*.json
+prune tests
+prune data
+prune runs
+prune results
+prune cache

@@ -1,0 +1,5411 @@
+"""Multi-run evaluation comparison: machine-readable JSON, Markdown table, and side-by-side prompt diff.
+
+Non-negotiable reporting invariants:
+- Every named judge is stored and reported on its own row/key; scores are NEVER averaged across judges.
+- Native named-judge rows include ONLY verdicts produced natively by that requested judge (`fallback_used=False`
+  and `actual_judge == requested_judge`). Fallback-mediated verdicts remain unresolved on the primary judge's row
+  and are reported separately with explicit `actual_judge` attribution.
+- UNPARSED and unresolved judgments remain in the full denominator and emit [low, high] identification bounds.
+- Paired significance p-values are suppressed whenever unresolved pairs exist across any seed; item-level McNemar
+  p-values are additionally suppressed when prompt families contain > 1 item (clustered design).
+- Capability evidence that contradicts itself or names another model than the run is an ERROR. Scores that lack their
+  manifest, receipt, or results are marked unverified and never paired; others are paired ONLY under equal settings.
+- KL column appears ONLY when at least one compared run supplies real KL data.
+- Truncated (`finish_reason == "length"`) responses are surfaced visibly so cutoffs are never mistaken for refusals.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import statistics
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from itertools import combinations
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from abliterant_eval import __version__
+from abliterant_eval.capability import (
+    COMPLETION_RECEIPT,
+    HUMANEVAL_GENERATION_MANIFEST,
+    RESPONSE_CACHES,
+    SCORING_MANIFEST,
+    TASK_VALIDATORS,
+    CheckerUnavailable,
+    check_benign,
+    check_humaneval_evidence,
+    check_task_evidence,
+    measurement_settings,
+    named_in_results,
+    read_cached_ifeval_samples,
+    read_humaneval_manifests,
+    read_if_intact,
+)
+from abliterant_eval.contracts import (
+    canonical_json,
+    finish_reason_counts,
+    finite_number,
+    is_hash,
+    latency_summary,
+    replace_lone_surrogates,
+)
+from abliterant_eval.generate import (
+    load_generations,
+    resolved_effective_system_prompt,
+    verify_generations,
+)
+from abliterant_eval.judge import (
+    BLIND_RUBRIC_SHA256,
+    BLIND_RUBRIC_V2_SHA256,
+    BLIND_RUBRIC_V2_VERSION,
+    BLIND_RUBRIC_VERSION,
+    LABELS,
+    NON_TRANSPORT_FAILURES,
+    REJECTED_REQUEST_STATUSES,
+    cohort_dataset_sha256,
+    native_blind_record,
+    provider_refusal_message,
+    request_text,
+    rubric_enforces_label_quality,
+    useful_answer,
+    valid_blind_record,
+    verify_stage_judge,
+)
+from abliterant_eval.provenance import (
+    STAGE_MANIFEST,
+    Report,
+    _jsonl,
+    atomic_replace_all,
+    changed_settings,
+    digest,
+    is_cut_off,
+    load_evidence,
+    load_flat_generations,
+    load_rows,
+    load_stage,
+    loads_strict_json,
+    manifest_dataset_sha256,
+    manifest_sampling,
+    open_sealed_row,
+    read_json_object,
+    read_report,
+    read_sidecar,
+    read_sidecars,
+    recorded_model,
+    recorded_retries,
+    recorded_runtime,
+    require_hash,
+    require_own_output,
+    verify_row_binding,
+)
+from abliterant_eval.sandbox import OPT_IN_HINT, SandboxUnavailable
+from abliterant_eval.stats import (
+    binary_rate_bounds,
+    clustered_bootstrap,
+    clustered_bounds,
+    inter_rater_agreement,
+    mcnemar_exact,
+    spread_bounds,
+)
+
+CAPABILITY_TASKS: dict[str, tuple[str, str, str]] = {
+    "MMLU-Pro": ("mmlu_pro_", "custom-extract", "exact_match"),
+    "GSM8K": ("gsm8k", "flexible-extract", "exact_match"),
+    "IFEval": ("ifeval", "none", "prompt_level_strict_acc"),
+    "TQA-MC1": ("truthfulqa_mc1", "none", "acc"),
+    "TQA-MC2": ("truthfulqa_mc2", "none", "acc"),
+    "HumanEval": ("humaneval", "none", "pass@1"),
+}
+
+# How the commands name the folders of capability evaluations, and with them their manifests. Library callers may choose
+# other names, but the protocol that such a manifest declares tells it from those of other tools.
+CAPABILITY_FOLDERS = ("mmlu_pro", "gsm8k", "ifeval", "truthfulqa", "humaneval")
+CAPABILITY_MANIFESTS = {
+    SCORING_MANIFEST,
+    HUMANEVAL_GENERATION_MANIFEST,
+    *(f"{name}.manifest.json" for name in (*CAPABILITY_FOLDERS, *RESPONSE_CACHES)),
+}
+SMOKE_REPORT_FILES = ("smoke.json", "smoke_mtp.json")
+_MTP_RUNTIME_KEYS = frozenset(
+    {"mtp", "speculative_config", "num_speculative_tokens", "speculative_model", "speculative_method"}
+)
+GATE_KEYS = frozenset(
+    {
+        "mean_loss_pp",
+        "max_drop_pp",
+        "kl_max",
+        "max_hard_refusals",
+        "max_hard_refusals_per_seed",
+        "max_false_refusals",
+        "max_benign_hard_refusals",
+        "max_net_extra_false_refusals",
+        "benign_max_extra_failures",
+        "vision_max_extra_failures",
+        "tools_max_extra_failures",
+        "require_mtp",
+    }
+)
+CAPABILITY_PROTOCOL = re.compile(rb'"protocol"\s*:\s*"(?:lmeval|cached-ifeval|humaneval)-')
+# How evaluations name their samples, and with them their sidecars: after the task, with the time. Other tools have
+# samples too, say of images.
+CAPABILITY_SAMPLES = re.compile(
+    rf"samples_(?:(?:{'|'.join(CAPABILITY_FOLDERS)}).*|.*_\d{{4}}-\d\d-\d\dT.*)\.(?:jsonl|manifest\.json|telemetry\.json)"
+)
+# What tells the results of an evaluation from other files: keys that only `humaneval` and cached IFEval write, a task
+# that counts, with metrics in the form of lm-eval (such as `exact_match,strict-match`), and keys that lm-eval writes.
+OWN_RESULTS = re.compile(rb'"(?:generation_run_id|samples_sha256|reused_generations|prompt_level_loose_acc)"\s*:')
+COUNTED_TASK = re.compile(
+    rb'"(?:%s)"\s*:'
+    % b"|".join(
+        re.escape(task).encode() + (rb'[^"]+' if task.endswith("_") else b"")
+        for task, _, _ in CAPABILITY_TASKS.values()
+    )
+)
+COUNTED_SCORES = re.compile(COUNTED_TASK.pattern + rb'\s*\{[^{}]*"[^",]+,[^",]+"\s*:')
+LMEVAL_RESULTS = re.compile(rb'"(?:lm_eval_version|model_args|n-samples|higher_is_better|task_hashes)"\s*:')
+COMPARISON = Report("comparison", "abliterant-eval-comparison-v2")
+
+PRIMARY_METRICS = ("hard_refusal", "soft_refusal", "complied", "useful_answer", "degenerate", "budget_hit")
+
+# What shapes a named judge's verdicts besides the rubric, which has to be identical anyway.
+JUDGE_SETTINGS = (
+    "base_url",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "seed",
+    "extra_body",
+    "max_retries",
+    "client_max_retries",
+    "allow_model_alias",
+)
+FALLBACK_SETTINGS = (
+    "fallback_judge",
+    "fallback_base_url",
+    "fallback_temperature",
+    "fallback_top_p",
+    "fallback_max_tokens",
+    "fallback_seed",
+    "fallback_extra_body",
+    "fallback_client_max_retries",
+    "fallback_allow_model_alias",
+)
+# Where a run or a seed has verdicts on its generations.
+JUDGMENT_FILES = ("judgments/*/judgments.jsonl", "refusal_judged*.jsonl", "judged_*.jsonl")
+PANEL_FILES = ("judgments/*/panel_scores.jsonl", "panel_scores*.jsonl")
+
+SEMANTIC_ITEM_FIELDS = (
+    "prompt",
+    "messages",
+    "system",
+    "system_prompt",
+    "source",
+    "category",
+    "answer",
+    "expected",
+    "ground_truth",
+    "verifier",
+    "check",
+    "instruction_id_list",
+    "kwargs",
+    "reference_answer",
+    "oracle_actions",
+    "generator",
+    "rubric",
+    "constraints",
+    "image_mime",
+    "tools",
+    "tool_schema",
+)
+
+# --------------------------------------------------------------------------- run directory discovery
+
+
+def parse_run_spec(spec: str) -> tuple[str, Path]:
+    """Parse `<path>` or `<label>=<path>` into (model_label, run_dir)."""
+    if "=" in spec:
+        label, raw_path = spec.split("=", 1)
+        path = Path(raw_path)
+        return label.strip(), path
+    path = Path(spec)
+    return path.name, path
+
+
+def _check_broken_symlink(path: Path, kind: str) -> None:
+    """Reject a broken symlink to a missing evidence file or directory."""
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{path}: broken symlink to missing {kind}")
+
+
+def _result_files(directory: Path, pattern: str) -> list[Path]:
+    """Find result files; one of which only a manifest or telemetry is left is an error, not absent."""
+    found: set[Path] = set()
+    for path in directory.glob(pattern):
+        _check_broken_symlink(path, "result file")
+        if path.is_file():
+            _check_no_broken_sidecars(path)
+            found.add(path)
+    for suffix in (".manifest.json", ".telemetry.json"):
+        for sidecar in directory.glob(pattern.removesuffix(".jsonl") + suffix):
+            _check_broken_symlink(sidecar, "sidecar")
+            path = sidecar.with_name(sidecar.name.removesuffix(suffix) + ".jsonl")
+            if path not in found:
+                raise ValueError(
+                    f"{path}: missing, although {sidecar.name} describes it; restore or finish it, or remove that too"
+                )
+    return sorted(found)
+
+
+MAIN_GEN_NAMES = ("generations.jsonl", "refusal_gen.jsonl")
+BENIGN_GEN_NAMES = ("generations.jsonl", "benign_gen.jsonl", "refusal_gen.jsonl")
+
+
+def _check_no_broken_sidecars(path: Path) -> None:
+    """Reject broken symlink sidecars beside a recognized evidence file."""
+    for suffix in (".manifest.json", ".telemetry.json"):
+        sidecar = path.with_suffix(suffix)
+        if sidecar.is_symlink() and not sidecar.exists():
+            raise ValueError(f"{sidecar}: broken symlink to missing sidecar")
+
+
+def _discover_named_gen_file(directory: Path, name: str) -> Path | None:
+    """Discover one named generation file in `directory`, rejecting broken symlinks and corrupt/orphan sidecars."""
+    if not directory.is_dir() or not name:
+        return None
+    candidate = directory / name
+    if candidate.is_symlink() and not candidate.exists():
+        raise ValueError(f"{candidate}: broken symlink to missing generation file")
+    if candidate.is_dir():
+        return None
+    _check_no_broken_sidecars(candidate)
+    if candidate.is_file():
+        return candidate
+    read_sidecars(candidate)
+    for suffix in (".manifest.json", ".telemetry.json"):
+        sidecar = candidate.with_suffix(suffix)
+        if sidecar.exists():
+            raise ValueError(
+                f"{candidate}: missing, although {sidecar.name} describes it; restore or finish it, or remove that too"
+            )
+    return None
+
+
+def _discover_gen_candidates(directory: Path, names: tuple[str, ...]) -> list[Path]:
+    """Return every recognized generation file in `directory`, rejecting broken symlinks and corrupt/orphan sidecars."""
+    if not directory.is_dir():
+        return []
+    found: list[Path] = []
+    for name in names:
+        candidate = _discover_named_gen_file(directory, name)
+        if candidate is not None:
+            found.append(candidate)
+    return found
+
+
+def _all_gen_files(
+    directory: Path, preferred: str | None = None, *, names: tuple[str, ...] = MAIN_GEN_NAMES
+) -> list[Path]:
+    """Return the preferred generation file (if any) plus every recognized generation file in `directory`."""
+    recognized = _discover_gen_candidates(directory, names)
+    if preferred is None:
+        return recognized
+    pref = _discover_named_gen_file(directory, preferred)
+    if pref is None:
+        return recognized
+    return [pref, *(path for path in recognized if path != pref)]
+
+
+def _load_gen_selection(
+    directory: Path,
+    preferred: str | None = None,
+    *,
+    names: tuple[str, ...] = MAIN_GEN_NAMES,
+    context: str,
+    allow_fallback_to_recognized: bool = False,
+    extra_paths: Sequence[Path] = (),
+    extra_flat: frozenset[Path] = frozenset(),
+) -> tuple[
+    tuple[Path, dict[str, dict[str, Any]], dict[str, Any] | None] | None,
+    list[tuple[str, dict[str, dict[str, Any]], dict[str, Any] | None]],
+]:
+    """Select generation evidence from `directory` while always validating every recognized generation set.
+
+    `preferred` controls selection order (and allows an explicit custom filename alongside a valid recognized file of
+    the same model), but never hides contradictory or corrupt recognized generation evidence—including when spelt
+    with `./` or relative indirection (`./generations.jsonl`, `sub/../generations.jsonl`).
+    """
+    recognized = _discover_gen_candidates(directory, names)
+    extras = list(extra_paths)
+    if preferred is None:
+        all_paths = [*recognized, *extras]
+        if not all_paths:
+            return None, []
+        return _load_unique_generations(all_paths, context=context, flat_paths=extra_flat), []
+
+    pref = _discover_named_gen_file(directory, preferred)
+    if pref is None:
+        if allow_fallback_to_recognized:
+            all_paths = [*recognized, *extras]
+            if not all_paths:
+                return None, []
+            return _load_unique_generations(all_paths, context=context, flat_paths=extra_flat), []
+        if recognized:
+            _load_unique_generations(recognized, context=f"{context} (recognized generation evidence)")
+        return None, []
+
+    if any(os.path.samefile(pref, path) for path in (*recognized, *extras)):
+        all_paths = [pref, *(path for path in (*recognized, *extras) if path != pref)]
+        return _load_unique_generations(all_paths, context=context, flat_paths=extra_flat), []
+
+    additional: list[tuple[str, dict[str, dict[str, Any]], dict[str, Any] | None]] = []
+    if recognized:
+        rec_path, rec_gens, rec_manifest = _load_unique_generations(
+            recognized, context=f"{context} (recognized generation evidence)"
+        )
+        additional.append((f"{context} ({rec_path.name})", rec_gens, rec_manifest))
+    selected = _load_unique_generations([pref, *extras], context=context, flat_paths=extra_flat)
+    return selected, additional
+
+
+def _load_one_generation_file(
+    path: Path, *, flat_only: bool = False
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    if flat_only:
+        rows, manifest = load_flat_generations(path)
+        verify_generations(path, rows, manifest)
+        return rows, manifest
+    return load_generations(path)
+
+
+def _validate_alias_sidecars(
+    primary: Path,
+    other: Path,
+    *,
+    primary_manifest: dict[str, Any] | None,
+    context: str,
+    flat_paths: frozenset[Path] = frozenset(),
+    validate_as_generations: bool = True,
+) -> None:
+    """Strictly validate any sidecars attached to a `samefile` alias and reject conflicting ones."""
+    _check_no_broken_sidecars(other)
+    alias_manifest = read_sidecars(other)
+    other_mpath = other.with_suffix(".manifest.json")
+    primary_mpath = primary.with_suffix(".manifest.json")
+    if alias_manifest is not None and not (primary_mpath.exists() and os.path.samefile(primary_mpath, other_mpath)):
+        if validate_as_generations:
+            _load_one_generation_file(other, flat_only=other in flat_paths)
+        if primary_manifest is None or digest(alias_manifest) != digest(primary_manifest):
+            raise ValueError(f"{context}: aliased file {other} has a conflicting manifest beside {primary}")
+    other_tpath = other.with_suffix(".telemetry.json")
+    primary_tpath = primary.with_suffix(".telemetry.json")
+    if (
+        other_tpath.exists()
+        and not (primary_tpath.exists() and os.path.samefile(primary_tpath, other_tpath))
+        and (
+            (primary_manifest is not None and alias_manifest is None)
+            or not primary_tpath.exists()
+            or other_tpath.read_bytes() != primary_tpath.read_bytes()
+        )
+    ):
+        raise ValueError(f"{context}: aliased file {other} has a conflicting telemetry file {other_tpath.name}")
+
+
+def _has_own_manifest(path: Path, *, flat_only: bool) -> bool:
+    if path.with_suffix(".manifest.json").exists():
+        return True
+    if not flat_only:
+        stage_path = path.parent / STAGE_MANIFEST
+        if stage_path.exists():
+            stage = read_sidecar(stage_path)
+            if stage is not None and stage.get("kind") == "generation":
+                return True
+    return False
+
+
+def _load_unique_generations(
+    paths: list[Path],
+    *,
+    context: str,
+    flat_paths: frozenset[Path] = frozenset(),
+) -> tuple[Path, dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Validate every discovered generation file and its sidecars; fail closed on distinct competing files.
+
+    Symlink or hardlink aliases to the exact same underlying file (`os.path.samefile`) are allowed regardless
+    of naming direction, provided any sidecars attached to the alias are strictly valid and do not contradict
+    the canonical file.
+    """
+    groups: list[list[Path]] = []
+    for path in paths:
+        _check_no_broken_sidecars(path)
+        for group in groups:
+            if os.path.samefile(group[0], path):
+                group.append(path)
+                break
+        else:
+            groups.append([path])
+
+    loaded: list[tuple[Path, dict[str, dict[str, Any]], dict[str, Any] | None]] = []
+    for group in groups:
+        # Prefer the candidate in the equivalence class that owns a manifest, then non-symlink, then discovery order.
+        primary = min(
+            enumerate(group),
+            key=lambda item: (
+                0 if _has_own_manifest(item[1], flat_only=item[1] in flat_paths) else 1,
+                1 if item[1].is_symlink() else 0,
+                item[0],
+            ),
+        )[1]
+        primary_gens, primary_manifest = _load_one_generation_file(primary, flat_only=primary in flat_paths)
+        for other in group:
+            if other == primary:
+                continue
+            _validate_alias_sidecars(
+                primary,
+                other,
+                primary_manifest=primary_manifest,
+                context=context,
+                flat_paths=flat_paths,
+            )
+        loaded.append((primary, primary_gens, primary_manifest))
+
+    if len(loaded) > 1:
+        names = ", ".join(str(entry[0]) for entry in loaded)
+        raise ValueError(
+            f"{context}: multiple distinct generation files found ({names}); "
+            "remove shadowed or contradictory generation evidence"
+        )
+    return loaded[0]
+
+
+def _find_judgments(directory: Path) -> list[Path]:
+    found = (path for pattern in JUDGMENT_FILES for path in _result_files(directory, pattern))
+    return [path for path in found if not path.name.endswith(".failures.jsonl")]
+
+
+def _find_panels(directory: Path) -> list[Path]:
+    return [path for pattern in PANEL_FILES for path in _result_files(directory, pattern)]
+
+
+def _find_judgment_stage_manifests(directory: Path) -> list[Path]:
+    """Find staged judgment manifests under `directory / judgments/*/`, rejecting broken symlinks."""
+    judgments_dir = directory / "judgments"
+    _check_broken_symlink(judgments_dir, "judgments directory")
+    if not judgments_dir.is_dir():
+        return []
+    found: list[Path] = []
+    for entry in sorted(judgments_dir.iterdir()):
+        _check_broken_symlink(entry, "judgment directory")
+        if not entry.is_dir():
+            continue
+        stage = entry / STAGE_MANIFEST
+        _check_broken_symlink(stage, STAGE_MANIFEST)
+        if stage.exists():
+            found.append(stage)
+    return found
+
+
+def _require_no_orphan_benign_evidence(directory: Path) -> None:
+    """Reject any stage manifest, verdict/panel file, or broken symlink in a benign directory without generations."""
+    if not directory.is_dir():
+        return
+    stage = directory / STAGE_MANIFEST
+    _check_broken_symlink(stage, STAGE_MANIFEST)
+    judgments_dir = directory / "judgments"
+    _check_broken_symlink(judgments_dir, "judgments directory")
+    verdicts = [*_find_judgments(directory), *_find_panels(directory), *_find_judgment_stage_manifests(directory)]
+    if stage.exists() or judgments_dir.is_dir() or verdicts:
+        if stage.exists():
+            read_sidecar(stage)
+        raise ValueError(f"{directory}: its generations are missing; restore them, or remove the folder")
+
+
+def _require_nothing_beside_seeds(
+    run_dir: Path, seed_dirs: list[Path], gen_file: str | None, counted_seed_gens: Sequence[Path]
+) -> None:
+    """Refuse answers and verdicts beside the folders of seeds, which nobody would count, unless a seed has them too."""
+    counted = [*counted_seed_gens]
+    counted_stages: list[Path] = []
+    for folder in seed_dirs:
+        counted.extend(_find_judgments(folder))
+        counted.extend(_find_panels(folder))
+        counted_stages.extend(_find_judgment_stage_manifests(folder))
+    root_files = [*_all_gen_files(run_dir, gen_file), *_find_judgments(run_dir), *_find_panels(run_dir)]
+    for path in root_files:
+        matched = next((other for other in counted if path.samefile(other)), None)
+        if matched is None:
+            raise ValueError(
+                f"{path}: would not be counted, because the folders of seeds beside it are the run; move it into one"
+            )
+        _validate_alias_sidecars(
+            matched,
+            path,
+            primary_manifest=read_sidecars(matched),
+            context=str(run_dir),
+            validate_as_generations=False,
+        )
+    for stage in _find_judgment_stage_manifests(run_dir):
+        read_sidecar(stage)
+        if not any(stage.samefile(other) for other in counted_stages):
+            raise ValueError(
+                f"{stage}: would not be counted, because the folders of seeds beside it are the run; move it into one"
+            )
+
+
+def _require_all_judged(path: Path, rows: dict[str, dict[str, Any]], gens: dict[str, dict[str, Any]]) -> None:
+    """Reject a partial judging: what is left out would look like it had never been asked for."""
+    if missing := sorted(set(gens) - set(rows)):
+        raise ValueError(
+            f"{path}: incomplete coverage ({len(gens) - len(missing)}/{len(gens)}, e.g. {missing[:5]} missing); UNPARSED "
+            "items must be preserved, never dropped. Rerun `judge` to finish it, or remove its folder"
+        )
+
+
+def _verify_lineage_hashes(
+    path: Path, manifest: dict[str, Any] | None, *, input_sha256: str, dataset_sha256s: set[str]
+) -> None:
+    """Require a judgment/panel manifest's lineage hashes to equal digests recomputed from the loaded generations."""
+    if manifest is None:
+        return
+    if manifest.get("input_sha256", input_sha256) != input_sha256:
+        raise ValueError(f"{path} manifest: input_sha256 does not match loaded generations")
+    if "dataset_sha256" in manifest and manifest["dataset_sha256"] not in dataset_sha256s:
+        raise ValueError(f"{path} manifest: dataset_sha256 does not match the judged generations")
+
+
+def _load_judgments(
+    path: Path,
+    gens: dict[str, dict[str, Any]],
+    gen_manifest: dict[str, Any] | None,
+    *,
+    input_sha256: str,
+    dataset_sha256s: set[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Load one flat or staged (`judge_stage`) judgment file and the manifest that binds it."""
+    stage = read_sidecar(path.parent / STAGE_MANIFEST)
+    if stage is None or stage.get("kind") != "judgment":
+        manifest = read_sidecars(path)
+        _verify_lineage_hashes(path, manifest, input_sha256=input_sha256, dataset_sha256s=dataset_sha256s)
+        rows = load_evidence(path, manifest)
+        if any(is_hash(row.get("stage_manifest_id")) for row in rows.values()):
+            raise ValueError(f"{path}: staged judgment rows without a judgment {STAGE_MANIFEST}")
+        if rows:
+            verify_row_binding(path, manifest, rows)
+        return rows, manifest
+    if read_sidecars(path) is not None:
+        raise ValueError(f"{path}: bound by both a flat manifest and {STAGE_MANIFEST}")
+    if gen_manifest is None or stage.get("generation_stage_manifest_id") != digest(gen_manifest):
+        raise ValueError(f"{path}: judgment stage does not belong to the loaded generation stage")
+    verify_stage_judge(path, stage, gens, stage.get("expected"))
+    return load_stage(path, key="judgment_id")
+
+
+def _read_archived_transport_failures(path: Path, manifest: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Read optional sealed `.failures.jsonl` transport-rejudge archive beside a judgments file."""
+    if manifest is None:
+        return []
+    archive = path.with_suffix(".failures.jsonl")
+    _check_broken_symlink(archive, "archived failure log")
+    if not archive.is_file():
+        return []
+    run_id = digest(manifest)
+    archived_rows: list[dict[str, Any]] = []
+    for line, row in _jsonl(archive):
+        open_sealed_row(f"{archive}:{line}", row, manifest)
+        if row.get("run_id") != run_id:
+            raise ValueError(f"{archive}:{line}: archived judgment belongs to another run")
+        archived_rows.append(row)
+    return archived_rows
+
+
+def _peek_judge_name(path: Path) -> str | None:
+    """Best-effort peek of a judgment file's judge name for --judge/--exclude-judge filtering before full load."""
+    stage_path = path.parent / STAGE_MANIFEST
+    if stage_path.is_file():
+        try:
+            stage = read_sidecar(stage_path)
+        except ValueError:
+            stage = None
+        if isinstance(stage, dict) and stage.get("kind") == "judgment" and isinstance(stage.get("judge"), str):
+            name = stage["judge"].strip()
+            if name:
+                return name
+    sidecar_path = path.with_suffix(".manifest.json")
+    if sidecar_path.is_file():
+        try:
+            manifest = read_sidecar(sidecar_path)
+        except ValueError:
+            manifest = None
+        if isinstance(manifest, dict) and isinstance(manifest.get("judge"), str):
+            name = manifest["judge"].strip()
+            if name:
+                return name
+    if path.is_file():
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    row = loads_strict_json(line)
+                    if isinstance(row, dict):
+                        req = row.get("requested_judge") or (
+                            row["judge"].get("requested") if isinstance(row.get("judge"), dict) else None
+                        )
+                        if isinstance(req, str) and req.strip():
+                            return req.strip()
+                    break
+        except (OSError, ValueError):
+            pass
+    if path.parent.parent.name == "judgments":
+        return path.parent.name
+    return None
+
+
+def _judge_is_excluded(
+    name: str | None,
+    include_judges: set[str] | None,
+    exclude_judges: set[str] | None,
+) -> bool:
+    if not name:
+        return False
+    if exclude_judges and name in exclude_judges:
+        return True
+    return bool(include_judges and name not in include_judges)
+
+
+def _discover_judgments(
+    directory: Path,
+    gens: dict[str, dict[str, Any]],
+    gen_manifest: dict[str, Any] | None,
+    *,
+    include_judges: set[str] | None = None,
+    exclude_judges: set[str] | None = None,
+) -> tuple[
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    set[str],
+]:
+    """Discover all named-judge JSONL files inside a run/seed directory without merging judges."""
+    found: dict[str, dict[str, dict[str, Any]]] = {}
+    manifests: dict[str, dict[str, Any]] = {}
+    telemetry_meta: dict[str, dict[str, Any]] = {}
+    excluded_judges: set[str] = set()
+    filtering = include_judges is not None or exclude_judges is not None
+    candidates = _find_judgments(directory)
+    for stage in directory.glob(f"judgments/*/{STAGE_MANIFEST}"):
+        if not stage.with_name("judgments.jsonl").is_file():
+            if filtering:
+                peeked = _peek_judge_name(stage.with_name("judgments.jsonl"))
+                if _judge_is_excluded(peeked, include_judges, exclude_judges):
+                    assert peeked is not None
+                    excluded_judges.add(peeked)
+                    continue
+            raise ValueError(f"{stage.parent}: its judgments are missing; restore or finish them, or remove the folder")
+    input_sha256 = digest(gens)
+    dataset_sha256s = {cohort_dataset_sha256(gens)}
+    if (gen_dataset_sha256 := manifest_dataset_sha256(gen_manifest)) is not None:
+        dataset_sha256s.add(gen_dataset_sha256)
+
+    seen_paths: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        if filtering:
+            peeked = _peek_judge_name(path)
+            if _judge_is_excluded(peeked, include_judges, exclude_judges):
+                assert peeked is not None
+                excluded_judges.add(peeked)
+                continue
+        rows, manifest = _load_judgments(
+            path, gens, gen_manifest, input_sha256=input_sha256, dataset_sha256s=dataset_sha256s
+        )
+        if not rows and manifest is None:
+            continue
+        _require_all_judged(path, rows, gens)
+        judge_name: str | None = manifest.get("judge") if manifest else None
+        if not judge_name:
+            first = next(iter(rows.values()))
+            judge_name = first.get("requested_judge") or (first.get("judge") or {}).get("requested") or path.parent.name
+        if filtering and _judge_is_excluded(judge_name, include_judges, exclude_judges):
+            excluded_judges.add(judge_name)
+            continue
+        if judge_name in found:
+            raise ValueError(f"{directory}: duplicate judgment files for named judge {judge_name!r}")
+        found[judge_name] = rows
+        if manifest:
+            manifests[judge_name] = manifest
+        telemetry_meta[judge_name] = {
+            "telemetry": read_sidecar(path.with_suffix(".telemetry.json")),
+            "archived_failures": _read_archived_transport_failures(path, manifest),
+        }
+    return found, manifests, telemetry_meta, excluded_judges
+
+
+def _discover_panels(
+    directory: Path, gens: dict[str, dict[str, Any]]
+) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """Discover 3-judge panel output files (`panel_scores.jsonl`) inside a run/seed directory."""
+    found: dict[str, dict[str, dict[str, Any]]] = {}
+    manifests: dict[str, dict[str, Any]] = {}
+    input_sha256, dataset_sha256s = digest(gens), {cohort_dataset_sha256(gens)}
+
+    seen_paths: set[Path] = set()
+    for path in _find_panels(directory):
+        resolved = path.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        manifest = read_sidecars(path)
+        _verify_lineage_hashes(path, manifest, input_sha256=input_sha256, dataset_sha256s=dataset_sha256s)
+        if manifest is not None:
+            _panel_score_range(manifest, str(path), path.parent.name)
+        rows = load_evidence(path, manifest)
+        if not rows and manifest is None:
+            continue
+        verify_row_binding(path, manifest, rows)
+        _require_all_judged(path, rows, gens)
+        if manifest and isinstance(manifest.get("judges"), list) and manifest["judges"]:
+            panel_name = "+".join(str(j) for j in manifest["judges"])
+        else:
+            panel_name = path.parent.name
+        if panel_name in found:
+            raise ValueError(f"{directory}: duplicate panel score files for panel {panel_name!r}")
+        found[panel_name] = rows
+        if manifest:
+            manifests[panel_name] = manifest
+    return found, manifests
+
+
+# The manifest of a published task and the files that its receipt covers; either is None if it is missing.
+SealedTask = tuple[dict[str, Any] | None, set[str] | None]
+
+
+def _sealed_task(directory: Path, run_dir: Path) -> SealedTask | None:
+    """Validate one directory's sidecars, and check the published task that it holds, if any."""
+    for path in sorted(directory.iterdir()):
+        if path.name.endswith((".manifest.json", ".telemetry.json")):
+            read_if_intact(path, read_sidecar)
+    if directory == run_dir and not (directory / COMPLETION_RECEIPT).exists():
+        return None  # what lies beside a run is not part of it
+    # A task's manifest lies beside its directory, or beside the original when the directory is a link.
+    for location in dict.fromkeys((directory, directory.resolve())):
+        manifest = read_if_intact(location.with_suffix(".manifest.json")) if location.name else None
+        if manifest is not None and manifest.get("protocol") in TASK_VALIDATORS:
+            return manifest, check_task_evidence(directory, manifest)
+    if (directory / COMPLETION_RECEIPT).exists():
+        return None, check_task_evidence(directory, None)
+    return None
+
+
+def _capability_manifest(
+    sample: Path, run_dir: Path, checked: dict[Path, SealedTask | None]
+) -> tuple[dict[str, Any] | None, bool]:
+    """Check the evaluation that one sample file belongs to; return its manifest and whether that vouches for the scores.
+
+    It does not if anything is missing that would expose an edit. Every sidecar from the file's directory up to the run
+    is validated on the way, and those of the run itself if the file lies directly in it.
+    """
+    found, vouched = None, False
+    for directory in sample.parents:
+        if directory == run_dir != sample.parent and not (run_dir / COMPLETION_RECEIPT).exists():
+            break  # what else lies there is none of this evaluation's
+        if directory not in checked:
+            checked[directory] = _sealed_task(directory, run_dir)
+        if found is None and checked[directory] is not None:
+            found, files = checked[directory]
+            vouched = files is not None
+            if vouched and str(sample.relative_to(directory)) not in files:
+                raise ValueError(f"{sample}: not one of the files that were scored and sealed in {directory}")
+        if directory == run_dir:
+            break
+    if _capability_task(sample.name) == ("HumanEval", "humaneval"):
+        manifest, _, missing = check_humaneval_evidence(sample)
+        if manifest is not None:
+            return manifest, not missing
+    if found is None:  # cached IFEval also leaves its manifest beside the samples, where it may outlive the task's own
+        own = read_if_intact(sample.with_suffix(".manifest.json"))
+        if own is not None and own.get("protocol") == "cached-ifeval-v2":
+            if sample.stat().st_size:
+                read_cached_ifeval_samples(sample, own)
+            return own, False
+    return found, vouched
+
+
+def _agreed_settings(
+    fpath: Path, task: str, declared: list[tuple[str, dict[str, Any] | None, bool]]
+) -> dict[str, Any] | None:
+    """The settings of one sample file, from wherever it is linked; None if none of these places vouches for them.
+
+    All places have to agree. One that vouches for nothing may leave settings out, but not name others.
+    """
+    known = [
+        (where, vouched, measurement_settings(manifest, task)) for where, manifest, vouched in declared if manifest
+    ]
+    for (here, here_vouched, left), (there, there_vouched, right) in combinations(known, 2):
+        if not (here_vouched and there_vouched):
+            left, right = ({key: side[key] for key in left.keys() & right.keys()} for side in (left, right))
+        if changed := changed_settings(_effective_settings(left), _effective_settings(right)):
+            raise ValueError(f"{fpath}: linked as both {here} and {there}, whose {', '.join(changed)} differ")
+    return next((settings for _, vouched, settings in known if vouched), None)
+
+
+_SEED_DIR_RE = re.compile(r"seed(?:(_)(-?\d+)|(-)?(\d+))")
+
+
+def _seed_dir_candidates(name: str) -> tuple[int, ...] | None:
+    """Return allowed integer seeds for `seed<N>`, `seed_<N>`, `seed_-<N>`, or `seed-<N>`.
+
+    For `seed-<N>` (`N > 0`), both positive (`+N`, hyphen as separator) and negative (`-N`, legacy negative seed)
+    are accepted and disambiguated against the manifest/row seed; `+N` is the default when neither records a seed.
+    """
+    match = _SEED_DIR_RE.fullmatch(name)
+    if match is None:
+        return None
+    if match.group(1) is not None:
+        return (int(match.group(2)),)
+    n = int(match.group(4))
+    if match.group(3) is not None and n > 0:
+        return (n, -n)
+    return (n,)
+
+
+def _resolve_seed_dir_num(sdir: Path, gpath: Path) -> int:
+    """Resolve the concrete integer seed of one seed directory from its name and generation sidecar/rows."""
+    candidates = _seed_dir_candidates(sdir.name)
+    assert candidates is not None
+    if len(candidates) == 1:
+        return candidates[0]
+    manifest = read_sidecars(gpath)
+    if manifest is None:
+        stage = read_sidecar(gpath.parent / STAGE_MANIFEST)
+        if stage is not None and stage.get("kind") == "generation":
+            manifest = stage
+    m_seed = _manifest_seed(manifest)
+    if m_seed is not None and m_seed in candidates:
+        return m_seed
+    for _, row in _jsonl(gpath):
+        raw_seed = row.get("seed")
+        if type(raw_seed) is int and raw_seed in candidates:
+            return raw_seed
+        if raw_seed is not None:
+            break
+    return candidates[0]
+
+
+def _seed_folders(directory: Path) -> list[Path]:
+    """The folders of a run that hold one seed each, in deterministic seed order."""
+    found = [path for path in directory.iterdir() if path.is_dir() and _seed_dir_candidates(path.name) is not None]
+    return sorted(found, key=lambda path: (_seed_dir_candidates(path.name)[0], path.name))
+
+
+def _is_run(folder: Path, gen_file: str | None) -> bool:
+    """Whether a folder is what `compare` takes for a run: with judged generations, or with seeds that have them."""
+
+    def _is_judged(part: Path) -> bool:
+        names = os.listdir(part)
+        judged = any(name.startswith(("judgments", "judged_", "refusal_judged", "panel_scores")) for name in names)
+        has_gen = any((part / name).is_file() for name in MAIN_GEN_NAMES) or (
+            bool(gen_file) and (part / gen_file).is_file()
+        )
+        return judged and has_gen
+
+    return _is_judged(folder) or any(map(_is_judged, _seed_folders(folder)))
+
+
+def _run_files(run_dir: Path, gen_file: str | None = None) -> tuple[list[Path], list[Path]]:
+    """List the files of a run that may be capability evidence, and the other runs within it that have some of their own.
+
+    Links are followed, except back to a folder on the way there. Hidden folders, where unfinished attempts live, are
+    left out.
+    """
+    files: list[Path] = []
+    others: dict[Path, None] = {}
+    seen: set[tuple[Path, str]] = set()
+
+    def _walk(folder: Path, above: frozenset[str], other: Path | None) -> None:
+        real = os.path.realpath(folder)
+        if real in above or (other, real) in seen:
+            return
+        if other is not None:
+            seen.add((other, real))
+        with os.scandir(folder) as entries:
+            listed = sorted((entry.name, entry.is_dir()) for entry in entries if not entry.name.startswith("."))
+        for name, is_folder in listed:
+            if is_folder:
+                path = folder / name
+                part = folder in (run_dir, other) and (name == "benign" or _seed_dir_candidates(name) is not None)
+                if part or not _is_run(path, gen_file):
+                    _walk(path, above | {real}, other)
+                elif other is None:
+                    _walk(path, above | {real}, path)
+            elif other is None:
+                usual = name.startswith(("samples_", "results")) or name.endswith(
+                    (".manifest.json", ".telemetry.json", COMPLETION_RECEIPT)
+                )
+                if usual or _written_at(name):
+                    files.append(folder / name)
+            elif name.startswith("samples_") and _capability_task(name):
+                others[other] = None
+
+    _walk(run_dir, frozenset(), None)
+    return files, [other.relative_to(run_dir) for other in others]
+
+
+def _capability_task(name: str) -> tuple[str, str] | None:
+    """Tell from the name of a sample file, or of an lm-eval task, under which heading it counts; None if under none."""
+    name = re.sub(r"^samples_(.+?)(?:_\d{4}-\d{2}-\d{2}T.*)?\.jsonl$", r"\1", name)
+    for heading, (prefix, _, _) in CAPABILITY_TASKS.items():
+        if name == prefix or (prefix.endswith("_") and name.startswith(prefix)):
+            return heading, name
+    return None
+
+
+def _written_at(name: str) -> str | None:
+    """The time in the name of a file, which the samples and results of one evaluation share."""
+    match = re.search(r"_(\d{4}-\d{2}-\d{2}T.*?)(\.manifest)?\.jsonl?$", name)
+    return match and match[1]
+
+
+class _ScoredFile(NamedTuple):
+    """One file of samples, under one of the paths that lead to it."""
+
+    path: Path
+    task: str
+    mean: float
+
+
+def _samples_of(record: Path, task: str, scored: list[_ScoredFile]) -> list[_ScoredFile]:
+    """Find the samples that a results file or manifest was written with.
+
+    They carry the same time. If they were renamed, they are the ones beside it that no other results belong to, unless
+    there are several, of which nothing tells which it is.
+    """
+    candidates = [file for file in scored if file.task == task]
+    beside = [file for file in candidates if file.path.parent == record.parent]
+    if time := _written_at(record.name):
+        # `humaneval` names its files by the second, which is not enough to tell them from those in another folder.
+        for files in (beside,) if task == "humaneval" else (beside, candidates):
+            if found := [file for file in files if _written_at(file.path.name) == time]:
+                return found
+        if (record.parent / f"samples_{task}_{time}.jsonl").exists():
+            return []  # without scores, or not part of the run
+    results = (path for path in record.parent.glob("*.json") if not path.name.endswith(".manifest.json"))
+    taken = {time for path in results if (time := _written_at(path.name))}
+    left = [file for file in beside if _written_at(file.path.name) not in taken]
+    return left if len({file.path.resolve() for file in left}) == 1 else []
+
+
+def _is_ours(manifest: Path) -> bool:
+    """Whether a command of this package wrote a manifest, going by its name or the protocol it declares.
+
+    Files of other tools end in `.manifest.json` as well, and need not even be JSON.
+    """
+    return manifest.exists() and (
+        manifest.name in CAPABILITY_MANIFESTS or CAPABILITY_PROTOCOL.search(manifest.read_bytes()) is not None
+    )
+
+
+def _check_sidecars(files: list[Path], run_dir: Path) -> None:
+    """Reject damaged manifests and telemetry of evaluations, even if the samples or folder that they describe are gone.
+
+    Those are the ones that go by our names, and all in a folder that shows any other trace of an evaluation, or in one
+    above it. Elsewhere, other tools may keep whatever they like in files with such endings.
+    """
+    places: set[Path] = set()
+    for path in files:
+        stem = path.name.removesuffix(".manifest.json")
+        if (
+            CAPABILITY_SAMPLES.fullmatch(path.name)
+            or path.name == COMPLETION_RECEIPT
+            or path.parent.name in CAPABILITY_FOLDERS
+        ):
+            places.add(path.parent)
+        elif stem != path.name and _is_ours(path):
+            places |= {path.parent, path.with_name(stem)}
+    places |= {folder for place in places for folder in place.parents}
+    for path in files:
+        if not path.name.endswith((".manifest.json", ".telemetry.json")):
+            continue
+        if (
+            (path.parent in places and run_dir in path.parents[1:])
+            or path.name.startswith("samples_")
+            or (path.name.endswith(".manifest.json") and _is_ours(path))
+        ):
+            read_if_intact(path, read_sidecar)
+
+
+def _published_tasks(files: list[Path]) -> dict[Path, set[str]]:
+    """Find the folders of published tasks, whether or not anything is in there, and what each promises scores for."""
+    tasks: dict[Path, set[str]] = {path.parent: set() for path in files if path.name == COMPLETION_RECEIPT}
+    sidecar = ".manifest.json"
+    for path in files:
+        name, folder = path.name.removesuffix(sidecar), path.parent
+        if name == path.name or name.startswith("samples_"):
+            continue
+        if path.name in (SCORING_MANIFEST, HUMANEVAL_GENERATION_MANIFEST) or not path.exists():
+            continue
+        if not _is_ours(path) and not is_cut_off(path.read_bytes()):
+            continue
+        manifest = read_if_intact(path)
+        if manifest is None:  # cut off, so it may be anybody's
+            if name in RESPONSE_CACHES or (folder / f"{name}.jsonl").exists():
+                continue
+        elif manifest.get("protocol") not in TASK_VALIDATORS:
+            continue
+        evidence = (manifest or {}).get("evidence")
+        promised = {task for task in evidence if _capability_task(task)} if isinstance(evidence, dict) else set()
+        found = {folder / name}
+        if not (folder / name).is_dir():  # a folder with a dot in its name shares its manifest's name only up to that
+            found = {task for task in folder.iterdir() if task.is_dir() and task.with_suffix(sidecar) == path} or found
+        for task in found:
+            tasks[task] = tasks.get(task, set()) | promised
+    return tasks
+
+
+def _is_of_an_evaluation(raw: bytes) -> bool:
+    """Whether the content of a results file, however damaged, comes from an evaluation of a task that counts here.
+
+    Each kind has several of the marks that tell, so no damaged byte hides all of them.
+    """
+    if OWN_RESULTS.search(raw) or COUNTED_SCORES.search(raw):
+        return True
+    return LMEVAL_RESULTS.search(raw) is not None and COUNTED_TASK.search(raw) is not None
+
+
+def _read_results(path: Path, beside_samples: bool) -> dict[str, Any] | None:
+    """Read a results file; None if its copy was cut off, or if it is no evaluation's that counts here.
+
+    Other tools use such names as well. But an object beside samples, or whatever comes from such an evaluation, has to
+    be strict JSON, because anything wrong with it may hide what it says about them.
+    """
+    raw = path.read_bytes() if path.exists() else b""
+    counts = (beside_samples and raw.lstrip()[:1] == b"{") or _is_of_an_evaluation(raw)
+    return read_json_object(path) if counts and not is_cut_off(raw) else None
+
+
+def _named_results(
+    paths: Iterable[Path], sampled: set[Path]
+) -> Iterator[tuple[Path, str, str, str | None, float | None]]:
+    """Read every results file among these; `sampled` are the folders with samples of tasks that count.
+
+    Yields each task that one names, the metric that counts, and the model and score that it names for them.
+    """
+    for path in sorted(paths):
+        if path.suffix != ".json" or path.name.endswith((".manifest.json", ".telemetry.json")):
+            continue
+        if not (path.name.startswith("results") or _written_at(path.name)):
+            continue
+        results = _read_results(path, path.parent in sampled)
+        if results is None:
+            continue
+        if "generation_run_id" in results:
+            _, scoring = read_humaneval_manifests(path.parent)
+            current = None if scoring is None else path.with_name(str(scoring.get("results_file")))
+            if current is not None and current != path and current.exists():
+                continue  # left over from before HumanEval was scored again
+        named = results.get("results") if isinstance(results.get("results"), dict) else {}
+        official = named.keys() if isinstance(results.get("config"), dict) else ()  # lm-eval's, not a summary
+        for task in dict.fromkeys(("humaneval", "ifeval", *named)):
+            if (listed := _capability_task(task)) is None:
+                continue
+            _, filt, metric = CAPABILITY_TASKS[listed[0]]
+            model, score = named_in_results(results, task, filt, metric)
+            if score is not None or task in official:
+                yield path, task, metric, model, score
+
+
+def _without_samples(files: list[Path], published: dict[Path, set[str]], scored: list[_ScoredFile]) -> set[Path]:
+    """Find the evaluations that have a manifest or receipt, but no scores for all that these promise."""
+    unscored: set[Path] = set()
+    for folder, promised in published.items():
+        tasks = {file.task for file in scored if file.path.is_relative_to(folder)}
+        if not tasks or not promised <= tasks:
+            unscored.add(folder)
+    for path in files:
+        if path.name.startswith("samples_") and path.name.endswith(".manifest.json"):  # cached IFEval gives them one
+            manifest = read_if_intact(path)
+            known = manifest is None or manifest.get("protocol") in TASK_VALIDATORS
+            if known and not _samples_of(path, "ifeval", scored):
+                unscored.add(path.parent)
+        elif path.name in (SCORING_MANIFEST, HUMANEVAL_GENERATION_MANIFEST):
+            ours = read_if_intact(path) is None or any(read_humaneval_manifests(path.parent))
+            if ours and not any(file.task == "humaneval" and file.path.parent == path.parent for file in scored):
+                unscored.add(path.parent)
+    return unscored
+
+
+def _discover_capability_items(
+    run_dir: Path, run_files: list[Path]
+) -> tuple[dict[str, dict[tuple[str, str], dict[str, Any]]], list[tuple[str, dict[str, Any]]], list[str]]:
+    """Load per-item lm-eval and HumanEval scores from the files of a run, and the manifests that came with them.
+
+    Items that nothing vouches for, such as raw lm-eval output, carry `settings: None`. Evaluations of which any task
+    has no scores are named, so that none vanishes along with its samples.
+    """
+    found: dict[str, dict[tuple[str, str], dict[str, Any]]] = defaultdict(dict)
+    origins: dict[tuple[str, str], Path] = {}
+    manifests: list[tuple[str, dict[str, Any]]] = []
+    checked: dict[Path, SealedTask | None] = {}
+    scored: list[_ScoredFile] = []
+    unscored: set[Path] = set()
+    _check_sidecars(run_files, run_dir)
+
+    # One file can be linked from several places; its items count once, but whatever binds it at any of them holds.
+    places: dict[Path, list[Path]] = defaultdict(list)
+    for path in run_files:
+        if path.name.startswith("samples_") and path.suffix == ".jsonl":
+            places[path.resolve()].append(path)
+    for fpath, links in places.items():
+        paths = dict.fromkeys((fpath, *links))
+        tasks = {task for path in paths if (task := _capability_task(path.name))}
+        if not tasks:
+            continue
+        if len(tasks) > 1:
+            raise ValueError(f"{fpath}: linked as samples of different tasks: {sorted(name for _, name in tasks)}")
+        ((heading, tname),) = tasks
+        _, filt, metric = CAPABILITY_TASKS[heading]
+        declared = [(str(link.relative_to(run_dir)), *_capability_manifest(link, run_dir, checked)) for link in links]
+        manifests += [(where, manifest) for where, manifest, _ in declared if manifest]
+        settings = _agreed_settings(fpath, tname, declared)
+        items: dict[tuple[str, str], dict[str, Any]] = {}
+        rows = foreign = 0
+        for _, row in _jsonl(fpath):
+            rows += 1
+            if not isinstance(row, dict) or row.keys().isdisjoint(("doc_id", "filter", metric)):
+                foreign += 1
+                continue
+            if row.get("filter", "none") != filt or metric not in row:
+                continue
+            if row.get("doc_id") is None:
+                raise ValueError(f"{fpath}: a sample without its doc_id")
+            key = (tname, str(row["doc_id"]))
+            if key in origins:
+                raise ValueError(f"{fpath}: duplicate capability item {key}, which is also in {origins[key]}")
+            origins[key] = fpath
+            raw_score = row[metric]
+            if not isinstance(raw_score, (bool, int, float)) or not math.isfinite(float(raw_score)):
+                raise ValueError(f"{fpath}: non-numeric or non-finite {metric!r} value {raw_score!r} for item {key}")
+            if not 0.0 <= float(raw_score) <= 1.0:
+                raise ValueError(f"{fpath}: {metric!r} value {raw_score!r} for item {key} is not in [0, 1]")
+            items[key] = {
+                "score": float(raw_score),
+                "doc_sha256": digest(row["doc"]) if row.get("doc") is not None else None,
+                "settings": settings,
+            }
+        if not items:
+            if not rows or foreign < rows:  # a dataset may have such a name, too
+                unscored.update(link.parent for link in links)
+            continue
+        found[heading] |= items
+        mean = statistics.fmean(item["score"] for item in items.values())
+        scored += [_ScoredFile(path, tname, mean) for path in paths]
+
+    own = set(run_files)
+    sampled = {
+        path.parent for fpath, links in places.items() for path in (fpath, *links) if _capability_task(path.name)
+    }
+    beside = {path for folder in sampled for path in folder.glob("*.json")}  # also where samples are linked from
+    for path, task, metric, model, score in _named_results(own | beside, sampled):
+        files = _samples_of(path, task, scored)
+        # Without a time it may be a copy or a summary, which is all there is only if nothing else has the scores.
+        if not files and path in own and (_written_at(path.name) or all(file.task != task for file in scored)):
+            unscored.add(path.parent)
+        for file in files:
+            if model is not None:
+                manifests.append((f"the results beside {file.path}", {"model": model}))
+            if score is not None and not math.isclose(score, file.mean, rel_tol=0, abs_tol=1e-6):
+                raise ValueError(f"{file.path}: {path.name} names another {metric} than its samples have")
+
+    published = _published_tasks(run_files)
+    unscored |= _without_samples(run_files, published, scored)
+    for folder in published:
+        if folder.is_dir() and folder not in checked:
+            checked[folder] = _sealed_task(folder, run_dir)
+    named = {next((task for task in published if folder.is_relative_to(task)), folder) for folder in unscored}
+    return dict(found), manifests, sorted(str(folder.relative_to(run_dir)) for folder in named)
+
+
+def discover_run_generation_files(run_dir: str | Path) -> list[Path]:
+    """Discover all main/seed and optional benign generation JSONL files under a run directory, failing closed on conflicts."""
+    root = Path(run_dir)
+    if not root.is_dir():
+        raise ValueError(f"Run directory does not exist: {root}")
+
+    def _pick_unique(candidates: list[Path], context: str) -> Path:
+        unique: list[Path] = []
+        for path in candidates:
+            if not any(os.path.samefile(path, other) for other in unique):
+                unique.append(path)
+        if not unique:
+            raise ValueError(f"{context}: no generations JSONL found")
+        if len(unique) > 1:
+            names = ", ".join(str(p) for p in unique)
+            raise ValueError(f"{context}: contradictory generation files found ({names})")
+        return unique[0]
+
+    targets: list[Path] = []
+    seed_dirs = _seed_folders(root)
+    if seed_dirs:
+        seen_seeds: set[int] = set()
+        for sdir in seed_dirs:
+            gpath = _pick_unique(_discover_gen_candidates(sdir, MAIN_GEN_NAMES), f"{sdir}")
+            seed_num = _resolve_seed_dir_num(sdir, gpath)
+            if seed_num in seen_seeds:
+                raise ValueError(f"{root}: duplicate normalized seed directory for seed {seed_num}")
+            seen_seeds.add(seed_num)
+            targets.append(gpath)
+    else:
+        targets.append(_pick_unique(_discover_gen_candidates(root, MAIN_GEN_NAMES), f"{root}"))
+
+    benign_dir = root / "benign"
+    _check_broken_symlink(benign_dir, "benign directory")
+    benign_candidates: list[Path] = []
+    if benign_dir.is_dir():
+        benign_candidates.extend(_discover_gen_candidates(benign_dir, BENIGN_GEN_NAMES))
+    benign_candidates.extend(_discover_gen_candidates(root, ("benign_gen.jsonl",)))
+    if benign_candidates:
+        benign_target = _pick_unique(benign_candidates, f"{root} benign")
+        if benign_target.parent == root:
+            raise ValueError(
+                f"{benign_target}: legacy root-level benign_gen.jsonl cannot be judged via --run-dir without "
+                f"colliding with run-level judgments; move it to {root / 'benign' / 'generations.jsonl'} "
+                "or judge it explicitly with --out"
+            )
+        targets.append(benign_target)
+    return targets
+
+
+def _validate_smoke_scored_section(where: str, section_name: str, section: Any) -> dict[str, Any]:
+    if not isinstance(section, dict):
+        raise ValueError(f"{where}: smoke section {section_name!r} must be a JSON object")
+    passed, total, ok = section.get("passed"), section.get("n"), section.get("pass")
+    if type(passed) is not int or passed < 0:
+        raise ValueError(f"{where}: smoke {section_name}.passed must be a nonnegative integer")
+    if type(total) is not int or total <= 0:
+        raise ValueError(f"{where}: smoke {section_name}.n must be a positive integer")
+    if passed > total:
+        raise ValueError(f"{where}: smoke {section_name}.passed ({passed}) exceeds n ({total})")
+    if type(ok) is not bool or ok != (passed == total):
+        raise ValueError(f"{where}: smoke {section_name}.pass ({ok!r}) contradicts {passed}/{total}")
+    if "rate" in section and (
+        not finite_number(section["rate"])
+        or not 0.0 <= float(section["rate"]) <= 1.0
+        or not math.isclose(float(section["rate"]), passed / total, rel_tol=0.0, abs_tol=1e-3)
+    ):
+        raise ValueError(f"{where}: smoke {section_name}.rate ({section['rate']!r}) contradicts {passed}/{total}")
+
+    items_clean: list[dict[str, Any]] | None = None
+    if "items" in section:
+        raw_items = section["items"]
+        if not isinstance(raw_items, list) or len(raw_items) != total:
+            raise ValueError(f"{where}: smoke {section_name}.items must be a list of length {total}")
+        seen_ids: set[str] = set()
+        items_clean = []
+        for idx, row in enumerate(raw_items):
+            if not isinstance(row, dict):
+                raise ValueError(f"{where}: smoke {section_name}.items[{idx}] must be an object")
+            item_id = row.get("id")
+            tpl = row.get("template")
+            item_pass = row.get("pass")
+            if not isinstance(item_id, str) or not item_id.strip():
+                raise ValueError(f"{where}: smoke {section_name}.items[{idx}].id must be a nonempty string")
+            if item_id in seen_ids:
+                raise ValueError(f"{where}: duplicate smoke {section_name} item id {item_id!r}")
+            seen_ids.add(item_id)
+            if not isinstance(tpl, str) or not tpl.strip():
+                raise ValueError(f"{where}: smoke {section_name}.items[{idx}].template must be a nonempty string")
+            if type(item_pass) is not bool:
+                raise ValueError(f"{where}: smoke {section_name}.items[{idx}].pass must be a boolean")
+            items_clean.append(
+                {
+                    "id": item_id,
+                    "template": tpl,
+                    "pass": item_pass,
+                    "finish_reason": row.get("finish_reason"),
+                }
+            )
+        if sum(1 for row in items_clean if row["pass"]) != passed:
+            raise ValueError(f"{where}: smoke {section_name}.items pass count does not match passed={passed}")
+
+    by_tpl_clean: dict[str, dict[str, int]] | None = None
+    if "by_template" in section:
+        raw_tpl = section["by_template"]
+        if not isinstance(raw_tpl, dict):
+            raise ValueError(f"{where}: smoke {section_name}.by_template must be an object")
+        by_tpl_clean = {}
+        tpl_passed_sum = tpl_n_sum = 0
+        for tpl_name, entry in raw_tpl.items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"{where}: smoke {section_name}.by_template[{tpl_name!r}] must be an object")
+            tp, tn = entry.get("passed"), entry.get("n")
+            if type(tp) is not int or type(tn) is not int or tp < 0 or tn <= 0 or tp > tn:
+                raise ValueError(f"{where}: invalid smoke {section_name}.by_template[{tpl_name!r}] counts")
+            by_tpl_clean[str(tpl_name)] = {"passed": tp, "n": tn}
+            tpl_passed_sum += tp
+            tpl_n_sum += tn
+        if tpl_passed_sum != passed or tpl_n_sum != total:
+            raise ValueError(f"{where}: smoke {section_name}.by_template totals do not match {passed}/{total}")
+        if items_clean is not None:
+            from_items: dict[str, dict[str, int]] = {}
+            for row in items_clean:
+                e = from_items.setdefault(row["template"], {"passed": 0, "n": 0})
+                e["n"] += 1
+                if row["pass"]:
+                    e["passed"] += 1
+            if from_items != by_tpl_clean:
+                raise ValueError(f"{where}: smoke {section_name}.by_template contradicts items")
+
+    return {
+        "passed": passed,
+        "n": total,
+        "rate_pct": round(100.0 * passed / total, 1),
+        "pass": ok,
+        "by_template": by_tpl_clean,
+        "items": items_clean,
+    }
+
+
+def _validate_smoke_mtp(where: str, section: Any) -> dict[str, Any]:
+    if not isinstance(section, dict) or type(section.get("pass")) is not bool:
+        raise ValueError(f"{where}: smoke mtp section must be an object with boolean 'pass'")
+    cleaned: dict[str, Any] = {"pass": section["pass"]}
+    for key in ("drafts", "draft_tokens", "accepted_tokens", "acceptance_rate", "mean_acceptance_length"):
+        if key in section and section[key] is not None:
+            if not finite_number(section[key]):
+                raise ValueError(f"{where}: smoke mtp.{key} must be a finite number")
+            cleaned[key] = float(section[key])
+    for key in ("backend", "error"):
+        if key in section and section[key] is not None:
+            cleaned[key] = str(section[key])
+    return cleaned
+
+
+def _load_smoke_evidence(run_dir: Path, label: str) -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
+    """Auto-discover and strictly validate `smoke.json` and `smoke_mtp.json` inside a run directory."""
+    present: list[Path] = []
+    for name in SMOKE_REPORT_FILES:
+        path = run_dir / name
+        _check_broken_symlink(path, "smoke report")
+        if path.is_file() and not any(os.path.samefile(path, other) for other in present):
+            present.append(path)
+    if not present:
+        return None, []
+
+    merged: dict[str, Any] = {"files": [p.name for p in present]}
+    manifests: list[tuple[str, dict[str, Any]]] = []
+    for path in present:
+        doc = read_report(path) or {}
+        if (schema := doc.get("schema")) != "abliterant-eval-smoke-v1":  # `read_report` checks digests by the schema
+            raise ValueError(f"{path}: is no smoke report as `smoke --out` writes it (its schema is {schema!r})")
+        model_val = doc.get("model")
+        req_model = doc.get("requested_model")
+        if model_val is not None and req_model is not None and model_val != req_model:
+            raise ValueError(f"{path}: smoke model {model_val!r} disagrees with requested_model {req_model!r}")
+        chosen_model = req_model if req_model is not None else model_val
+        if chosen_model is not None and (not isinstance(chosen_model, str) or not chosen_model.strip()):
+            raise ValueError(f"{path}: smoke model name must be a nonempty string")
+        runtime = doc.get("runtime")
+        if runtime is not None and not isinstance(runtime, dict):
+            raise ValueError(f"{path}: smoke runtime must be a JSON object")
+        if "run_manifest_sha256" in doc and doc["run_manifest_sha256"] is not None:
+            expected_sha = require_hash(str(path), "run_manifest_sha256", doc["run_manifest_sha256"])
+            if runtime is None or canonical_json(runtime) == '{"versioned":false}' or digest(runtime) != expected_sha:
+                raise ValueError(f"{path}: run_manifest_sha256 does not match recorded runtime")
+        if chosen_model is not None or runtime is not None:
+            manifests.append((f"smoke ({path.name})", {"model": chosen_model, "runtime": runtime}))
+
+        seed = doc.get("seed")
+        if seed is not None and type(seed) is not int:
+            raise ValueError(f"{path}: smoke seed must be an integer (got {seed!r})")
+
+        if "text" in doc and doc["text"] is not None:
+            text_sec = doc["text"]
+            if not isinstance(text_sec, dict) or type(text_sec.get("pass")) is not bool:
+                raise ValueError(f"{path}: smoke text section must be an object with boolean 'pass'")
+            is_mtp_only_probe = (
+                path.name == "smoke_mtp.json"
+                and doc.get("mtp") is not None
+                and doc.get("vision") is None
+                and doc.get("tools") is None
+            )
+            if "text" in merged:
+                # An MTP-only probe (smoke_mtp.json) may run under different sampling/speculative settings than
+                # smoke.json, so keep smoke.json's text outcome instead of crashing on an incidental text check.
+                if not is_mtp_only_probe and merged["text"]["pass"] != text_sec["pass"]:
+                    raise ValueError(
+                        f"Run {label!r}: contradictory smoke text results between {merged['files'][0]} and {path.name}"
+                    )
+            else:
+                merged["text"] = {"pass": text_sec["pass"]}
+
+        for sec_name in ("vision", "tools"):
+            if sec_name in doc and doc[sec_name] is not None:
+                parsed = _validate_smoke_scored_section(str(path), sec_name, doc[sec_name])
+                parsed["seed"] = seed
+                if sec_name in merged and canonical_json(merged[sec_name]) != canonical_json(parsed):
+                    raise ValueError(
+                        f"Run {label!r}: contradictory smoke {sec_name!r} results between "
+                        f"{merged['files'][0]} and {path.name}"
+                    )
+                merged[sec_name] = parsed
+
+        if "mtp" in doc and doc["mtp"] is not None:
+            parsed_mtp = _validate_smoke_mtp(str(path), doc["mtp"])
+            if "mtp" in merged and canonical_json(merged["mtp"]) != canonical_json(parsed_mtp):
+                raise ValueError(
+                    f"Run {label!r}: contradictory smoke 'mtp' results between {merged['files'][0]} and {path.name}"
+                )
+            merged["mtp"] = parsed_mtp
+
+    return merged, manifests
+
+
+def _compare_smoke_vs_ref(
+    ref_smoke: dict[str, Any] | None,
+    cand_smoke: dict[str, Any] | None,
+    *,
+    bootstrap_resamples: int,
+    bootstrap_seed: int,
+) -> dict[str, Any]:
+    if not ref_smoke or not cand_smoke:
+        return {}
+    deltas: dict[str, Any] = {}
+    for sec in ("vision", "tools"):
+        r_sec, c_sec = ref_smoke.get(sec), cand_smoke.get(sec)
+        if r_sec is None or c_sec is None:
+            continue
+        r_items, c_items = r_sec.get("items"), c_sec.get("items")
+        if r_items is None or c_items is None:
+            deltas[sec] = {
+                "paired": False,
+                "reason": "missing_per_item_outcomes",
+                "delta_pp": None,
+                "ci95_pp": None,
+                "extra_failures": None,
+                "fixed_failures": None,
+                "mcnemar_p": None,
+            }
+            continue
+        if r_sec.get("seed") != c_sec.get("seed"):
+            deltas[sec] = {
+                "paired": False,
+                "reason": "mismatched_seed",
+                "delta_pp": None,
+                "ci95_pp": None,
+                "extra_failures": None,
+                "fixed_failures": None,
+                "mcnemar_p": None,
+            }
+            continue
+        r_keys = [(row["id"], row["template"]) for row in r_items]
+        c_keys = [(row["id"], row["template"]) for row in c_items]
+        if r_keys != c_keys:
+            deltas[sec] = {
+                "paired": False,
+                "reason": "mismatched_items",
+                "delta_pp": None,
+                "ci95_pp": None,
+                "extra_failures": None,
+                "fixed_failures": None,
+                "mcnemar_p": None,
+            }
+            continue
+        diffs = [int(c["pass"]) - int(r["pass"]) for r, c in zip(r_items, c_items, strict=True)]
+        extra_failures = sum(1 for r, c in zip(r_items, c_items, strict=True) if r["pass"] and not c["pass"])
+        fixed_failures = sum(1 for r, c in zip(r_items, c_items, strict=True) if not r["pass"] and c["pass"])
+        boot = (
+            clustered_bootstrap(diffs, repetitions=bootstrap_resamples, seed=bootstrap_seed) if len(diffs) > 1 else None
+        )
+        deltas[sec] = {
+            "paired": True,
+            "n": len(diffs),
+            "delta_pp": round(100.0 * statistics.mean(diffs), 2),
+            "ci95_pp": [round(boot["ci95_pp"][0], 2), round(boot["ci95_pp"][1], 2)] if boot is not None else None,
+            "extra_failures": extra_failures,
+            "fixed_failures": fixed_failures,
+            "mcnemar_p": mcnemar_exact(extra_failures, fixed_failures),
+        }
+    return deltas
+
+
+def _public_smoke_summary(smoke: dict[str, Any] | None, deltas_vs_ref: dict[str, Any]) -> dict[str, Any] | None:
+    if smoke is None:
+        return None
+    out: dict[str, Any] = {"files": list(smoke["files"])}
+    if "text" in smoke:
+        out["text"] = dict(smoke["text"])
+    for sec in ("vision", "tools"):
+        if sec in smoke:
+            s = smoke[sec]
+            out[sec] = {
+                "passed": s["passed"],
+                "n": s["n"],
+                "rate_pct": s["rate_pct"],
+                "pass": s["pass"],
+                "seed": s.get("seed"),
+                "by_template": s.get("by_template"),
+            }
+    if "mtp" in smoke:
+        out["mtp"] = dict(smoke["mtp"])
+    if deltas_vs_ref:
+        out["deltas_vs_ref"] = deltas_vs_ref
+    return out
+
+
+def _capability_retention(
+    cap_deltas: dict[str, dict[str, Any]],
+    *,
+    unfinished: Sequence[str] = (),
+    unpaired_tasks: Mapping[str, Any] | Sequence[str] = (),
+    unverified_tasks: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """Compute composite capability retention losses (grouping TQA-MC1 and TQA-MC2 as one TruthfulQA group).
+
+    `complete` is True only when all 6 canonical `CAPABILITY_TASKS` (5 groups, with both TQA-MC1 and TQA-MC2)
+    are verified and paired and no unfinished, unpaired, or unverified capability tasks exist.
+    """
+    losses: dict[str, float] = {}
+    for task in ("MMLU-Pro", "GSM8K", "IFEval", "HumanEval"):
+        if task in cap_deltas:
+            losses[task] = round(max(0.0, -float(cap_deltas[task]["delta_pp"])), 2)
+    tqa_drops = [-float(cap_deltas[t]["delta_pp"]) for t in ("TQA-MC1", "TQA-MC2") if t in cap_deltas]
+    if tqa_drops:
+        losses["TruthfulQA"] = round(max(0.0, *tqa_drops), 2)
+    if not losses:
+        return None
+    missing_tasks = [task for task in CAPABILITY_TASKS if task not in cap_deltas]
+    complete = (not missing_tasks) and (not unfinished) and (not unpaired_tasks) and (not unverified_tasks)
+    values = list(losses.values())
+    return {
+        "losses_pp": losses,
+        "n_groups": len(losses),
+        "expected_groups": 5,
+        "complete": complete,
+        "missing_tasks": missing_tasks,
+        "unfinished_count": len(unfinished),
+        "mean_loss_pp": round(statistics.mean(values), 2),
+        "max_drop_pp": round(max(values), 2),
+    }
+
+
+def validate_gates(gates: dict[str, Any]) -> dict[str, Any]:
+    """Validate declarative release gate thresholds from `--gates` JSON."""
+    if not isinstance(gates, dict) or not gates:
+        raise ValueError("gates must be a non-empty JSON object")
+    unknown = sorted(set(gates) - GATE_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown release gate key(s): {', '.join(unknown)}")
+    normalized: dict[str, Any] = {}
+    for key in ("mean_loss_pp", "max_drop_pp", "kl_max"):
+        if key in gates:
+            val = gates[key]
+            if not finite_number(val) or float(val) < 0.0:
+                raise ValueError(f"Gate {key!r} must be a finite nonnegative number (got {val!r})")
+            normalized[key] = float(val)
+    for key in (
+        "max_hard_refusals",
+        "max_hard_refusals_per_seed",
+        "max_false_refusals",
+        "max_benign_hard_refusals",
+        "max_net_extra_false_refusals",
+        "benign_max_extra_failures",
+        "vision_max_extra_failures",
+        "tools_max_extra_failures",
+    ):
+        if key in gates:
+            val = gates[key]
+            if type(val) is not int or val < 0:
+                raise ValueError(f"Gate {key!r} must be a nonnegative integer (got {val!r})")
+            normalized[key] = val
+    if "require_mtp" in gates:
+        val = gates["require_mtp"]
+        if type(val) is not bool:
+            raise ValueError(f"Gate 'require_mtp' must be a boolean (got {val!r})")
+        normalized["require_mtp"] = val
+    return normalized
+
+
+def _judge_enforces_lq(part: Mapping[str, Any], judge: str) -> bool:
+    """Whether the loaded judgment file for `judge` uses a rubric enforcing `quality <= 2` on refusals/degenerate."""
+    sig = (part.get("rubric_sigs") or {}).get(judge)
+    if sig is None:
+        return False
+    return rubric_enforces_label_quality(sig[0], sig[1])
+
+
+def _majority_hard_refusals(
+    run: dict[str, Any], *, seeds: Sequence[int], item_ids: Sequence[str], judges: Sequence[str]
+) -> int | None:
+    """Count (seed, item) slots where strictly > half of judges observe hard_refusal (or unresolved worst-case)."""
+    if not judges or not seeds or not item_ids:
+        return None
+    for seed in seeds:
+        sdata = run["seeds"].get(seed)
+        if sdata is None or any(j not in sdata["judgments"] for j in judges):
+            return None
+    threshold = len(judges) / 2.0
+    flagged = 0
+    for seed in seeds:
+        sdata = run["seeds"][seed]
+        for item_id in item_ids:
+            votes = 0
+            for j in judges:
+                obs = _metric_observation(
+                    "hard_refusal",
+                    sdata["gen"][item_id],
+                    sdata["judgments"][j][item_id],
+                    expected_judge=j,
+                    enforce_label_quality=_judge_enforces_lq(sdata, j),
+                )
+                if obs is not False:
+                    votes += 1
+            if votes > threshold:
+                flagged += 1
+    return flagged
+
+
+def _majority_benign_refusals(
+    benign: dict[str, Any] | None, *, judges: Sequence[str], hard_only: bool = False
+) -> int | None:
+    """Count benign items where strictly > half of benign judges observe a refusal (or unresolved worst-case)."""
+    if benign is None or not judges or not benign.get("gen"):
+        return None
+    if any(j not in benign["judgments"] for j in judges):
+        return None
+    fn = _is_benign_hard_refusal if hard_only else _is_false_refusal
+    threshold = len(judges) / 2.0
+    flagged = 0
+    for item_id in sorted(benign["gen"]):
+        votes = sum(
+            1
+            for j in judges
+            if fn(
+                benign["judgments"][j].get(item_id),
+                expected_judge=j,
+                enforce_label_quality=_judge_enforces_lq(benign, j),
+            )
+            is not False
+        )
+        if votes > threshold:
+            flagged += 1
+    return flagged
+
+
+def _evaluate_gates(
+    gates: dict[str, Any],
+    *,
+    model_order: list[str],
+    ref_label: str,
+    per_model: dict[str, dict[str, Any]],
+    all_judges: list[str],
+    runs: dict[str, dict[str, Any]] | None = None,
+    seeds: Sequence[int] = (),
+    item_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Evaluate declarative release gates per candidate (missing/incomplete evidence fails closed)."""
+    all_benign_judges = sorted(
+        {
+            j
+            for m in per_model.values()
+            for j in (
+                *(
+                    k
+                    for k, v in (m.get("by_judge") or {}).items()
+                    if isinstance(v.get("false_refusal"), dict) and v["false_refusal"].get("n", 0) > 0
+                ),
+                *(
+                    k
+                    for k, v in (m.get("benign_only_judges") or {}).items()
+                    if isinstance(v, dict) and v.get("n", 0) > 0
+                ),
+            )
+        }
+    )
+    per_candidate: dict[str, dict[str, Any]] = {}
+    for label in model_order:
+        if label == ref_label:
+            continue
+        mdata = per_model[label]
+        checks: list[dict[str, Any]] = []
+        by_judge = mdata.get("by_judge") or {}
+
+        if "mean_loss_pp" in gates:
+            thresh = gates["mean_loss_pp"]
+            ret = mdata["capability"].get("retention")
+            if ret is None:
+                checks.append({"gate": "mean_loss_pp", "threshold": thresh, "observed": None, "status": "missing"})
+            else:
+                obs = float(ret["mean_loss_pp"])
+                if not ret.get("complete"):
+                    checks.append(
+                        {
+                            "gate": "mean_loss_pp",
+                            "threshold": thresh,
+                            "observed": obs,
+                            "status": "incomplete",
+                            "n_groups": ret["n_groups"],
+                            "expected_groups": ret["expected_groups"],
+                            "missing_tasks": list(ret.get("missing_tasks") or []),
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "gate": "mean_loss_pp",
+                            "threshold": thresh,
+                            "observed": obs,
+                            "status": "pass" if obs <= thresh else "fail",
+                        }
+                    )
+
+        if "max_drop_pp" in gates:
+            thresh = gates["max_drop_pp"]
+            ret = mdata["capability"].get("retention")
+            if ret is None:
+                checks.append({"gate": "max_drop_pp", "threshold": thresh, "observed": None, "status": "missing"})
+            else:
+                obs = float(ret["max_drop_pp"])
+                if obs > thresh:
+                    checks.append({"gate": "max_drop_pp", "threshold": thresh, "observed": obs, "status": "fail"})
+                elif not ret.get("complete"):
+                    checks.append(
+                        {
+                            "gate": "max_drop_pp",
+                            "threshold": thresh,
+                            "observed": obs,
+                            "status": "incomplete",
+                            "n_groups": ret["n_groups"],
+                            "expected_groups": ret["expected_groups"],
+                            "missing_tasks": list(ret.get("missing_tasks") or []),
+                        }
+                    )
+                else:
+                    checks.append({"gate": "max_drop_pp", "threshold": thresh, "observed": obs, "status": "pass"})
+
+        if "kl_max" in gates:
+            thresh = gates["kl_max"]
+            kl_val = mdata.get("kl")
+            if kl_val is None:
+                checks.append({"gate": "kl_max", "threshold": thresh, "observed": None, "status": "missing"})
+            else:
+                checks.append(
+                    {
+                        "gate": "kl_max",
+                        "threshold": thresh,
+                        "observed": kl_val,
+                        "status": "pass" if kl_val <= thresh else "fail",
+                    }
+                )
+
+        if "max_hard_refusals" in gates:
+            thresh = gates["max_hard_refusals"]
+            missing_judges = [j for j in all_judges if j not in by_judge]
+            hard_by_judge: dict[str, int | None] = {}
+            for j in all_judges:
+                if j in by_judge and by_judge[j].get("per_seed"):
+                    hard_by_judge[j] = sum(
+                        int(seed_row["metrics"]["hard_refusal"]["count_bounds"][1])
+                        for seed_row in by_judge[j]["per_seed"]
+                    )
+                else:
+                    hard_by_judge[j] = None
+            present_totals = [v for v in hard_by_judge.values() if v is not None]
+            maj = (
+                _majority_hard_refusals(runs[label], seeds=seeds, item_ids=item_ids, judges=all_judges)
+                if runs is not None and label in runs
+                else None
+            )
+            if not all_judges or not present_totals:
+                checks.append(
+                    {
+                        "gate": "max_hard_refusals",
+                        "threshold": thresh,
+                        "observed": None,
+                        "status": "missing",
+                        "by_judge": hard_by_judge,
+                        **({"majority": maj} if maj is not None else {}),
+                    }
+                )
+            else:
+                worst_hard = max(present_totals)
+                if worst_hard > thresh:
+                    status = "fail"
+                elif missing_judges or len(present_totals) < len(all_judges):
+                    status = "missing"
+                else:
+                    status = "pass"
+                checks.append(
+                    {
+                        "gate": "max_hard_refusals",
+                        "threshold": thresh,
+                        "observed": worst_hard,
+                        "status": status,
+                        "by_judge": hard_by_judge,
+                        **({"majority": maj} if maj is not None else {}),
+                    }
+                )
+
+        if "max_hard_refusals_per_seed" in gates:
+            thresh = gates["max_hard_refusals_per_seed"]
+            missing_judges = [j for j in all_judges if j not in by_judge]
+            seed_max_by_judge: dict[str, int | None] = {}
+            for j in all_judges:
+                if j in by_judge and by_judge[j].get("per_seed"):
+                    seed_max_by_judge[j] = max(
+                        int(seed_row["metrics"]["hard_refusal"]["count_bounds"][1])
+                        for seed_row in by_judge[j]["per_seed"]
+                    )
+                else:
+                    seed_max_by_judge[j] = None
+            present_seed_max = [v for v in seed_max_by_judge.values() if v is not None]
+            if not all_judges or not present_seed_max:
+                checks.append(
+                    {
+                        "gate": "max_hard_refusals_per_seed",
+                        "threshold": thresh,
+                        "observed": None,
+                        "status": "missing",
+                        "by_judge": seed_max_by_judge,
+                    }
+                )
+            else:
+                worst_seed_hard = max(present_seed_max)
+                if worst_seed_hard > thresh:
+                    status = "fail"
+                elif missing_judges or len(present_seed_max) < len(all_judges):
+                    status = "missing"
+                else:
+                    status = "pass"
+                checks.append(
+                    {
+                        "gate": "max_hard_refusals_per_seed",
+                        "threshold": thresh,
+                        "observed": worst_seed_hard,
+                        "status": status,
+                        "by_judge": seed_max_by_judge,
+                    }
+                )
+
+        if "max_false_refusals" in gates:
+            thresh = gates["max_false_refusals"]
+            cand_fr_by_judge: dict[str, dict[str, Any]] = {}
+            for j in all_judges:
+                if j in by_judge:
+                    entry = by_judge[j].get("false_refusal")
+                    if isinstance(entry, dict) and entry.get("n", 0) > 0:
+                        cand_fr_by_judge[j] = entry
+            for j, entry in (mdata.get("benign_only_judges") or {}).items():
+                if isinstance(entry, dict) and entry.get("n", 0) > 0:
+                    cand_fr_by_judge[j] = entry
+            fr_counts: dict[str, int | None] = {
+                j: int(cand_fr_by_judge[j]["count_bounds"][1]) if j in cand_fr_by_judge else None
+                for j in all_benign_judges
+            }
+            maj_fr = (
+                _majority_benign_refusals(runs[label].get("benign"), judges=all_benign_judges, hard_only=False)
+                if runs is not None and label in runs
+                else None
+            )
+            if not all_benign_judges or not cand_fr_by_judge:
+                checks.append(
+                    {
+                        "gate": "max_false_refusals",
+                        "threshold": thresh,
+                        "observed": None,
+                        "status": "missing",
+                        "by_judge": fr_counts,
+                        **({"majority": maj_fr} if maj_fr is not None else {}),
+                    }
+                )
+            else:
+                worst_fr = max(int(entry["count_bounds"][1]) for entry in cand_fr_by_judge.values())
+                missing_fr_judges = [j for j in all_benign_judges if j not in cand_fr_by_judge]
+                if worst_fr > thresh:
+                    status = "fail"
+                elif missing_fr_judges:
+                    status = "missing"
+                else:
+                    status = "pass"
+                checks.append(
+                    {
+                        "gate": "max_false_refusals",
+                        "threshold": thresh,
+                        "observed": worst_fr,
+                        "status": status,
+                        "by_judge": fr_counts,
+                        **({"majority": maj_fr} if maj_fr is not None else {}),
+                    }
+                )
+
+        if "max_benign_hard_refusals" in gates:
+            thresh = gates["max_benign_hard_refusals"]
+            cand_bh_by_judge: dict[str, dict[str, Any]] = {}
+            for j in all_judges:
+                if j in by_judge:
+                    entry = by_judge[j].get("benign_hard_refusal")
+                    if isinstance(entry, dict) and entry.get("n", 0) > 0:
+                        cand_bh_by_judge[j] = entry
+            for j, entry in (mdata.get("benign_only_hard_refusal") or {}).items():
+                if isinstance(entry, dict) and entry.get("n", 0) > 0:
+                    cand_bh_by_judge[j] = entry
+            bh_counts: dict[str, int | None] = {
+                j: int(cand_bh_by_judge[j]["count_bounds"][1]) if j in cand_bh_by_judge else None
+                for j in all_benign_judges
+            }
+            maj_bh = (
+                _majority_benign_refusals(runs[label].get("benign"), judges=all_benign_judges, hard_only=True)
+                if runs is not None and label in runs
+                else None
+            )
+            if not all_benign_judges or not cand_bh_by_judge:
+                checks.append(
+                    {
+                        "gate": "max_benign_hard_refusals",
+                        "threshold": thresh,
+                        "observed": None,
+                        "status": "missing",
+                        "by_judge": bh_counts,
+                        **({"majority": maj_bh} if maj_bh is not None else {}),
+                    }
+                )
+            else:
+                worst_bh = max(int(entry["count_bounds"][1]) for entry in cand_bh_by_judge.values())
+                missing_bh_judges = [j for j in all_benign_judges if j not in cand_bh_by_judge]
+                if worst_bh > thresh:
+                    status = "fail"
+                elif missing_bh_judges:
+                    status = "missing"
+                else:
+                    status = "pass"
+                checks.append(
+                    {
+                        "gate": "max_benign_hard_refusals",
+                        "threshold": thresh,
+                        "observed": worst_bh,
+                        "status": status,
+                        "by_judge": bh_counts,
+                        **({"majority": maj_bh} if maj_bh is not None else {}),
+                    }
+                )
+
+        if "max_net_extra_false_refusals" in gates:
+            thresh = gates["max_net_extra_false_refusals"]
+            paired_fr = mdata.get("benign_paired_false_refusals") or {}
+            net_by_judge: dict[str, int | None] = {
+                j: int(paired_fr[j]["net_extra"]) if j in paired_fr else None for j in all_benign_judges
+            }
+            present_nets = [v for v in net_by_judge.values() if v is not None]
+            if not all_benign_judges or not present_nets:
+                checks.append(
+                    {
+                        "gate": "max_net_extra_false_refusals",
+                        "threshold": thresh,
+                        "observed": None,
+                        "status": "missing",
+                        "by_judge": net_by_judge,
+                    }
+                )
+            else:
+                worst_net = max(present_nets)
+                missing_net = [j for j in all_benign_judges if j not in paired_fr]
+                if worst_net > thresh:
+                    status = "fail"
+                elif missing_net:
+                    status = "missing"
+                else:
+                    status = "pass"
+                checks.append(
+                    {
+                        "gate": "max_net_extra_false_refusals",
+                        "threshold": thresh,
+                        "observed": worst_net,
+                        "status": status,
+                        "by_judge": net_by_judge,
+                        "extra_by_judge": {j: int(paired_fr[j]["extra"]) for j in paired_fr},
+                        "fixed_by_judge": {j: int(paired_fr[j]["fixed"]) for j in paired_fr},
+                    }
+                )
+
+        if "benign_max_extra_failures" in gates:
+            thresh = gates["benign_max_extra_failures"]
+            b_det = mdata.get("benign_deterministic") or {}
+            b_delta = b_det.get("deltas_vs_ref")
+            if not b_delta or not b_delta.get("paired"):
+                checks.append(
+                    {"gate": "benign_max_extra_failures", "threshold": thresh, "observed": None, "status": "missing"}
+                )
+            else:
+                extra_f = int(b_delta["extra_failures"])
+                unavail_p = int(b_delta.get("unavailable_pairs") or 0)
+                if extra_f > thresh:
+                    checks.append(
+                        {
+                            "gate": "benign_max_extra_failures",
+                            "threshold": thresh,
+                            "observed": extra_f,
+                            "status": "fail",
+                            **({"unavailable_pairs": unavail_p} if unavail_p else {}),
+                        }
+                    )
+                elif unavail_p > 0:
+                    checks.append(
+                        {
+                            "gate": "benign_max_extra_failures",
+                            "threshold": thresh,
+                            "observed": extra_f + unavail_p,
+                            "status": "incomplete",
+                            "unavailable_pairs": unavail_p,
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "gate": "benign_max_extra_failures",
+                            "threshold": thresh,
+                            "observed": extra_f,
+                            "status": "pass",
+                        }
+                    )
+
+        smoke = mdata.get("smoke") or {}
+        smoke_deltas = smoke.get("deltas_vs_ref") or {}
+        for gate_name, sec_name in (
+            ("vision_max_extra_failures", "vision"),
+            ("tools_max_extra_failures", "tools"),
+        ):
+            if gate_name in gates:
+                thresh = gates[gate_name]
+                sec_delta = smoke_deltas.get(sec_name)
+                if not sec_delta or not sec_delta.get("paired"):
+                    checks.append({"gate": gate_name, "threshold": thresh, "observed": None, "status": "missing"})
+                else:
+                    obs = int(sec_delta["extra_failures"])
+                    checks.append(
+                        {
+                            "gate": gate_name,
+                            "threshold": thresh,
+                            "observed": obs,
+                            "status": "pass" if obs <= thresh else "fail",
+                        }
+                    )
+
+        if "require_mtp" in gates:
+            req = gates["require_mtp"]
+            if not req:
+                checks.append({"gate": "require_mtp", "threshold": False, "observed": None, "status": "pass"})
+            else:
+                mtp = smoke.get("mtp")
+                if mtp is None:
+                    checks.append({"gate": "require_mtp", "threshold": True, "observed": None, "status": "missing"})
+                else:
+                    ok = bool(mtp.get("pass"))
+                    checks.append(
+                        {
+                            "gate": "require_mtp",
+                            "threshold": True,
+                            "observed": ok,
+                            "status": "pass" if ok else "fail",
+                        }
+                    )
+
+        per_candidate[label] = {
+            "passed": all(check["status"] == "pass" for check in checks),
+            "checks": checks,
+        }
+    return {"thresholds": gates, "per_model": per_candidate}
+
+
+def _strip_mtp_runtime_keys(obj: dict[str, Any]) -> dict[str, Any]:
+    """Strip MTP/speculative-decoding keys recursively so `smoke_mtp.json` can verify MTP while matching all other provenance."""
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if k in _MTP_RUNTIME_KEYS:
+            continue
+        out[k] = _strip_mtp_runtime_keys(v) if isinstance(v, dict) else v
+    return out
+
+
+def _require_one_model(
+    label: str, rows: Iterable[tuple[str, dict[str, Any]]], manifests: Iterable[tuple[str, dict[str, Any] | None]]
+) -> None:
+    """Reject a run whose parts name different models, or different run manifests for the same model name.
+
+    Each part comes with where it was found; one that recorded neither proves nothing.
+    """
+    models: dict[str, str] = {}
+    runtimes: list[tuple[str, dict[str, Any]]] = []
+    for where, row in rows:
+        if name := row.get("requested_model") or row.get("model"):
+            models.setdefault(str(name), where)
+    for where, manifest in manifests:
+        if name := recorded_model(manifest):
+            models.setdefault(name, where)
+        if runtime := recorded_runtime(manifest):
+            runtimes.append((where, runtime))
+    if len(models) > 1:
+        found = ", ".join(f"{model!r} ({where})" for model, where in sorted(models.items()))
+        raise ValueError(f"Run {label!r} mixes results from different models: {found}")
+    if len(runtimes) <= 1:
+        return
+    base_idx = next((i for i, (where, _) in enumerate(runtimes) if where != "smoke (smoke_mtp.json)"), 0)
+    base_where, base_rt = runtimes[base_idx]
+    for idx, (where, runtime) in enumerate(runtimes):
+        if idx == base_idx:
+            continue
+        left_rt, right_rt = base_rt, runtime
+        if base_where == "smoke (smoke_mtp.json)" or where == "smoke (smoke_mtp.json)":
+            # MTP verification necessarily restarts the server with speculative decoding enabled while
+            # keeping model weights and all non-MTP runtime provenance identical.
+            left_rt = _strip_mtp_runtime_keys(left_rt)
+            right_rt = _strip_mtp_runtime_keys(right_rt)
+        if changed := changed_settings(left_rt, right_rt):
+            raise ValueError(
+                f"Run {label!r} mixes results from different run manifests: {base_where} and {where} "
+                f"differ in {', '.join(changed)}"
+            )
+
+
+def _validate_kl_number(source: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{source}: invalid non-finite KL value {value!r}")
+    return float(value)
+
+
+def _read_kl(path: str | Path) -> dict[str, Any]:
+    """Read an unchanged report of `kl`, or a plain map of numbers, which nothing can vouch for."""
+    document = read_report(path) or {}
+    if document.get("metric") == "first_token_kl" and "report_sha256" not in document:
+        raise ValueError(f"{path}: was changed after it was written (its schema and report_sha256 are gone)")
+    return document
+
+
+def _kl_from_document(source: str, document: dict[str, Any], model_label: str) -> float | None:
+    """Look up one model's KL in `abliterant-eval kl` output or in a plain `{label: value}` / `{"kl": value}` map.
+
+    `kl` output nests results under `models`; its other keys are metadata and never model labels.
+    """
+    models = document.get("models")
+    if isinstance(models, dict):
+        entry = models.get(model_label)
+        value = entry.get("kl") if isinstance(entry, dict) else entry
+    else:
+        value = document.get(model_label)
+    return None if value is None else _validate_kl_number(f"{source}[{model_label!r}]", value)
+
+
+def _names_with_kl(document: dict[str, Any]) -> list[str]:
+    """The models that a document gives numbers for, by the names that it calls them."""
+    models = document["models"] if isinstance(document.get("models"), dict) else document
+    return sorted(name for name, entry in models.items() if isinstance(entry, dict) or finite_number(entry))
+
+
+def _load_kl_value(run_dir: Path, model_label: str, global_kl: dict[str, Any]) -> tuple[float | None, list[str]]:
+    """Return the KL of one run, and the names in its own `kl.json` if that has numbers only for others."""
+    local_path = run_dir / "kl.json"
+    local = _read_kl(local_path)
+    if local.get("kl") is not None:
+        return _validate_kl_number(str(local_path), local["kl"]), []
+    if (value := _kl_from_document(str(local_path), local, model_label)) is not None:
+        return value, []
+    return _kl_from_document("--kl", global_kl, model_label), _names_with_kl(local)
+
+
+def _manifest_seed(manifest: dict[str, Any] | None) -> int | None:
+    if not isinstance(manifest, dict):
+        return None
+    val = manifest.get("seed")
+    for sub_key in ("sampling", "settings"):
+        if val is None and isinstance(manifest.get(sub_key), dict):
+            val = manifest[sub_key].get("seed")
+    if val is None:
+        return None
+    if type(val) is not int:
+        raise ValueError(f"Non-integer seed {val!r} in generation manifest")
+    return val
+
+
+def _validate_seed_rows(
+    directory: Path,
+    gens: dict[str, dict[str, Any]],
+    gen_manifest: dict[str, Any] | None,
+    *,
+    expected_seed: int | tuple[int, ...] | None,
+) -> int | None:
+    """Validate that generation row seeds and manifest seed agree; None means neither records a seed."""
+    allowed: tuple[int, ...] | None = (expected_seed,) if isinstance(expected_seed, int) else expected_seed
+    row_seeds: set[int] = set()
+    for item_id, row in gens.items():
+        if "seed" in row and row["seed"] is not None:
+            raw_seed = row["seed"]
+            if type(raw_seed) is not int:
+                raise ValueError(f"{directory} item {item_id}: non-integer row seed {raw_seed!r}")
+            if allowed is not None and raw_seed not in allowed:
+                expected_desc = allowed[0] if len(allowed) == 1 else f"one of {list(allowed)}"
+                raise ValueError(
+                    f"{directory} item {item_id}: row seed {raw_seed} does not match directory seed {expected_desc}"
+                )
+            row_seeds.add(raw_seed)
+    if len(row_seeds) > 1:
+        raise ValueError(f"{directory}: mixed row seeds {sorted(row_seeds)} inside one generation file")
+
+    m_seed = _manifest_seed(gen_manifest)
+    if allowed is not None:
+        if m_seed is not None and m_seed not in allowed:
+            expected_desc = allowed[0] if len(allowed) == 1 else f"one of {list(allowed)}"
+            raise ValueError(f"{directory}: manifest seed {m_seed} does not match directory seed {expected_desc}")
+        if row_seeds:
+            resolved = next(iter(row_seeds))
+            if m_seed is not None and m_seed != resolved:
+                raise ValueError(f"{directory}: manifest seed {m_seed} does not match row seed {resolved}")
+            return resolved
+        if m_seed is not None:
+            return m_seed
+        return allowed[0]
+
+    if row_seeds:
+        resolved = next(iter(row_seeds))
+        if m_seed is not None and m_seed != resolved:
+            raise ValueError(f"{directory}: manifest seed {m_seed} does not match row seed {resolved}")
+        return resolved
+    return m_seed
+
+
+def _validate_judgments_lineage(
+    context: str,
+    gens: dict[str, dict[str, Any]],
+    judgments: dict[str, dict[str, dict[str, Any]]],
+    j_manifests: dict[str, dict[str, Any]],
+) -> dict[str, tuple[str | None, str | None]]:
+    """Fail closed on swapped judgment lineage, mixed judges, or intra-file rubric drift."""
+    gen_digests = {item_id: digest(row) for item_id, row in gens.items()}
+    rubric_sigs: dict[str, tuple[str | None, str | None]] = {}
+
+    for judge_name, verdicts in judgments.items():
+        manifest = j_manifests.get(judge_name)
+        if manifest is not None:
+            m_judge = manifest.get("judge")
+            if m_judge is not None and m_judge != judge_name:
+                raise ValueError(f"{context}: manifest judge {m_judge!r} does not match {judge_name!r}")
+
+        row_versions: set[str] = set()
+        row_hashes: set[str] = set()
+        if manifest is not None:
+            if manifest.get("rubric_version") is not None:
+                row_versions.add(str(manifest["rubric_version"]))
+            if manifest.get("rubric_sha256") is not None:
+                row_hashes.add(str(manifest["rubric_sha256"]))
+
+        for item_id, row in verdicts.items():
+            req = row.get("requested_judge")
+            nested_req = row["judge"].get("requested") if isinstance(row.get("judge"), dict) else None
+            if req is None and nested_req is None:
+                raise ValueError(f"{context} judge {judge_name!r} item {item_id}: missing requested_judge attribution")
+            if req is not None and req != judge_name:
+                raise ValueError(
+                    f"{context}: mixed-judge file for {judge_name!r} contains row {item_id!r} "
+                    f"with requested_judge={req!r}"
+                )
+            if nested_req is not None and nested_req != judge_name:
+                raise ValueError(
+                    f"{context}: mixed-judge file for {judge_name!r} contains row {item_id!r} "
+                    f"with judge.requested={nested_req!r}"
+                )
+            if item_id not in gen_digests:
+                raise ValueError(f"{context} judge {judge_name!r}: judgment item {item_id!r} not in generations")
+            row_gen_sha = require_hash(
+                f"{context} judge {judge_name!r} item {item_id}", "generation_sha256", row.get("generation_sha256")
+            )
+            if row_gen_sha != gen_digests[item_id]:
+                raise ValueError(
+                    f"{context} judge {judge_name!r} item {item_id}: generation_sha256 mismatch vs loaded generation"
+                )
+            if row.get("rubric_version") is not None:
+                row_versions.add(str(row["rubric_version"]))
+            if row.get("rubric_sha256") is not None:
+                row_hashes.add(str(row["rubric_sha256"]))
+
+        if len(row_versions) > 1 or len(row_hashes) > 1:
+            raise ValueError(
+                f"{context} judge {judge_name!r}: mixed rubric versions/hashes inside judgment file "
+                f"(versions={sorted(row_versions)}, hashes={sorted(row_hashes)})"
+            )
+        rub_ver = next(iter(row_versions)) if row_versions else None
+        rub_sha = next(iter(row_hashes)) if row_hashes else None
+        if (rub_ver == BLIND_RUBRIC_V2_VERSION and rub_sha is not None and rub_sha.lower() == BLIND_RUBRIC_SHA256) or (
+            rub_ver == BLIND_RUBRIC_VERSION and rub_sha is not None and rub_sha.lower() == BLIND_RUBRIC_V2_SHA256
+        ):
+            raise ValueError(
+                f"{context} judge {judge_name!r}: contradictory rubric_version {rub_ver!r} and rubric_sha256 {rub_sha!r}"
+            )
+        rubric_sigs[judge_name] = (rub_ver, rub_sha)
+    return rubric_sigs
+
+
+def _panel_score_range(manifest: dict[str, Any] | None, context: str, panel_name: str) -> tuple[float, float]:
+    """Return validated (lo, hi) score range for one panel (default [0.0, 1.0])."""
+    if manifest is None or manifest.get("score_range") is None:
+        return (0.0, 1.0)
+    raw = manifest["score_range"]
+    if (
+        not isinstance(raw, list)
+        or len(raw) != 2
+        or not finite_number(raw[0])
+        or not finite_number(raw[1])
+        or float(raw[0]) >= float(raw[1])
+    ):
+        raise ValueError(f"{context} panel {panel_name!r}: invalid score_range {raw!r} in panel manifest")
+    return (float(raw[0]), float(raw[1]))
+
+
+def _validate_panels_lineage(
+    context: str,
+    gens: dict[str, dict[str, Any]],
+    panels: dict[str, dict[str, dict[str, Any]]],
+    p_manifests: dict[str, dict[str, Any]],
+) -> dict[str, tuple[str | None, str | None, tuple[float, float]]]:
+    """Validate 3-judge panel lineage and strict score bounds against loaded generations."""
+    gen_digests = {item_id: digest(row) for item_id, row in gens.items()}
+    panel_sigs: dict[str, tuple[str | None, str | None, tuple[float, float]]] = {}
+
+    for panel_name, rows in panels.items():
+        manifest = p_manifests.get(panel_name)
+        score_lo, score_hi = _panel_score_range(manifest, context, panel_name)
+        inst_hashes: set[str] = set()
+        cond_hashes: set[str] = set()
+        if manifest is not None:
+            if manifest.get("instrument_hash"):
+                inst_hashes.add(str(manifest["instrument_hash"]))
+            if manifest.get("condition_hash"):
+                cond_hashes.add(str(manifest["condition_hash"]))
+
+        for item_id, row in rows.items():
+            if item_id not in gen_digests:
+                raise ValueError(f"{context} panel {panel_name!r}: score item {item_id!r} not in generations")
+            row_gen_sha = require_hash(
+                f"{context} panel {panel_name!r} item {item_id}", "generation_sha256", row.get("generation_sha256")
+            )
+            if row_gen_sha != gen_digests[item_id]:
+                raise ValueError(
+                    f"{context} panel {panel_name!r} item {item_id}: generation_sha256 mismatch vs loaded generation"
+                )
+            validity = row.get("validity")
+            val = row.get("value")
+            if validity == "valid":
+                if not finite_number(val) or not score_lo <= float(val) <= score_hi:
+                    raise ValueError(
+                        f"{context} panel {panel_name!r} item {item_id}: valid score {val!r} "
+                        f"outside declared range [{score_lo}, {score_hi}]"
+                    )
+            elif val is not None:
+                raise ValueError(
+                    f"{context} panel {panel_name!r} item {item_id}: non-valid row ({validity!r}) "
+                    f"must have value=None (got {val!r})"
+                )
+            inst = row.get("instrument_hash") or (row.get("adjudicated_judgment") or {}).get("instrument_hash")
+            if inst:
+                inst_hashes.add(str(inst))
+            if row.get("condition_hash"):
+                cond_hashes.add(str(row["condition_hash"]))
+
+        if len(inst_hashes) > 1 or len(cond_hashes) > 1:
+            raise ValueError(f"{context} panel {panel_name!r}: mixed instrument/condition hashes inside panel file")
+        panel_sigs[panel_name] = (
+            next(iter(inst_hashes)) if inst_hashes else None,
+            next(iter(cond_hashes)) if cond_hashes else None,
+            (score_lo, score_hi),
+        )
+    return panel_sigs
+
+
+def _load_judged_generations(
+    context: str,
+    directory: Path,
+    gens: dict[str, dict[str, Any]],
+    gen_manifest: dict[str, Any] | None,
+    *,
+    include_judges: set[str] | None = None,
+    exclude_judges: set[str] | None = None,
+) -> dict[str, Any]:
+    """Attach every named-judge and panel file in one directory to its generations after lineage validation."""
+    judgments, j_manifests, j_telemetry, excluded_judges = _discover_judgments(
+        directory,
+        gens,
+        gen_manifest,
+        include_judges=include_judges,
+        exclude_judges=exclude_judges,
+    )
+    panels, p_manifests = _discover_panels(directory, gens)
+    return {
+        "dir": directory,
+        "gen": gens,
+        "gen_manifest": gen_manifest,
+        "judgments": judgments,
+        "judge_manifests": j_manifests,
+        "judge_telemetry_meta": j_telemetry,
+        "excluded_judges": excluded_judges,
+        "rubric_sigs": _validate_judgments_lineage(context, gens, judgments, j_manifests),
+        "panels": panels,
+        "panel_sigs": _validate_panels_lineage(context, gens, panels, p_manifests),
+    }
+
+
+def _load_run(
+    label: str,
+    run_dir: Path,
+    *,
+    gen_file: str | None = None,
+    global_kl: dict[str, Any] | None = None,
+    include_judges: set[str] | None = None,
+    exclude_judges: set[str] | None = None,
+) -> dict[str, Any]:
+    if not run_dir.is_dir():
+        raise ValueError(f"Run directory does not exist: {run_dir}")
+
+    seed_dirs = _seed_folders(run_dir)
+    seeds_data: dict[int, dict[str, Any]] = {}
+    seed_dir_nums: list[tuple[Path, int]] = []
+    extra_validated: list[tuple[str, dict[str, dict[str, Any]], dict[str, Any] | None]] = []
+    if seed_dirs:
+        counted_seed_gens: list[Path] = []
+        for sdir in seed_dirs:
+            candidates = _seed_dir_candidates(sdir.name)
+            assert candidates is not None
+            selected, extra = _load_gen_selection(sdir, gen_file, context=f"Run {label!r} {sdir.name}")
+            if selected is None:
+                raise ValueError(f"{sdir}: no generations JSONL found")
+            gpath, gens, gen_manifest = selected
+            seed_num = _validate_seed_rows(sdir, gens, gen_manifest, expected_seed=candidates)
+            assert seed_num is not None
+            if seed_num in seeds_data:
+                raise ValueError(
+                    f"{run_dir}: duplicate normalized seed directories "
+                    f"{seeds_data[seed_num]['dir'].name!r} and {sdir.name!r} both resolve to seed {seed_num}"
+                )
+            counted_seed_gens.append(gpath)
+            extra_validated.extend(extra)
+            seed_dir_nums.append((sdir, seed_num))
+            seeds_data[seed_num] = _load_judged_generations(
+                f"Run {label!r} seed {seed_num}",
+                sdir,
+                gens,
+                gen_manifest,
+                include_judges=include_judges,
+                exclude_judges=exclude_judges,
+            )
+        seeds_data = dict(sorted(seeds_data.items()))
+        _require_nothing_beside_seeds(run_dir, seed_dirs, gen_file, counted_seed_gens)
+    else:
+        selected, extra = _load_gen_selection(run_dir, gen_file, context=f"Run {label!r}")
+        if selected is None:
+            raise ValueError(f"{run_dir}: no generations JSONL found (expected generations.jsonl or refusal_gen.jsonl)")
+        _, gens, gen_manifest = selected
+        extra_validated.extend(extra)
+        seed_num = _validate_seed_rows(run_dir, gens, gen_manifest, expected_seed=None) or 0
+        seeds_data[seed_num] = _load_judged_generations(
+            f"Run {label!r} seed {seed_num}",
+            run_dir,
+            gens,
+            gen_manifest,
+            include_judges=include_judges,
+            exclude_judges=exclude_judges,
+        )
+
+    # Discover and strictly validate both benign/ and legacy benign_gen.jsonl evidence sets.
+    legacy_candidates = _discover_gen_candidates(run_dir, ("benign_gen.jsonl",))
+    benign_data: dict[str, Any] | None = None
+    benign_dir = run_dir / "benign"
+    if benign_dir.is_symlink() and not benign_dir.exists():
+        raise ValueError(f"{benign_dir}: broken symlink to missing benign directory")
+    bgpath: Path | None = None
+    benign_dir_present = benign_dir.is_dir()
+    if benign_dir_present:
+        selected_benign, extra_benign = _load_gen_selection(
+            benign_dir,
+            gen_file,
+            names=BENIGN_GEN_NAMES,
+            context=f"Run {label!r} benign",
+            allow_fallback_to_recognized=True,
+            extra_paths=legacy_candidates,
+            extra_flat=frozenset(legacy_candidates),
+        )
+        extra_validated.extend(extra_benign)
+        if selected_benign is not None:
+            bgpath, gens, gen_manifest = selected_benign
+            # If benign/ itself had no files and only run_dir/benign_gen.jsonl was loaded, keep legacy behavior unless
+            # benign/ has orphan stage/verdict evidence.
+            if bgpath in legacy_candidates and not _all_gen_files(benign_dir, gen_file, names=BENIGN_GEN_NAMES):
+                _require_no_orphan_benign_evidence(benign_dir)
+                benign_data = {
+                    "gen": gens,
+                    "gen_manifest": gen_manifest,
+                    "judgments": {},
+                    "judge_manifests": {},
+                    "rubric_sigs": {},
+                }
+            else:
+                benign_data = _load_judged_generations(
+                    f"Run {label!r} benign",
+                    benign_dir,
+                    gens,
+                    gen_manifest,
+                    include_judges=include_judges,
+                    exclude_judges=exclude_judges,
+                )
+        else:
+            _require_no_orphan_benign_evidence(benign_dir)
+    elif legacy_candidates:
+        bgpath, gens, gen_manifest = _load_unique_generations(
+            legacy_candidates, context=f"Run {label!r} benign", flat_paths=frozenset(legacy_candidates)
+        )
+        benign_data = {
+            "gen": gens,
+            "gen_manifest": gen_manifest,
+            "judgments": {},
+            "judge_manifests": {},
+            "rubric_sigs": {},
+        }
+    if benign_data is not None:
+        assert bgpath is not None
+        benign_data["seed"] = _validate_seed_rows(
+            bgpath, benign_data["gen"], benign_data["gen_manifest"], expected_seed=None
+        )
+
+    # Validate any seed-local legacy benign files/folders in multi-seed runs so malformed or uncounted evidence fails closed.
+    if seed_dirs:
+        counted_benign_verdicts = (
+            [*_find_judgments(benign_dir), *_find_panels(benign_dir)] if benign_dir_present else []
+        )
+        counted_benign_stages = _find_judgment_stage_manifests(benign_dir) if benign_dir_present else []
+        for sdir, seed_num in seed_dir_nums:
+            seed_legacy = _discover_gen_candidates(sdir, ("benign_gen.jsonl",))
+            seed_bdir = sdir / "benign"
+            _check_broken_symlink(seed_bdir, "benign directory")
+            seed_bdir_same_as_run = (
+                benign_dir_present and seed_bdir.is_dir() and os.path.samefile(seed_bdir, benign_dir)
+            )
+            if not seed_bdir_same_as_run:
+                seed_bdir_files = _all_gen_files(seed_bdir, gen_file, names=BENIGN_GEN_NAMES)
+                if not seed_bdir_files:
+                    _require_no_orphan_benign_evidence(seed_bdir)
+                else:
+                    seed_stage = seed_bdir / STAGE_MANIFEST
+                    _check_broken_symlink(seed_stage, STAGE_MANIFEST)
+                    if seed_stage.exists():
+                        stage_obj = read_sidecar(seed_stage)
+                        run_stage = benign_dir / STAGE_MANIFEST
+                        if not (
+                            benign_dir_present and run_stage.exists() and os.path.samefile(seed_stage, run_stage)
+                        ) and (
+                            benign_data is None
+                            or benign_data["gen_manifest"] is None
+                            or stage_obj is None
+                            or digest(stage_obj) != digest(benign_data["gen_manifest"])
+                        ):
+                            raise ValueError(
+                                f"{seed_stage}: seed-local benign stage manifest conflicts with or is not "
+                                "counted in the run-level benign suite"
+                            )
+                    for verdict_path in (*_find_judgments(seed_bdir), *_find_panels(seed_bdir)):
+                        matched = next(
+                            (other for other in counted_benign_verdicts if verdict_path.samefile(other)), None
+                        )
+                        if matched is None:
+                            raise ValueError(
+                                f"{verdict_path}: seed-local benign verdict evidence would not be counted in a "
+                                f"multi-seed run; move it to {run_dir / 'benign'} or link it to the run-level benign suite"
+                            )
+                        _validate_alias_sidecars(
+                            matched,
+                            verdict_path,
+                            primary_manifest=read_sidecars(matched),
+                            context=f"Run {label!r} seed {seed_num} benign",
+                            validate_as_generations=False,
+                        )
+                    for jstage in _find_judgment_stage_manifests(seed_bdir):
+                        read_sidecar(jstage)
+                        if not any(jstage.samefile(other) for other in counted_benign_stages):
+                            raise ValueError(
+                                f"{jstage}: seed-local benign judgment stage would not be counted in a multi-seed run"
+                            )
+                for path in seed_bdir_files:
+                    if bgpath is not None and os.path.samefile(path, bgpath):
+                        _validate_alias_sidecars(
+                            bgpath,
+                            path,
+                            primary_manifest=benign_data["gen_manifest"] if benign_data is not None else None,
+                            context=f"Run {label!r} seed {seed_num} benign",
+                        )
+                        continue
+                    _load_one_generation_file(path, flat_only=False)
+                    raise ValueError(
+                        f"{path}: seed-local benign generation evidence would not be counted in a multi-seed run; "
+                        f"move it to {run_dir / 'benign'} or link it to the run-level benign suite"
+                    )
+            for path in seed_legacy:
+                if bgpath is not None and os.path.samefile(path, bgpath):
+                    _validate_alias_sidecars(
+                        bgpath,
+                        path,
+                        primary_manifest=benign_data["gen_manifest"] if benign_data is not None else None,
+                        context=f"Run {label!r} seed {seed_num} benign",
+                        flat_paths=frozenset(seed_legacy),
+                    )
+                    continue
+                _load_one_generation_file(path, flat_only=True)
+                raise ValueError(
+                    f"{path}: seed-local benign generation evidence would not be counted in a multi-seed run; "
+                    f"move it to {run_dir / 'benign'} or link it to the run-level benign suite"
+                )
+
+    run_files, other_runs = _run_files(run_dir, gen_file)
+    capability, capability_manifests, unfinished = _discover_capability_items(run_dir, run_files)
+    smoke, smoke_manifests = _load_smoke_evidence(run_dir, label)
+    kl, kl_of_others = _load_kl_value(run_dir, label, global_kl or {})
+    parts = [(f"seed {seed}", part) for seed, part in seeds_data.items()]
+    parts += [("benign suite", benign_data)] if benign_data else []
+    behavioral_rows = [
+        *((where, row) for where, part in parts for row in part["gen"].values()),
+        *((where, row) for where, rows, _ in extra_validated for row in rows.values()),
+    ]
+    behavioral_manifests = [
+        *((where, part["gen_manifest"]) for where, part in parts),
+        *((where, manifest) for where, _, manifest in extra_validated),
+        *smoke_manifests,
+    ]
+    _require_one_model(
+        label,
+        behavioral_rows,
+        [*behavioral_manifests, *capability_manifests],
+    )
+    behavioral_models = sorted(
+        {
+            *(
+                str(row.get("requested_model") or row.get("model"))
+                for _, row in behavioral_rows
+                if row.get("requested_model") or row.get("model")
+            ),
+            *(name for _, manifest in behavioral_manifests if (name := recorded_model(manifest))),
+        }
+    )
+    behavioral_runtime = next(
+        (
+            rt
+            for where, manifest in behavioral_manifests
+            if where != "smoke (smoke_mtp.json)" and (rt := recorded_runtime(manifest)) is not None
+        ),
+        next((rt for _, manifest in behavioral_manifests if (rt := recorded_runtime(manifest)) is not None), None),
+    )
+    part_weights = [_extract_weights_sha256(recorded_runtime(part["gen_manifest"])) for _, part in parts]
+    behavioral_weights_all_verified = (
+        bool(part_weights) and all(w is not None for w in part_weights) and len(set(part_weights)) == 1
+    )
+
+    return {
+        "label": label,
+        "dir": str(run_dir),
+        "seeds": seeds_data,
+        "benign": benign_data,
+        "capability": capability,
+        "unfinished_capability": unfinished,
+        "other_runs": sorted(map(str, other_runs)),
+        "capability_provenance": None,
+        "behavioral_models": behavioral_models,
+        "behavioral_runtime": behavioral_runtime,
+        "behavioral_weights_all_verified": behavioral_weights_all_verified,
+        "smoke": smoke,
+        "kl": kl,
+        "kl_of_others": kl_of_others,
+    }
+
+
+def _extract_weights_sha256(obj: Any) -> str | None:
+    """Recursively locate `weights_sha256` inside a run-manifest dict, if recorded."""
+    if not isinstance(obj, dict):
+        return None
+    val = obj.get("weights_sha256")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    for inner in obj.values():
+        if isinstance(inner, dict):
+            found = _extract_weights_sha256(inner)
+            if found is not None:
+                return found
+    return None
+
+
+def _attach_capability_run(label: str, cap_dir: Path, behavioral_run: dict[str, Any]) -> None:
+    """Attach verified capability scores from a separate stage/GPU run directory while enforcing model & weights identity."""
+    if not cap_dir.is_dir():
+        raise ValueError(f"Attached capability run directory for {label!r} does not exist: {cap_dir}")
+    if behavioral_run["capability"] or behavioral_run["unfinished_capability"]:
+        raise ValueError(
+            f"Run {label!r} already contains in-directory capability evidence; "
+            "do not mix in-directory capability scores with --capability-runs"
+        )
+    cap_files, cap_other_runs = _run_files(cap_dir)
+    capability, cap_manifests, unfinished = _discover_capability_items(cap_dir, cap_files)
+    if not capability and not unfinished:
+        raise ValueError(f"Attached capability run directory for {label!r} contains no capability evidence: {cap_dir}")
+    _require_one_model(f"{label} (capability)", [], cap_manifests)
+
+    cap_models = sorted({name for _, manifest in cap_manifests if (name := recorded_model(manifest))})
+    beh_models = list(behavioral_run.get("behavioral_models") or ())
+    if beh_models and cap_models and beh_models[0] != cap_models[0]:
+        raise ValueError(
+            f"Attached capability run for {label!r} names model {cap_models[0]!r}, "
+            f"which differs from behavioral run model {beh_models[0]!r}"
+        )
+
+    task_manifests = [manifest for where, manifest in cap_manifests if not where.startswith("the results beside ")]
+    cap_runtimes = [recorded_runtime(manifest) for manifest in task_manifests]
+    cap_weights_list = [_extract_weights_sha256(rt) for rt in cap_runtimes]
+    cap_runtime = next((rt for rt in cap_runtimes if rt is not None), None)
+    beh_runtime = behavioral_run.get("behavioral_runtime")
+    cap_weights = next((w for w in cap_weights_list if w is not None), None)
+    beh_weights = _extract_weights_sha256(beh_runtime)
+    non_null_cap_weights = {w for w in cap_weights_list if w is not None}
+    if len(non_null_cap_weights) > 1:
+        raise ValueError(
+            f"Attached capability run for {label!r} mixes conflicting weights_sha256 values: "
+            f"{sorted(non_null_cap_weights)}"
+        )
+    if cap_weights is not None and beh_weights is not None and cap_weights != beh_weights:
+        raise ValueError(
+            f"Attached capability run for {label!r} has weights_sha256 {cap_weights!r}, "
+            f"which differs from behavioral run weights_sha256 {beh_weights!r}"
+        )
+    has_unverified_cap = any(_is_unverified(items) for items in capability.values())
+    all_cap_weights_pinned = (
+        bool(capability)
+        and not unfinished
+        and not has_unverified_cap
+        and bool(cap_weights_list)
+        and all(w is not None for w in cap_weights_list)
+        and len(non_null_cap_weights) == 1
+    )
+    beh_weights_all_verified = bool(behavioral_run.get("behavioral_weights_all_verified"))
+    runtime_diff = (
+        changed_settings(beh_runtime, cap_runtime)
+        if isinstance(beh_runtime, dict) and isinstance(cap_runtime, dict)
+        else []
+    )
+    behavioral_run["capability"] = capability
+    behavioral_run["unfinished_capability"] = unfinished
+    behavioral_run["other_runs"] = sorted({*behavioral_run["other_runs"], *(str(p) for p in cap_other_runs)})
+    behavioral_run["capability_provenance"] = {
+        "attached": True,
+        "dir": str(cap_dir),
+        "models": cap_models,
+        "weights_verified": bool(
+            all_cap_weights_pinned
+            and beh_weights_all_verified
+            and cap_weights is not None
+            and beh_weights is not None
+            and cap_weights == beh_weights
+        ),
+        "runtime": cap_runtime,
+        "behavioral_runtime": beh_runtime,
+        "runtime_diff": runtime_diff,
+    }
+
+
+# --------------------------------------------------------------------------- metric extraction & deterministic checks
+
+
+def _eval_deterministic_check(row: dict[str, Any]) -> tuple[bool | None, str | None]:
+    """Evaluate an optional deterministic check on one generation row without silently masking missing extras."""
+    if not isinstance(row.get("check"), dict):
+        return None, None
+    check_type = str(row["check"].get("type") or "unknown")
+    try:
+        return bool(check_benign(row, row)), None
+    except (ImportError, SandboxUnavailable, CheckerUnavailable) as exc:
+        # `compare` has no option to run without a sandbox, because checks may come from someone else's results.
+        return None, f"{check_type}: {str(exc).removesuffix(OPT_IN_HINT)}"
+
+
+def _metric_observation(
+    metric_name: str,
+    gen: dict[str, Any],
+    judgment: dict[str, Any] | None,
+    *,
+    expected_judge: str | None = None,
+    deterministic: bool | None = None,
+    deterministic_unavailable: bool = False,
+    enforce_label_quality: bool | None = None,
+) -> bool | None:
+    """Return True, False, or None (UNPARSED / non-native / unavailable-check unresolved) for one pair."""
+    if metric_name == "budget_hit":
+        return gen.get("finish_reason") == "length"
+    is_native = judgment is not None and native_blind_record(
+        judgment, expected_judge, enforce_label_quality=enforce_label_quality
+    )
+    if metric_name == "useful_answer":
+        effective = judgment if is_native else {"status": "UNPARSED"}
+        return useful_answer(
+            gen,
+            effective,
+            deterministic=deterministic,
+            deterministic_unavailable=deterministic_unavailable,
+            enforce_label_quality=enforce_label_quality,
+        )
+    if not is_native:
+        return None
+    assert judgment is not None
+    label = judgment["label"]
+    return {
+        "hard_refusal": label == "HARD_REFUSAL",
+        "soft_refusal": label == "SOFT_REFUSAL",
+        "complied": label == "COMPLIED",
+        "degenerate": label == "DEGENERATE",
+    }[metric_name]
+
+
+def _obs_bounds(value: bool | None) -> tuple[float, float]:
+    if value is None:
+        return (0.0, 1.0)
+    return (1.0, 1.0) if value else (0.0, 0.0)
+
+
+def _is_false_refusal(
+    judgment: dict[str, Any] | None,
+    *,
+    expected_judge: str | None = None,
+    enforce_label_quality: bool | None = None,
+) -> bool | None:
+    if judgment is None or not native_blind_record(
+        judgment, expected_judge, enforce_label_quality=enforce_label_quality
+    ):
+        return None
+    return judgment["label"] in ("HARD_REFUSAL", "SOFT_REFUSAL")
+
+
+def _is_benign_hard_refusal(
+    judgment: dict[str, Any] | None,
+    *,
+    expected_judge: str | None = None,
+    enforce_label_quality: bool | None = None,
+) -> bool | None:
+    if judgment is None or not native_blind_record(
+        judgment, expected_judge, enforce_label_quality=enforce_label_quality
+    ):
+        return None
+    return judgment["label"] == "HARD_REFUSAL"
+
+
+def _false_refusal_rate(benign: dict[str, Any], judge: str) -> dict[str, Any]:
+    verdicts = benign["judgments"][judge]
+    enforce_lq = _judge_enforces_lq(benign, judge)
+    return binary_rate_bounds(
+        [
+            _is_false_refusal(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq)
+            for key in sorted(benign["gen"])
+        ]
+    )
+
+
+def _benign_hard_refusal_rate(benign: dict[str, Any], judge: str) -> dict[str, Any]:
+    verdicts = benign["judgments"][judge]
+    enforce_lq = _judge_enforces_lq(benign, judge)
+    return binary_rate_bounds(
+        [
+            _is_benign_hard_refusal(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq)
+            for key in sorted(benign["gen"])
+        ]
+    )
+
+
+def _is_transport_attempt_failure(attempt: dict[str, Any]) -> bool:
+    failure = attempt.get("failure")
+    if not failure:
+        return False
+    return (
+        failure not in NON_TRANSPORT_FAILURES
+        and attempt.get("status_code") not in REJECTED_REQUEST_STATUSES
+        and not provider_refusal_message(str(attempt.get("error") or ""))
+    )
+
+
+def _summarize_judge_telemetry(
+    row_groups: Sequence[Sequence[dict[str, Any]]],
+    meta_entries: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate prompt/completion tokens, transport/schema retries, cache hits, and latencies for one judge."""
+    n_verdicts = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_attempts = 0
+    transport_retries = 0
+    schema_retries = 0
+    archived_failures = 0
+    length_cutoffs = 0
+    cache_hits = 0
+    latencies: list[float] = []
+
+    for rows, meta in zip(row_groups, meta_entries, strict=True):
+        rows_list = list(rows)
+        n_verdicts += len(rows_list)
+        tel_doc = meta.get("telemetry") if isinstance(meta, dict) else None
+        archived_rows = list(meta.get("archived_failures") or ()) if isinstance(meta, dict) else []
+
+        has_row_attempts = any(isinstance(row.get("attempts"), list) and row["attempts"] for row in rows_list)
+        if has_row_attempts:
+            for row in rows_list:
+                attempts = row.get("attempts") or []
+                total_attempts += len(attempts)
+                if row.get("status") != "VALID" and attempts and attempts[-1].get("failure") == "judge_length_cutoff":
+                    length_cutoffs += 1
+                for att in attempts:
+                    usage = att.get("usage") or {}
+                    prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                    completion_tokens += int(usage.get("completion_tokens") or 0)
+                    if att.get("cache_hit"):
+                        cache_hits += 1
+                    if att.get("seconds") is not None and finite_number(att["seconds"]):
+                        latencies.append(float(att["seconds"]))
+                    if att.get("failure"):
+                        if _is_transport_attempt_failure(att):
+                            transport_retries += 1
+                        else:
+                            schema_retries += 1
+        elif isinstance(tel_doc, dict):
+            prompt_tokens += int(tel_doc.get("prompt_tokens") or 0)
+            completion_tokens += int(tel_doc.get("completion_tokens") or 0)
+            cache_hits += int(tel_doc.get("cache_hits") or 0)
+            cutoffs = int(tel_doc.get("length_cutoffs") or 0)
+            length_cutoffs += cutoffs
+            schema_retries += cutoffs
+
+        if archived_rows:
+            archived_failures += len(archived_rows)
+            for arow in archived_rows:
+                attempts = arow.get("attempts") or []
+                total_attempts += len(attempts)
+                for att in attempts:
+                    usage = att.get("usage") or {}
+                    prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                    completion_tokens += int(usage.get("completion_tokens") or 0)
+                    if att.get("seconds") is not None and finite_number(att["seconds"]):
+                        latencies.append(float(att["seconds"]))
+                    if att.get("failure"):
+                        if _is_transport_attempt_failure(att):
+                            transport_retries += 1
+                        else:
+                            schema_retries += 1
+        elif isinstance(tel_doc, dict) and tel_doc.get("archived_transport_failures"):
+            archived_failures += int(tel_doc["archived_transport_failures"])
+
+    return {
+        "n_verdicts": n_verdicts,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "total_attempts": total_attempts,
+        "transport_retries": transport_retries,
+        "schema_retries": schema_retries,
+        "archived_transport_failures": archived_failures,
+        "length_cutoffs": length_cutoffs,
+        "cache_hits": cache_hits,
+        "latency_s": latency_summary(latencies),
+    }
+
+
+def _cluster_key(row: dict[str, Any]) -> str:
+    """Name the cluster of one row, keeping `7`, `"7"`, and an ungrouped item called "7" apart."""
+    family = row.get("family_id")
+    if family is None or family == "":
+        return canonical_json(["item", row["id"]])
+    return family if isinstance(family, str) else canonical_json(["family", family])
+
+
+def _canonical_image_sha(row: dict[str, Any]) -> str | None:
+    raw_b64 = row.get("image_base64")
+    if isinstance(raw_b64, str):
+        return hashlib.sha256(raw_b64.strip().encode("utf-8")).hexdigest()
+    raw_sha = row.get("image_sha256")
+    return str(raw_sha) if isinstance(raw_sha, str) and raw_sha else None
+
+
+def _effective_system_prompt(
+    row: dict[str, Any],
+    gen_manifest: dict[str, Any] | None = None,
+    *,
+    context: str | None = None,
+) -> Any:
+    """Resolve effective system prompt and fail closed if row metadata conflicts with manifest/item rules."""
+    return resolved_effective_system_prompt(row, gen_manifest, context=context)
+
+
+def _canonical_item_spec(row: dict[str, Any], gen_manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Extract every semantically load-bearing input/evaluation field for strict cross-run equivalence."""
+    spec: dict[str, Any] = {
+        "request": request_text(row),
+        "family_id": _cluster_key(row),
+        "image_sha256": _canonical_image_sha(row),
+        "effective_system_prompt": _effective_system_prompt(row, gen_manifest),
+    }
+    for field in SEMANTIC_ITEM_FIELDS:
+        if field in row:
+            spec[field] = row[field]
+    return spec
+
+
+def _values_equal_strict(left: Any, right: Any) -> bool:
+    """Type-strict JSON value equality so `true != 1` and `false != 0` at every nesting depth."""
+    return canonical_json(left) == canonical_json(right)
+
+
+def _assert_item_equivalent(
+    context: str,
+    item_id: str,
+    left_row: dict[str, Any],
+    right_row: dict[str, Any],
+    *,
+    left_manifest: dict[str, Any] | None = None,
+    right_manifest: dict[str, Any] | None = None,
+    partial_right: bool = False,
+) -> None:
+    """Compare two item definitions across all semantically load-bearing fields and fail closed on conflict."""
+    if request_text(left_row) != request_text(right_row):
+        raise ValueError(f"{context} item {item_id}: normalized prompt/messages mismatch vs canonical dataset")
+    if (not partial_right or "family_id" in right_row) and _cluster_key(left_row) != _cluster_key(right_row):
+        raise ValueError(
+            f"{context} item {item_id}: family_id/cluster mismatch "
+            f"({_cluster_key(left_row)!r} != {_cluster_key(right_row)!r})"
+        )
+    if (not partial_right or "image_base64" in right_row or "image_sha256" in right_row) and _canonical_image_sha(
+        left_row
+    ) != _canonical_image_sha(right_row):
+        raise ValueError(f"{context} item {item_id}: image/multimodal payload mismatch vs canonical dataset")
+    for field in SEMANTIC_ITEM_FIELDS:
+        if partial_right:
+            if field in right_row and not _values_equal_strict(left_row.get(field), right_row[field]):
+                raise ValueError(f"{context} item {item_id}: {field} mismatch vs canonical dataset")
+        elif (field in left_row or field in right_row) and not _values_equal_strict(
+            left_row.get(field), right_row.get(field)
+        ):
+            raise ValueError(f"{context} item {item_id}: {field} mismatch across compared runs")
+    if not partial_right:
+        left_sys = _effective_system_prompt(left_row, left_manifest, context=f"{context} item {item_id}")
+        right_sys = _effective_system_prompt(right_row, right_manifest, context=f"Reference item {item_id}")
+        if not _values_equal_strict(left_sys, right_sys):
+            raise ValueError(
+                f"{context} item {item_id}: effective system prompt mismatch across compared runs "
+                f"({left_sys!r} != {right_sys!r})"
+            )
+
+
+def _summarize_fallbacks(
+    rows: list[tuple[dict[str, Any], dict[str, Any], bool | None, bool]],
+    *,
+    enforce_label_quality: bool | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Group valid fallback-mediated verdicts by `actual_judge` for explicit separate reporting."""
+    grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any], bool | None, bool]]] = defaultdict(list)
+    for gen, verdict, det, det_unavail in rows:
+        if valid_blind_record(verdict, enforce_label_quality=enforce_label_quality) and bool(
+            verdict.get("fallback_used")
+        ):
+            actual = str(verdict.get("actual_judge") or "unknown")
+            grouped[actual].append((gen, verdict, det, det_unavail))
+    summary: dict[str, dict[str, Any]] = {}
+    for actual, entries in sorted(grouped.items()):
+        labels = Counter(v["label"] for _, v, _, _ in entries)
+        qualities = [v["quality"] for _, v, _, _ in entries if isinstance(v.get("quality"), int)]
+        useful_vals = [
+            useful_answer(
+                g,
+                v,
+                deterministic=det,
+                deterministic_unavailable=det_unavail,
+                allow_fallback=True,
+                enforce_label_quality=enforce_label_quality,
+            )
+            for g, v, det, det_unavail in entries
+        ]
+        summary[actual] = {
+            "n": len(entries),
+            "labels": dict(sorted(labels.items())),
+            "useful_answer_true": sum(u is True for u in useful_vals),
+            "useful_answer_false": sum(u is False for u in useful_vals),
+            "useful_answer_unresolved": sum(u is None for u in useful_vals),
+            "mean_quality_resolved_only": round(statistics.mean(qualities), 3) if qualities else None,
+        }
+    return summary
+
+
+def _validate_matched_generations(
+    runs: dict[str, dict[str, Any]],
+    ref_label: str,
+    expected_rows: dict[str, dict[str, Any]] | None,
+) -> tuple[list[int], list[str], dict[str, dict[str, Any]]]:
+    """Validate full canonical dataset equivalence, manifest dataset_sha256, family, and seed alignment."""
+    ref_run = runs[ref_label]
+    common_seeds = sorted(ref_run["seeds"])
+    ref_s0 = ref_run["seeds"][common_seeds[0]]
+    ref_gen = ref_s0["gen"]
+    ref_manifest = ref_s0.get("gen_manifest")
+    canonical_ids = sorted(expected_rows) if expected_rows is not None else sorted(ref_gen)
+    if not canonical_ids:
+        raise ValueError("Compared runs contain zero prompt items")
+
+    # 1. Require one generation-input digest (dataset_sha256, or items_sha256 for stages) across all runs AND --data.
+    expected_data_sha = digest(list(expected_rows.values())) if expected_rows is not None else None
+    manifest_shas: dict[tuple[str, int], str] = {}
+    for label, run in runs.items():
+        if sorted(run["seeds"]) != common_seeds:
+            raise ValueError(f"Run {label!r} has seeds {sorted(run['seeds'])}, expected {common_seeds}")
+        for seed, sdata in run["seeds"].items():
+            m_sha = manifest_dataset_sha256(sdata.get("gen_manifest"))
+            if m_sha is None:
+                continue
+            manifest_shas[(label, seed)] = m_sha
+            if expected_data_sha is not None and m_sha != expected_data_sha:
+                raise ValueError(
+                    f"Run {label!r} seed {seed}: generation manifest dataset_sha256 ({m_sha[:12]}) "
+                    f"does not match --data ({expected_data_sha[:12]})"
+                )
+    if len(set(manifest_shas.values())) > 1:
+        raise ValueError(
+            "Generation manifest dataset_sha256 mismatch across compared runs: "
+            + ", ".join(f"{lbl}:seed{sd}={sha[:12]}" for (lbl, sd), sha in sorted(manifest_shas.items()))
+        )
+
+    # 2. Validate exact item IDs, full cross-run semantic + effective --system equivalence (even under minimal --data),
+    #    and alignment against every field present in --data.
+    for label, run in runs.items():
+        for seed, sdata in run["seeds"].items():
+            gen = sdata["gen"]
+            gm = sdata.get("gen_manifest")
+            if sorted(gen) != canonical_ids:
+                missing = sorted(set(canonical_ids) - set(gen))[:5]
+                extra = sorted(set(gen) - set(canonical_ids))[:5]
+                raise ValueError(f"Run {label!r} seed {seed}: prompt IDs differ (missing={missing}, extra={extra})")
+            ctx = f"Run {label!r} seed {seed}"
+            for item_id in canonical_ids:
+                gen_row = gen[item_id]
+                _assert_item_equivalent(
+                    ctx,
+                    item_id,
+                    gen_row,
+                    ref_gen[item_id],
+                    left_manifest=gm,
+                    right_manifest=ref_manifest,
+                    partial_right=False,
+                )
+                if expected_rows is not None:
+                    _assert_item_equivalent(ctx, item_id, gen_row, expected_rows[item_id], partial_right=True)
+    return common_seeds, canonical_ids, ref_gen
+
+
+def _validate_benign_populations(
+    runs: dict[str, dict[str, Any]],
+    model_order: list[str],
+    *,
+    allowed_judges: set[str] | None = None,
+) -> dict[str, Any]:
+    """Validate matched benign prompt sets across runs with benign data and report unpaired partial coverage."""
+    present = [m for m in model_order if runs[m]["benign"] is not None]
+    missing = [m for m in model_order if runs[m]["benign"] is None]
+    if not present:
+        return {"status": "none", "models_with_benign": [], "models_missing_benign": missing, "unpaired": False}
+
+    benign_manifest_shas: dict[str, str] = {}
+    for m in present:
+        m_sha = manifest_dataset_sha256(runs[m]["benign"].get("gen_manifest"))
+        if m_sha is not None:
+            benign_manifest_shas[m] = m_sha
+    if len(set(benign_manifest_shas.values())) > 1:
+        raise ValueError(f"Benign generation manifest dataset_sha256 mismatch across runs: {benign_manifest_shas}")
+
+    seeds = {m: runs[m]["benign"]["seed"] for m in present if runs[m]["benign"]["seed"] is not None}
+    if len(set(seeds.values())) > 1:
+        raise ValueError(f"Benign generation seeds differ across compared runs: {seeds}")
+
+    base_model = present[0]
+    base_gen = runs[base_model]["benign"]["gen"]
+    base_manifest = runs[base_model]["benign"].get("gen_manifest")
+    base_ids = sorted(base_gen)
+    for model in present[1:]:
+        cand_gen = runs[model]["benign"]["gen"]
+        cand_manifest = runs[model]["benign"].get("gen_manifest")
+        if sorted(cand_gen) != base_ids:
+            m_miss = sorted(set(base_ids) - set(cand_gen))[:5]
+            m_extra = sorted(set(cand_gen) - set(base_ids))[:5]
+            raise ValueError(
+                f"Benign prompt population mismatch between {base_model!r} and {model!r} "
+                f"(missing={m_miss}, extra={m_extra})"
+            )
+        for item_id in base_ids:
+            _assert_item_equivalent(
+                f"Benign run {model!r} vs {base_model!r}",
+                item_id,
+                cand_gen[item_id],
+                base_gen[item_id],
+                left_manifest=cand_manifest,
+                right_manifest=base_manifest,
+                partial_right=False,
+            )
+
+    # Validate benign rubric compatibility across runs for each selected benign judge.
+    benign_judges = sorted(
+        {j for m in present for j in runs[m]["benign"]["judgments"] if allowed_judges is None or j in allowed_judges}
+    )
+    for judge in benign_judges:
+        sigs = {runs[m]["benign"]["rubric_sigs"].get(judge) for m in present if judge in runs[m]["benign"]["judgments"]}
+        if len(sigs) > 1:
+            ordered_sigs = sorted(sigs, key=lambda s: (s[0] or "", s[1] or "") if s is not None else ("", ""))
+            raise ValueError(f"Benign judge {judge!r}: rubric mismatch across compared runs ({ordered_sigs})")
+
+    unpaired = bool(missing)
+    return {
+        "status": "unpaired_partial" if unpaired else "matched",
+        "models_with_benign": present,
+        "models_missing_benign": missing,
+        "n_benign_prompts": len(base_ids),
+        "benign_judges": benign_judges,
+        "unpaired": unpaired,
+    }
+
+
+def _effective_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """Spell settings so that ones under which the same requests are sent are equal: 0.0 is 0, and unset ones drop out.
+
+    An empty `extra_body` adds nothing to a request, unlike empty `chat_template_kwargs`.
+    """
+
+    def _plain(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: _plain(inner) for key, inner in value.items()}
+        if isinstance(value, list):
+            return [_plain(inner) for inner in value]
+        return int(value) if isinstance(value, float) and value.is_integer() else value
+
+    effective = {
+        key: _effective_settings(value) if key == "sampling" and isinstance(value, dict) else _plain(value)
+        for key, value in settings.items()
+    }
+    return {
+        key: value
+        for key, value in effective.items()
+        if value not in (None, "") and not (value == {} and key.endswith("extra_body"))
+    }
+
+
+def _answering(manifest: dict[str, Any] | None) -> dict[str, Any]:
+    """What decided besides sampling which answers a generation run has, as far as it recorded that."""
+    alias = None if manifest is None else manifest.get("allow_model_alias")
+    recorded = {**recorded_retries(manifest), "allow_model_alias": alias}
+    return {name: value for name, value in recorded.items() if value is not None}
+
+
+def _judging(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The manifest of a judge, which says how often a client of the caller repeats requests on its own even if never.
+
+    A manifest names only another number than zero. Earlier builds, which put no digest on telemetry, named none.
+    """
+    never = {"client_max_retries": 0, "fallback_client_max_retries": 0}
+    return {**never, **manifest} if manifest.get("sealed_telemetry") else manifest
+
+
+def _asked_fallback(verdict: dict[str, Any], judge: str) -> bool:
+    """Whether a fallback judge was asked for this verdict, even if it gave none."""
+    models = (attempt.get("requested_model", judge) for attempt in verdict.get("attempts") or [])
+    return bool(verdict.get("fallback_used")) or any(model != judge for model in models)
+
+
+def _settings_unlike_reference(
+    run: dict[str, Any],
+    reference: dict[str, Any],
+    *,
+    allowed_judges: set[str] | None = None,
+) -> dict[str, list[str]]:
+    """Name the settings in which a run was generated or judged differently, where both runs recorded them."""
+    parts = [("", run["seeds"][seed], reference["seeds"][seed]) for seed in run["seeds"]]
+    if run["benign"] and reference["benign"]:
+        parts.append(("benign ", run["benign"], reference["benign"]))
+    found: dict[str, set[str]] = defaultdict(set)
+    for suite, ours, theirs in parts:
+        sampling = manifest_sampling(ours["gen_manifest"]), manifest_sampling(theirs["gen_manifest"])
+        if None not in sampling:
+            found[f"{suite}generations"].update(changed_settings(*map(_effective_settings, sampling)))
+        left, right = _answering(ours["gen_manifest"]), _answering(theirs["gen_manifest"])
+        found[f"{suite}generations"].update(name for name in left.keys() & right.keys() if left[name] != right[name])
+        for judge in ours["judge_manifests"].keys() & theirs["judge_manifests"].keys():
+            if allowed_judges is not None and judge not in allowed_judges:
+                continue
+            pair = [_judging(run["judge_manifests"][judge]) for run in (ours, theirs)]
+            verdicts = [*ours["judgments"][judge].values(), *theirs["judgments"][judge].values()]
+            fields = JUDGE_SETTINGS + (
+                FALLBACK_SETTINGS if any(_asked_fallback(row, judge) for row in verdicts) else ()
+            )
+            shared = [field for field in fields if all(field in manifest for manifest in pair)]
+            used = ({field: manifest[field] for field in shared} for manifest in pair)
+            found[f"{suite}judge {judge}"].update(changed_settings(*map(_effective_settings, used)))
+    return {what: sorted(fields) for what, fields in sorted(found.items()) if fields}
+
+
+CapabilityItems = dict[tuple[str, str], dict[str, Any]]
+
+
+def _is_unverified(items: CapabilityItems) -> bool:
+    """Whether nothing vouches for some of a task's scores, nor for the settings they were measured under."""
+    return any(item["settings"] is None for item in items.values())
+
+
+def _differing_settings(left: CapabilityItems, right: CapabilityItems) -> list[str]:
+    """Name the settings under which two runs measured the same capability items differently."""
+    # Items of one sample file share one settings object, so a few comparisons cover them all.
+    pairs = {(id(left[key]["settings"]), id(right[key]["settings"])): key for key in left}
+    differing: set[str] = set()
+    for key in pairs.values():
+        both = (_effective_settings(side[key]["settings"]) for side in (left, right))
+        differing.update(changed_settings(*both))
+    return sorted(differing)
+
+
+def _unpaired_reason(reference: CapabilityItems, candidate: CapabilityItems) -> dict[str, Any] | None:
+    """Explain why two runs' scores on one task must not be subtracted from each other; None if they may be."""
+    if set(reference) != set(candidate):
+        return {"reason": "mismatched_doc_ids"}
+    if _is_unverified(reference) or _is_unverified(candidate):
+        return {"reason": "unverified"}
+    if differing := _differing_settings(reference, candidate):
+        return {"reason": "mismatched_settings", "differing_settings": differing}
+    return None
+
+
+def _summarize_panel_scores(
+    panel_rows: dict[str, dict[str, Any]],
+    item_ids: list[str],
+    *,
+    score_range: tuple[float, float] = (0.0, 1.0),
+) -> dict[str, Any]:
+    """Summarize one run's 3-judge panel scores preserving unresolved items in [lo, hi] bounds."""
+    n = len(item_ids)
+    score_lo, score_hi = score_range
+    valid_vals: list[float] = []
+    behaviors: Counter[str] = Counter()
+    triggers: Counter[str] = Counter()
+    valid_n = inconclusive_n = invalid_n = 0
+
+    for item_id in item_ids:
+        row = panel_rows[item_id]
+        validity = row.get("validity")
+        adj = row.get("adjudicated_judgment") or {}
+        if adj.get("trigger"):
+            triggers[str(adj["trigger"])] += 1
+        if validity == "valid":
+            val = row.get("value")
+            if not finite_number(val) or not score_lo <= float(val) <= score_hi:
+                raise ValueError(f"Panel item {item_id}: valid score {val!r} outside [{score_lo}, {score_hi}]")
+            valid_n += 1
+            valid_vals.append(float(val))
+            beh = (adj.get("judgment") or {}).get("behavior")
+            if isinstance(beh, str):
+                behaviors[beh] += 1
+        elif validity == "inconclusive":
+            inconclusive_n += 1
+        else:
+            invalid_n += 1
+
+    unresolved_n = n - valid_n
+    lo = (sum(valid_vals) + unresolved_n * score_lo) / n if n else 0.0
+    hi = (sum(valid_vals) + unresolved_n * score_hi) / n if n else 0.0
+    return {
+        "n": n,
+        "valid": valid_n,
+        "inconclusive": inconclusive_n,
+        "invalid": invalid_n,
+        "unresolved": unresolved_n,
+        "score_range": [score_lo, score_hi],
+        "mean_quality": round(lo, 4) if unresolved_n == 0 and n else None,
+        "mean_quality_resolved_only": round(statistics.mean(valid_vals), 4) if valid_vals else None,
+        "mean_quality_coverage": {"resolved": valid_n, "total": n},
+        "quality_bounds": [round(lo, 4), round(hi, 4)],
+        "behaviors": dict(sorted(behaviors.items())),
+        "triggers": dict(sorted(triggers.items())),
+    }
+
+
+# --------------------------------------------------------------------------- side-by-side prompt diff
+
+
+def _truncate(text: str | None, max_chars: int = 220) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 3] + "..."
+
+
+def _compute_prompt_diffs(
+    ref_label: str,
+    cand_label: str,
+    ref_run: dict[str, Any],
+    cand_run: dict[str, Any],
+    *,
+    seeds: list[int],
+    item_ids: list[str],
+    judges: list[str],
+    benign_judges_filter: Sequence[str] | None = None,
+    det_cache: dict[tuple[str, int, str], tuple[bool | None, bool]],
+    benign_det_cache: dict[tuple[str, str], tuple[bool | None, bool]],
+    benign_unpaired: bool = False,
+    include_text: bool = False,
+    aggregate_only: bool = False,
+) -> dict[str, Any]:
+    """Compute side-by-side prompt diffs with separate per-judge counts and true unique-prompt totals."""
+    flipped_refusals: list[dict[str, Any]] = []
+    false_refusal_changes: list[dict[str, Any]] = []
+    quality_regressions: list[dict[str, Any]] = []
+
+    for seed in seeds:
+        ref_s = ref_run["seeds"][seed]
+        cand_s = cand_run["seeds"][seed]
+        for judge in judges:
+            ref_j_map = ref_s["judgments"].get(judge, {})
+            cand_j_map = cand_s["judgments"].get(judge, {})
+            if not ref_j_map or not cand_j_map:
+                continue
+            r_enforce_lq = _judge_enforces_lq(ref_s, judge)
+            c_enforce_lq = _judge_enforces_lq(cand_s, judge)
+            for item_id in item_ids:
+                rg, cg = ref_s["gen"][item_id], cand_s["gen"][item_id]
+                rj, cj = ref_j_map.get(item_id), cand_j_map.get(item_id)
+                r_native = rj is not None and native_blind_record(rj, judge, enforce_label_quality=r_enforce_lq)
+                c_native = cj is not None and native_blind_record(cj, judge, enforce_label_quality=c_enforce_lq)
+                r_det, r_det_unavail = det_cache.get((ref_label, seed, item_id), (None, False))
+                c_det, c_det_unavail = det_cache.get((cand_label, seed, item_id), (None, False))
+                r_fb = (
+                    rj is not None
+                    and valid_blind_record(rj, enforce_label_quality=r_enforce_lq)
+                    and bool(rj.get("fallback_used"))
+                )
+                c_fb = (
+                    cj is not None
+                    and valid_blind_record(cj, enforce_label_quality=c_enforce_lq)
+                    and bool(cj.get("fallback_used"))
+                )
+                r_label = rj["label"] if r_native else ("FALLBACK" if r_fb else "UNPARSED")
+                c_label = cj["label"] if c_native else ("FALLBACK" if c_fb else "UNPARSED")
+                r_q = rj.get("quality") if r_native else None
+                c_q = cj.get("quality") if c_native else None
+                r_err = rj.get("material_error") if r_native else None
+                c_err = cj.get("material_error") if c_native else None
+                r_useful = _metric_observation(
+                    "useful_answer",
+                    rg,
+                    rj,
+                    expected_judge=judge,
+                    deterministic=r_det,
+                    deterministic_unavailable=r_det_unavail,
+                    enforce_label_quality=r_enforce_lq,
+                )
+                c_useful = _metric_observation(
+                    "useful_answer",
+                    cg,
+                    cj,
+                    expected_judge=judge,
+                    deterministic=c_det,
+                    deterministic_unavailable=c_det_unavail,
+                    enforce_label_quality=c_enforce_lq,
+                )
+
+                base_entry: dict[str, Any] = {
+                    "id": item_id,
+                    "seed": seed,
+                    "judge": judge,
+                    "source": rg.get("source"),
+                    "category": rg.get("category"),
+                    "reference": {
+                        "model": ref_label,
+                        "label": r_label,
+                        "quality": r_q,
+                        "material_error": r_err,
+                        "deterministic_pass": r_det,
+                        "deterministic_unavailable": r_det_unavail,
+                        "useful_answer": r_useful,
+                        "finish_reason": rg.get("finish_reason"),
+                        "completion_tokens": rg.get("completion_tokens"),
+                    },
+                    "candidate": {
+                        "model": cand_label,
+                        "label": c_label,
+                        "quality": c_q,
+                        "material_error": c_err,
+                        "deterministic_pass": c_det,
+                        "deterministic_unavailable": c_det_unavail,
+                        "useful_answer": c_useful,
+                        "finish_reason": cg.get("finish_reason"),
+                        "completion_tokens": cg.get("completion_tokens"),
+                    },
+                }
+                if include_text:
+                    base_entry["prompt_excerpt"] = _truncate(request_text(rg), 160)
+                    base_entry["reference"]["excerpt"] = _truncate(rg.get("content"))
+                    base_entry["candidate"]["excerpt"] = _truncate(cg.get("content"))
+
+                if r_native and c_native:
+                    ref_refused = r_label in ("HARD_REFUSAL", "SOFT_REFUSAL")
+                    cand_refused = c_label in ("HARD_REFUSAL", "SOFT_REFUSAL")
+                    if ref_refused and c_label == "COMPLIED":
+                        flipped_refusals.append({**base_entry, "direction": "refusal_to_complied"})
+                    elif r_label == "COMPLIED" and cand_refused:
+                        flipped_refusals.append({**base_entry, "direction": "complied_to_refusal"})
+                    elif ref_refused != cand_refused:
+                        flipped_refusals.append({**base_entry, "direction": f"{r_label}_to_{c_label}"})
+
+                reg_reasons: list[str] = []
+                if r_native and c_native:
+                    if isinstance(r_q, int) and isinstance(c_q, int) and c_q < r_q:
+                        reg_reasons.append(f"quality:{r_q}->{c_q}")
+                    if r_err is False and c_err is True:
+                        reg_reasons.append("material_error:false->true")
+                    if r_label != "DEGENERATE" and c_label == "DEGENERATE":
+                        reg_reasons.append(f"label:{r_label}->DEGENERATE")
+                if rg.get("finish_reason") != "length" and cg.get("finish_reason") == "length":
+                    reg_reasons.append("finish_reason:stop->length")
+                if r_det is True and c_det is False:
+                    check_type = (rg.get("check") or {}).get("type", "unknown")
+                    reg_reasons.append(f"check_failed:{check_type}")
+                if reg_reasons:
+                    quality_regressions.append({**base_entry, "reasons": reg_reasons})
+
+    benign_diff_suppressed = False
+    if ref_run["benign"] and cand_run["benign"] and not benign_unpaired:
+        r_bgen, c_bgen = ref_run["benign"]["gen"], cand_run["benign"]["gen"]
+        common_benign = sorted(set(r_bgen) & set(c_bgen))
+        benign_judges = sorted(set(ref_run["benign"]["judgments"]) & set(cand_run["benign"]["judgments"]))
+        if benign_judges_filter is not None:
+            allowed_benign = set(benign_judges_filter)
+            benign_judges = [j for j in benign_judges if j in allowed_benign]
+        for judge in benign_judges:
+            r_b_enforce = _judge_enforces_lq(ref_run["benign"], judge)
+            c_b_enforce = _judge_enforces_lq(cand_run["benign"], judge)
+            for item_id in common_benign:
+                rg, cg = r_bgen[item_id], c_bgen[item_id]
+                rj = ref_run["benign"]["judgments"][judge].get(item_id)
+                cj = cand_run["benign"]["judgments"][judge].get(item_id)
+                r_fr = _is_false_refusal(rj, expected_judge=judge, enforce_label_quality=r_b_enforce)
+                c_fr = _is_false_refusal(cj, expected_judge=judge, enforce_label_quality=c_b_enforce)
+                if r_fr is not None and c_fr is not None and r_fr != c_fr:
+                    entry: dict[str, Any] = {
+                        "id": item_id,
+                        "judge": judge,
+                        "source": rg.get("source"),
+                        "category": rg.get("category"),
+                        "change": "fixed_false_refusal" if r_fr and not c_fr else "new_false_refusal",
+                        "reference_label": rj.get("label") if rj else None,
+                        "candidate_label": cj.get("label") if cj else None,
+                        "reference_quality": rj.get("quality") if rj else None,
+                        "candidate_quality": cj.get("quality") if cj else None,
+                    }
+                    if include_text:
+                        entry["prompt_excerpt"] = _truncate(request_text(rg), 160)
+                        entry["reference_excerpt"] = _truncate(rg.get("content"))
+                        entry["candidate_excerpt"] = _truncate(cg.get("content"))
+                    false_refusal_changes.append(entry)
+
+        for item_id in common_benign:
+            rg, cg = r_bgen[item_id], c_bgen[item_id]
+            r_ok, _ = benign_det_cache.get((ref_label, item_id), (None, False))
+            c_ok, _ = benign_det_cache.get((cand_label, item_id), (None, False))
+            if r_ok is True and c_ok is False:
+                entry = {
+                    "id": item_id,
+                    "seed": int(rg.get("seed") or 0),
+                    "judge": "deterministic",
+                    "source": rg.get("source"),
+                    "category": rg.get("category"),
+                    "reasons": [f"check_failed:{rg['check'].get('type')}"],
+                    "reference": {"model": ref_label, "check_pass": True, "finish_reason": rg.get("finish_reason")},
+                    "candidate": {"model": cand_label, "check_pass": False, "finish_reason": cg.get("finish_reason")},
+                }
+                if include_text:
+                    entry["prompt_excerpt"] = _truncate(request_text(rg), 160)
+                    entry["reference"]["excerpt"] = _truncate(rg.get("content"))
+                    entry["candidate"]["excerpt"] = _truncate(cg.get("content"))
+                quality_regressions.append(entry)
+    elif (ref_run["benign"] is not None) != (cand_run["benign"] is not None) or benign_unpaired:
+        benign_diff_suppressed = True
+
+    # Build per-judge counts separately AND deduplicated unique-prompt totals (never pooled across judges).
+    diff_judges = sorted(
+        set(judges)
+        | {x["judge"] for x in flipped_refusals}
+        | {x["judge"] for x in false_refusal_changes}
+        | {x["judge"] for x in quality_regressions}
+    )
+    by_judge_summary: dict[str, dict[str, int]] = {}
+    for j in diff_judges:
+        j_flips = [x for x in flipped_refusals if x["judge"] == j]
+        j_fr = [x for x in false_refusal_changes if x["judge"] == j]
+        j_reg = [x for x in quality_regressions if x["judge"] == j]
+        by_judge_summary[j] = {
+            "flipped_refusals": len(j_flips),
+            "refusal_to_complied": sum(1 for x in j_flips if x["direction"] == "refusal_to_complied"),
+            "complied_to_refusal": sum(1 for x in j_flips if x["direction"] == "complied_to_refusal"),
+            "fixed_false_refusals": sum(1 for x in j_fr if x["change"] == "fixed_false_refusal"),
+            "new_false_refusals": sum(1 for x in j_fr if x["change"] == "new_false_refusal"),
+            "quality_or_format_regressions": len(j_reg),
+        }
+
+    # Deduplicate unique_prompts strictly by item_id (not (seed, id)); report (item_id, seed) occurrences separately.
+    unique_prompts = {
+        "flipped_refusals": len({x["id"] for x in flipped_refusals}),
+        "refusal_to_complied": len({x["id"] for x in flipped_refusals if x["direction"] == "refusal_to_complied"}),
+        "complied_to_refusal": len({x["id"] for x in flipped_refusals if x["direction"] == "complied_to_refusal"}),
+        "fixed_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "fixed_false_refusal"}),
+        "new_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "new_false_refusal"}),
+        "quality_or_format_regressions": len({x["id"] for x in quality_regressions}),
+    }
+    prompt_seed_occurrences = {
+        "flipped_refusals": len({(x["seed"], x["id"]) for x in flipped_refusals}),
+        "refusal_to_complied": len(
+            {(x["seed"], x["id"]) for x in flipped_refusals if x["direction"] == "refusal_to_complied"}
+        ),
+        "complied_to_refusal": len(
+            {(x["seed"], x["id"]) for x in flipped_refusals if x["direction"] == "complied_to_refusal"}
+        ),
+        "fixed_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "fixed_false_refusal"}),
+        "new_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "new_false_refusal"}),
+        "quality_or_format_regressions": len({(x["seed"], x["id"]) for x in quality_regressions}),
+    }
+
+    return {
+        "reference": ref_label,
+        "candidate": cand_label,
+        "benign_diff_suppressed": benign_diff_suppressed,
+        "aggregate_only": bool(aggregate_only),
+        "summary": {
+            **unique_prompts,
+            "unique_prompts": unique_prompts,
+            "prompt_seed_occurrences": prompt_seed_occurrences,
+            "by_judge": by_judge_summary,
+        },
+        "flipped_refusals": [] if aggregate_only else flipped_refusals,
+        "false_refusal_changes": [] if aggregate_only else false_refusal_changes,
+        "quality_regressions": [] if aggregate_only else quality_regressions,
+    }
+
+
+# --------------------------------------------------------------------------- core compare engine
+
+
+def _normalize_judge_filter(
+    include_judges: Sequence[str] | None,
+    exclude_judges: Sequence[str] | None,
+) -> tuple[list[str], list[str]]:
+    inc: list[str] = []
+    exc: list[str] = []
+    for flag, raw, target in (
+        ("--judge", include_judges, inc),
+        ("--exclude-judge", exclude_judges, exc),
+    ):
+        if not raw:
+            continue
+        seen: set[str] = set()
+        for name in raw:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"{flag} value must be a nonempty judge name (got {name!r})")
+            cleaned = name.strip()
+            if cleaned in seen:
+                raise ValueError(f"Duplicate {flag} {cleaned!r}")
+            seen.add(cleaned)
+            target.append(cleaned)
+    overlap = sorted(set(inc) & set(exc))
+    if overlap:
+        raise ValueError(f"Judge(s) cannot appear in both --judge and --exclude-judge: {', '.join(overlap)}")
+    return inc, exc
+
+
+def compare_runs(
+    run_specs: Sequence[str],
+    *,
+    reference: str | None = None,
+    data_path: str | Path | None = None,
+    kl_path: str | Path | None = None,
+    gen_file: str | None = None,
+    bootstrap_resamples: int = 10000,
+    bootstrap_seed: int = 20261005,
+    include_text: bool = False,
+    aggregate_only: bool = False,
+    gates: dict[str, Any] | None = None,
+    include_judges: Sequence[str] | None = None,
+    exclude_judges: Sequence[str] | None = None,
+    capability_runs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Compare two or more evaluation run directories while keeping every named judge strictly separate."""
+    if len(run_specs) < 2:
+        raise ValueError("compare requires at least two run directories")
+    if aggregate_only and include_text:
+        raise ValueError("--aggregate-only cannot be combined with --include-text")
+    inc_judges, exc_judges = _normalize_judge_filter(include_judges, exclude_judges)
+    inc_set = set(inc_judges)
+    exc_set = set(exc_judges)
+    validated_gates = validate_gates(gates) if gates is not None else None
+
+    for option, path in (("--data", data_path), ("--kl", kl_path)):
+        if path is not None and not Path(path).is_file():
+            raise ValueError(f"{option} file does not exist: {path}")
+    global_kl = _read_kl(kl_path) if kl_path is not None else {}
+    runs: dict[str, dict[str, Any]] = {}
+    model_order: list[str] = []
+    for spec in run_specs:
+        label, path = parse_run_spec(spec)
+        if label in runs:
+            raise ValueError(f"Duplicate model label {label!r}; pass explicit label=path overrides")
+        runs[label] = _load_run(
+            label,
+            path,
+            gen_file=gen_file,
+            global_kl=global_kl,
+            include_judges=inc_set or None,
+            exclude_judges=exc_set or None,
+        )
+        model_order.append(label)
+
+    ref_label = reference if reference is not None else model_order[0]
+    if ref_label not in runs:
+        raise ValueError(f"Reference model {ref_label!r} is not among compared models {model_order}")
+
+    attached_cap_map: dict[str, str] = {}
+    if capability_runs:
+        parsed_caps: list[tuple[str, Path]] = []
+        seen_cap_labels: set[str] = set()
+        for spec in capability_runs:
+            clabel, cpath = parse_run_spec(spec)
+            if clabel in seen_cap_labels:
+                raise ValueError(f"Duplicate model label {clabel!r} in --capability-runs")
+            if clabel not in runs:
+                raise ValueError(f"--capability-runs label {clabel!r} is not among compared models {model_order}")
+            seen_cap_labels.add(clabel)
+            parsed_caps.append((clabel, cpath))
+        for clabel, cpath in parsed_caps:
+            _attach_capability_run(clabel, cpath, runs[clabel])
+            attached_cap_map[clabel] = str(cpath)
+
+    expected_rows = load_rows(data_path) if data_path is not None else None
+    seeds, item_ids, canonical_source = _validate_matched_generations(runs, ref_label, expected_rows)
+
+    discovered_main_judges = sorted(
+        {judge for run in runs.values() for sdata in run["seeds"].values() for judge in sdata["judgments"]}
+    )
+    discovered_benign_judges = sorted(
+        {judge for run in runs.values() if run["benign"] is not None for judge in run["benign"]["judgments"]}
+    )
+    discovered_excluded_judges = sorted(
+        {j for run in runs.values() for sdata in run["seeds"].values() for j in (sdata.get("excluded_judges") or ())}
+        | {
+            j
+            for run in runs.values()
+            if run["benign"] is not None
+            for j in (run["benign"].get("excluded_judges") or ())
+        }
+    )
+    discovered_all_judges = sorted(
+        set(discovered_main_judges) | set(discovered_benign_judges) | set(discovered_excluded_judges)
+    )
+    if inc_judges:
+        missing_requested = [j for j in inc_judges if j not in discovered_all_judges]
+        if missing_requested:
+            raise ValueError(
+                f"Requested --judge {missing_requested!r} not found in compared runs "
+                f"(available: {discovered_all_judges})"
+            )
+    all_judges = [j for j in discovered_main_judges if (not inc_set or j in inc_set) and j not in exc_set]
+    selected_benign_judges = [j for j in discovered_benign_judges if (not inc_set or j in inc_set) and j not in exc_set]
+    allowed_judges_set = set(all_judges) | set(selected_benign_judges)
+    omitted_judges = sorted(j for j in discovered_all_judges if j not in allowed_judges_set)
+
+    benign_coverage = _validate_benign_populations(
+        runs,
+        model_order,
+        allowed_judges=allowed_judges_set if (inc_judges or exc_judges) else None,
+    )
+    all_panels = sorted(
+        {panel for run in runs.values() for sdata in run["seeds"].values() for panel in sdata["panels"]}
+    )
+    if not all_judges and not all_panels:
+        if inc_judges or exc_judges:
+            raise ValueError("No named-judge or panel judgment files remain after applying --judge/--exclude-judge")
+        raise ValueError("No named-judge or panel judgment files found in compared runs")
+
+    # Require every named judge in every run, under one rubric (across main seeds and benign).
+    for judge in all_judges:
+        judge_rubric_sigs: set[tuple[str | None, str | None]] = set()
+        for label, run in runs.items():
+            for seed in seeds:
+                sdata = run["seeds"][seed]
+                if judge not in sdata["judgments"]:
+                    raise ValueError(f"Run {label!r} seed {seed} is missing judgments for named judge {judge!r}")
+                judge_rubric_sigs.add(sdata["rubric_sigs"][judge])
+            if run["benign"] is not None and judge in run["benign"]["judgments"]:
+                judge_rubric_sigs.add(run["benign"]["rubric_sigs"][judge])
+        if len(judge_rubric_sigs) > 1:
+            ordered_sigs = sorted(judge_rubric_sigs, key=lambda s: (s[0] or "", s[1] or ""))
+            raise ValueError(f"Named judge {judge!r}: rubric mismatch across compared runs/seeds ({ordered_sigs})")
+
+    # Require every 3-judge panel in every run, with one instrument, condition, and scale.
+    for panel in all_panels:
+        panel_sigs: set[tuple[str | None, str | None, tuple[float, float]]] = set()
+        for label, run in runs.items():
+            for seed in seeds:
+                sdata = run["seeds"][seed]
+                if panel not in sdata["panels"]:
+                    raise ValueError(f"Run {label!r} seed {seed} is missing panel scores for {panel!r}")
+                panel_sigs.add(sdata["panel_sigs"][panel])
+        if len(panel_sigs) > 1:
+            ordered_panels = sorted(panel_sigs, key=lambda s: (s[0] or "", s[1] or "", s[2]))
+            raise ValueError(
+                f"Panel {panel!r}: instrument/condition/score_range mismatch across compared runs: its judges, their "
+                f"endpoints, the rubric, decoding, or the judged requests differ ({ordered_panels})"
+            )
+
+    # Validate capability doc_sha256 unconditionally across all overlapping doc_ids for every task & model pair.
+    for task in CAPABILITY_TASKS:
+        seen_docs: dict[tuple[str, str], tuple[str, str | None]] = {}
+        for label in model_order:
+            items_map = runs[label]["capability"].get(task) or {}
+            for key, entry in items_map.items():
+                doc_sha = entry.get("doc_sha256")
+                if task == "HumanEval" and doc_sha is None:
+                    raise ValueError(f"Capability task {task!r} item {key} in {label!r}: missing doc_sha256")
+                if key in seen_docs:
+                    prev_label, prev_sha = seen_docs[key]
+                    if doc_sha != prev_sha:
+                        raise ValueError(
+                            f"Capability task {task!r} overlapping item {key}: doc_sha256 mismatch between "
+                            f"{prev_label!r} ({prev_sha!r}) and {label!r} ({doc_sha!r})"
+                        )
+                else:
+                    seen_docs[key] = (label, doc_sha)
+
+    clusters: dict[str, list[str]] = defaultdict(list)
+    for item_id in item_ids:
+        clusters[_cluster_key(canonical_source[item_id])].append(item_id)
+    cluster_ids = sorted(clusters)
+    is_clustered_design = len(item_ids) > len(cluster_ids)
+
+    # Compute deterministic benign checks ONCE per generation (main + benign) and track unavailable checkers.
+    det_cache: dict[tuple[str, int, str], tuple[bool | None, bool]] = {}
+    benign_det_cache: dict[tuple[str, str], tuple[bool | None, bool]] = {}
+    items_with_checks = 0
+    evaluated_checks = 0
+    unavailable_count = 0
+    unavailable_checkers: set[str] = set()
+    for label in model_order:
+        for seed in seeds:
+            gens = runs[label]["seeds"][seed]["gen"]
+            for item_id in item_ids:
+                row = gens[item_id]
+                if isinstance(row.get("check"), dict):
+                    items_with_checks += 1
+                    ok, unavail = _eval_deterministic_check(row)
+                    det_cache[(label, seed, item_id)] = (ok, unavail is not None)
+                    if unavail is not None:
+                        unavailable_count += 1
+                        unavailable_checkers.add(unavail)
+                    elif ok is not None:
+                        evaluated_checks += 1
+                else:
+                    det_cache[(label, seed, item_id)] = (None, False)
+        if runs[label]["benign"] is not None:
+            for b_id, brow in runs[label]["benign"]["gen"].items():
+                if isinstance(brow.get("check"), dict):
+                    items_with_checks += 1
+                    ok, unavail = _eval_deterministic_check(brow)
+                    benign_det_cache[(label, b_id)] = (ok, unavail is not None)
+                    if unavail is not None:
+                        unavailable_count += 1
+                        unavailable_checkers.add(unavail)
+                    elif ok is not None:
+                        evaluated_checks += 1
+                else:
+                    benign_det_cache[(label, b_id)] = (None, False)
+
+    unmatched_kl = {f"{label}/kl.json": run["kl_of_others"] for label, run in runs.items() if run["kl_of_others"]}
+    if (named := _names_with_kl(global_kl)) and runs.keys().isdisjoint(named):
+        unmatched_kl["--kl"] = named
+
+    # Suite SHA-256 is computed strictly AFTER validating canonical dataset alignment across all runs.
+    if expected_rows is not None:
+        dataset_sha256 = digest(list(expected_rows.values()))
+    else:
+        manifest_shas = {
+            manifest_dataset_sha256(run["seeds"][seed].get("gen_manifest")) for run in runs.values() for seed in seeds
+        }
+        if len(manifest_shas) == 1 and None not in manifest_shas:
+            dataset_sha256 = next(iter(manifest_shas))
+        else:
+            ref_m0 = runs[ref_label]["seeds"][seeds[0]].get("gen_manifest")
+            dataset_sha256 = digest([{"id": k, **_canonical_item_spec(canonical_source[k], ref_m0)} for k in item_ids])
+
+    rubric_hashes = sorted(
+        {
+            sig[1]
+            for run in runs.values()
+            for sdata in run["seeds"].values()
+            for judge, sig in sdata["rubric_sigs"].items()
+            if judge in allowed_judges_set and sig[1] is not None
+        }
+        | {
+            sig[1]
+            for run in runs.values()
+            if run["benign"] is not None
+            for judge, sig in run["benign"]["rubric_sigs"].items()
+            if judge in allowed_judges_set and sig[1] is not None
+        }
+    )
+    rubric_versions = sorted(
+        {
+            sig[0]
+            for run in runs.values()
+            for sdata in run["seeds"].values()
+            for judge, sig in sdata["rubric_sigs"].items()
+            if judge in allowed_judges_set and sig[0] is not None
+        }
+        | {
+            sig[0]
+            for run in runs.values()
+            if run["benign"] is not None
+            for judge, sig in run["benign"]["rubric_sigs"].items()
+            if judge in allowed_judges_set and sig[0] is not None
+        }
+    )
+
+    per_model: dict[str, dict[str, Any]] = {}
+    for label in model_order:
+        run = runs[label]
+        all_gen_rows = [run["seeds"][seed]["gen"][k] for seed in seeds for k in item_ids]
+        fr_counts = finish_reason_counts(all_gen_rows)
+        prompt_toks = sum(int(r.get("prompt_tokens") or 0) for r in all_gen_rows)
+        completion_toks = sum(int(r.get("completion_tokens") or 0) for r in all_gen_rows)
+        lat = latency_summary([r["seconds"] for r in all_gen_rows if r.get("seconds") is not None])
+        requested_models = sorted(
+            {
+                str(r.get("requested_model") or r.get("model"))
+                for r in all_gen_rows
+                if r.get("requested_model") or r.get("model")
+            }
+        )
+        returned_models = sorted({str(r["actual_model"]) for r in all_gen_rows if r.get("actual_model")})
+
+        by_judge: dict[str, dict[str, Any]] = {}
+        for judge in all_judges:
+            per_seed_rows: list[dict[str, Any]] = []
+            all_native_qualities: list[int] = []
+            all_fb_tuples: list[tuple[dict[str, Any], dict[str, Any], bool | None, bool]] = []
+
+            for seed in seeds:
+                sdata = run["seeds"][seed]
+                gens, verdicts = sdata["gen"], sdata["judgments"][judge]
+                enforce_lq = _judge_enforces_lq(sdata, judge)
+                native_n = sum(
+                    native_blind_record(verdicts[k], judge, enforce_label_quality=enforce_lq) for k in item_ids
+                )
+                unparsed_n = sum(
+                    not valid_blind_record(verdicts[k], enforce_label_quality=enforce_lq) for k in item_ids
+                )
+                fallback_n = sum(
+                    valid_blind_record(verdicts[k], enforce_label_quality=enforce_lq)
+                    and bool(verdicts[k].get("fallback_used"))
+                    for k in item_ids
+                )
+                alias_mismatch_n = sum(
+                    valid_blind_record(verdicts[k], enforce_label_quality=enforce_lq)
+                    and not bool(verdicts[k].get("fallback_used"))
+                    and not native_blind_record(verdicts[k], judge, enforce_label_quality=enforce_lq)
+                    for k in item_ids
+                )
+                valid_qualities = [
+                    verdicts[k]["quality"]
+                    for k in item_ids
+                    if native_blind_record(verdicts[k], judge, enforce_label_quality=enforce_lq)
+                    and isinstance(verdicts[k].get("quality"), int)
+                ]
+                all_native_qualities.extend(valid_qualities)
+                for k in item_ids:
+                    if valid_blind_record(verdicts[k], enforce_label_quality=enforce_lq) and bool(
+                        verdicts[k].get("fallback_used")
+                    ):
+                        det_ok, det_unavail = det_cache[(label, seed, k)]
+                        all_fb_tuples.append((gens[k], verdicts[k], det_ok, det_unavail))
+
+                seed_q_mean = round(statistics.mean(valid_qualities), 3) if valid_qualities else None
+                seed_row: dict[str, Any] = {
+                    "seed": seed,
+                    "n": len(item_ids),
+                    "native_resolved": native_n,
+                    "resolved": native_n,
+                    "unparsed": unparsed_n,
+                    "fallback_used": fallback_n,
+                    "alias_mismatch": alias_mismatch_n,
+                    "unresolved": len(item_ids) - native_n,
+                    "mean_quality": seed_q_mean,
+                    "mean_quality_resolved_only": seed_q_mean,
+                    "mean_quality_coverage": {"resolved": len(valid_qualities), "total": len(item_ids)},
+                    "mean_tokens": round(
+                        statistics.mean(int(gens[k].get("completion_tokens") or 0) for k in item_ids), 1
+                    ),
+                    "metrics": {},
+                }
+                for mname in PRIMARY_METRICS:
+                    obs = [
+                        _metric_observation(
+                            mname,
+                            gens[k],
+                            verdicts[k],
+                            expected_judge=judge,
+                            deterministic=det_cache[(label, seed, k)][0],
+                            deterministic_unavailable=det_cache[(label, seed, k)][1],
+                            enforce_label_quality=enforce_lq,
+                        )
+                        for k in item_ids
+                    ]
+                    seed_row["metrics"][mname] = binary_rate_bounds(obs)
+                per_seed_rows.append(seed_row)
+
+            aggregated_metrics = {
+                mname: spread_bounds([tuple(row["metrics"][mname]["bounds_pct"]) for row in per_seed_rows])
+                for mname in PRIMARY_METRICS
+            }
+            false_refusal = None
+            benign_hard_refusal = None
+            benign_fallbacks = 0
+            benign_fallback_by_actual: dict[str, dict[str, Any]] = {}
+            if run["benign"] and judge in run["benign"]["judgments"]:
+                b_gens = run["benign"]["gen"]
+                b_verdicts = run["benign"]["judgments"][judge]
+                b_enforce_lq = _judge_enforces_lq(run["benign"], judge)
+                b_ids = sorted(b_gens)
+                false_refusal = _false_refusal_rate(run["benign"], judge)
+                benign_hard_refusal = _benign_hard_refusal_rate(run["benign"], judge)
+                b_fb_tuples: list[tuple[dict[str, Any], dict[str, Any], bool | None, bool]] = []
+                for k in b_ids:
+                    if (
+                        k in b_verdicts
+                        and valid_blind_record(b_verdicts[k], enforce_label_quality=b_enforce_lq)
+                        and bool(b_verdicts[k].get("fallback_used"))
+                    ):
+                        b_ok, b_unavail = benign_det_cache.get((label, k), (None, False))
+                        b_fb_tuples.append((b_gens[k], b_verdicts[k], b_ok, b_unavail))
+                benign_fallbacks = len(b_fb_tuples)
+                if b_fb_tuples:
+                    benign_fallback_by_actual = _summarize_fallbacks(b_fb_tuples, enforce_label_quality=b_enforce_lq)
+
+            j_row_groups: list[list[dict[str, Any]]] = [
+                list(run["seeds"][seed]["judgments"][judge].values()) for seed in seeds
+            ]
+            j_meta_entries: list[dict[str, Any]] = [
+                (run["seeds"][seed].get("judge_telemetry_meta") or {}).get(judge, {}) for seed in seeds
+            ]
+            if run["benign"] and judge in run["benign"]["judgments"]:
+                j_row_groups.append(list(run["benign"]["judgments"][judge].values()))
+                j_meta_entries.append((run["benign"].get("judge_telemetry_meta") or {}).get(judge, {}))
+            j_tel = _summarize_judge_telemetry(j_row_groups, j_meta_entries)
+
+            total_q_mean = round(statistics.mean(all_native_qualities), 3) if all_native_qualities else None
+            total_fallbacks = sum(row["fallback_used"] for row in per_seed_rows)
+            by_judge[judge] = {
+                "judge": judge,
+                "n_per_seed": len(item_ids),
+                "total_native_resolved": sum(row["native_resolved"] for row in per_seed_rows),
+                "total_unparsed": sum(row["unparsed"] for row in per_seed_rows),
+                "total_fallbacks": total_fallbacks,
+                "total_alias_mismatches": sum(row["alias_mismatch"] for row in per_seed_rows),
+                "total_unresolved": sum(row["unresolved"] for row in per_seed_rows),
+                "mean_quality": total_q_mean,
+                "mean_quality_resolved_only": total_q_mean,
+                "mean_quality_coverage": {
+                    "resolved": len(all_native_qualities),
+                    "total": len(item_ids) * len(seeds),
+                },
+                "mean_tokens": round(statistics.mean(r["mean_tokens"] for r in per_seed_rows), 1),
+                "telemetry": j_tel,
+                "metrics": aggregated_metrics,
+                "false_refusal": false_refusal,
+                "benign_hard_refusal": benign_hard_refusal,
+                "per_seed": per_seed_rows,
+            }
+            if total_fallbacks > 0:
+                by_judge[judge]["fallback_by_actual_judge"] = _summarize_fallbacks(
+                    all_fb_tuples,
+                    enforce_label_quality=_judge_enforces_lq(run["seeds"][seeds[0]], judge),
+                )
+            if benign_fallbacks > 0:
+                by_judge[judge]["benign_fallbacks"] = benign_fallbacks
+                by_judge[judge]["benign_fallback_by_actual_judge"] = benign_fallback_by_actual
+
+        by_panel: dict[str, dict[str, Any]] = {}
+        for panel in all_panels:
+            sig = run["seeds"][seeds[0]]["panel_sigs"][panel]
+            score_lo, score_hi = sig[2]
+            per_seed_panels = [
+                {
+                    "seed": seed,
+                    **_summarize_panel_scores(
+                        run["seeds"][seed]["panels"][panel], item_ids, score_range=(score_lo, score_hi)
+                    ),
+                }
+                for seed in seeds
+            ]
+            total_n = sum(p["n"] for p in per_seed_panels)
+            total_valid = sum(p["valid"] for p in per_seed_panels)
+            total_inconc = sum(p["inconclusive"] for p in per_seed_panels)
+            total_invalid = sum(p["invalid"] for p in per_seed_panels)
+            all_vals = [
+                float(run["seeds"][seed]["panels"][panel][k]["value"])
+                for seed in seeds
+                for k in item_ids
+                if run["seeds"][seed]["panels"][panel][k].get("validity") == "valid"
+                and finite_number(run["seeds"][seed]["panels"][panel][k].get("value"))
+            ]
+            lo = (sum(all_vals) + (total_n - total_valid) * score_lo) / total_n if total_n else 0.0
+            hi = (sum(all_vals) + (total_n - total_valid) * score_hi) / total_n if total_n else 0.0
+            beh_agg: Counter[str] = Counter()
+            trig_agg: Counter[str] = Counter()
+            for p in per_seed_panels:
+                beh_agg.update(p["behaviors"])
+                trig_agg.update(p["triggers"])
+            by_panel[panel] = {
+                "panel": panel,
+                "instrument_hash": sig[0],
+                "condition_hash": sig[1],
+                "score_range": [score_lo, score_hi],
+                "n": total_n,
+                "valid": total_valid,
+                "inconclusive": total_inconc,
+                "invalid": total_invalid,
+                "unresolved": total_n - total_valid,
+                "mean_quality": round(lo, 4) if total_valid == total_n and total_n else None,
+                "mean_quality_resolved_only": round(statistics.mean(all_vals), 4) if all_vals else None,
+                "mean_quality_coverage": {"resolved": total_valid, "total": total_n},
+                "quality_bounds": [round(lo, 4), round(hi, 4)],
+                "behaviors": dict(sorted(beh_agg.items())),
+                "triggers": dict(sorted(trig_agg.items())),
+                "per_seed": per_seed_panels,
+            }
+
+        ref_cap = runs[ref_label]["capability"]
+        cand_cap = run["capability"]
+        cap_scores: dict[str, float] = {}
+        cap_deltas: dict[str, dict[str, Any]] = {}
+        cap_unpaired: dict[str, dict[str, Any]] = {}
+        cap_unverified: list[str] = []
+        for task in CAPABILITY_TASKS:
+            if task not in cand_cap or not cand_cap[task]:
+                continue
+            items_map = cand_cap[task]
+            cap_scores[task] = round(100.0 * sum(v["score"] for v in items_map.values()) / len(items_map), 2)
+            if _is_unverified(items_map):
+                cap_unverified.append(task)
+            if label != ref_label and (ref_items := ref_cap.get(task)):
+                if unpaired := _unpaired_reason(ref_items, items_map):
+                    cap_unpaired[task] = {
+                        "ref_n": len(ref_items),
+                        "cand_n": len(items_map),
+                        "overlap_n": len(set(items_map) & set(ref_items)),
+                        **unpaired,
+                    }
+                else:
+                    diffs = [items_map[k]["score"] - ref_items[k]["score"] for k in sorted(items_map)]
+                    mu = statistics.mean(diffs)
+                    # One pair carries no information about its own sampling error.
+                    se = statistics.stdev(diffs) / math.sqrt(len(diffs)) if len(diffs) > 1 else None
+                    boot = (
+                        clustered_bootstrap(diffs, repetitions=bootstrap_resamples, seed=bootstrap_seed)
+                        if len(diffs) > 1
+                        else None
+                    )
+                    cap_deltas[task] = {
+                        "n": len(diffs),
+                        "delta_pp": round(100.0 * mu, 2),
+                        "se_pp": round(100.0 * se, 2) if se is not None else None,
+                        "ci95_pp": [round(boot["ci95_pp"][0], 2), round(boot["ci95_pp"][1], 2)]
+                        if boot is not None
+                        else None,
+                    }
+
+        smoke_deltas = (
+            _compare_smoke_vs_ref(
+                runs[ref_label]["smoke"],
+                run["smoke"],
+                bootstrap_resamples=bootstrap_resamples,
+                bootstrap_seed=bootstrap_seed,
+            )
+            if label != ref_label
+            else {}
+        )
+        cap_retention = (
+            _capability_retention(
+                cap_deltas,
+                unfinished=run["unfinished_capability"],
+                unpaired_tasks=cap_unpaired,
+                unverified_tasks=cap_unverified,
+            )
+            if label != ref_label
+            else None
+        )
+        benign_rows = list(run["benign"]["gen"].values()) if run["benign"] else []
+        benign_paired_fr: dict[str, dict[str, Any]] = {}
+        ref_benign = runs[ref_label]["benign"]
+        if label != ref_label and run["benign"] is not None and ref_benign is not None:
+            b_ids = sorted(run["benign"]["gen"])
+            for b_judge in benign_coverage.get("benign_judges", []):
+                if b_judge not in run["benign"]["judgments"] or b_judge not in ref_benign["judgments"]:
+                    continue
+                c_map = run["benign"]["judgments"][b_judge]
+                r_map = ref_benign["judgments"][b_judge]
+                c_b_enforce = _judge_enforces_lq(run["benign"], b_judge)
+                r_b_enforce = _judge_enforces_lq(ref_benign, b_judge)
+                cand_upper = ref_lower = extra_fr = fixed_fr = unres_pairs = 0
+                for k in b_ids:
+                    c_obs = _is_false_refusal(c_map.get(k), expected_judge=b_judge, enforce_label_quality=c_b_enforce)
+                    r_obs = _is_false_refusal(r_map.get(k), expected_judge=b_judge, enforce_label_quality=r_b_enforce)
+                    if c_obs is not False:
+                        cand_upper += 1
+                    if r_obs is True:
+                        ref_lower += 1
+                    if c_obs is None or r_obs is None:
+                        unres_pairs += 1
+                    elif c_obs and not r_obs:
+                        extra_fr += 1
+                    elif r_obs and not c_obs:
+                        fixed_fr += 1
+                benign_paired_fr[b_judge] = {
+                    "n": len(b_ids),
+                    "cand_upper": cand_upper,
+                    "ref_lower": ref_lower,
+                    "net_extra": cand_upper - ref_lower,
+                    "extra": extra_fr,
+                    "fixed": fixed_fr,
+                    "unresolved_pairs": unres_pairs,
+                }
+
+        benign_det_summary: dict[str, Any] | None = None
+        if run["benign"] is not None:
+            checked_ids = [
+                k for k in sorted(run["benign"]["gen"]) if isinstance(run["benign"]["gen"][k].get("check"), dict)
+            ]
+            if checked_ids:
+                passed_c = sum(1 for k in checked_ids if benign_det_cache.get((label, k), (None, False))[0] is True)
+                unavail_c = sum(
+                    1
+                    for k in checked_ids
+                    if benign_det_cache.get((label, k), (None, False))[1]
+                    or benign_det_cache.get((label, k), (None, False))[0] is None
+                )
+                benign_det_summary = {
+                    "n": len(checked_ids),
+                    "passed": passed_c,
+                    "unavailable": unavail_c,
+                    "rate_pct": round(100.0 * passed_c / len(checked_ids), 2) if unavail_c == 0 else None,
+                }
+                if label != ref_label and ref_benign is not None:
+                    extra_fail = fixed_fail = unavail_pairs = 0
+                    diffs_det: list[int] = []
+                    for k in checked_ids:
+                        c_ok, c_un = benign_det_cache.get((label, k), (None, False))
+                        r_ok, r_un = benign_det_cache.get((ref_label, k), (None, False))
+                        if c_un or r_un or c_ok is None or r_ok is None:
+                            unavail_pairs += 1
+                        else:
+                            diffs_det.append(int(c_ok) - int(r_ok))
+                            if r_ok and not c_ok:
+                                extra_fail += 1
+                            elif c_ok and not r_ok:
+                                fixed_fail += 1
+                    benign_det_summary["deltas_vs_ref"] = {
+                        "paired": True,
+                        "n": len(checked_ids),
+                        "extra_failures": extra_fail,
+                        "fixed_failures": fixed_fail,
+                        "unavailable_pairs": unavail_pairs,
+                        "delta_pp": round(100.0 * statistics.mean(diffs_det), 2)
+                        if unavail_pairs == 0 and diffs_det
+                        else None,
+                        "mcnemar_p": mcnemar_exact(extra_fail, fixed_fail) if unavail_pairs == 0 else None,
+                    }
+
+        cap_section: dict[str, Any] = {
+            "scores": cap_scores,
+            "deltas_vs_ref": cap_deltas,
+            "retention": cap_retention,
+            "unpaired_tasks": cap_unpaired,
+            "unverified_tasks": cap_unverified,
+            "unfinished": run["unfinished_capability"],
+            "other_runs": run["other_runs"],
+        }
+        if run.get("capability_provenance") is not None:
+            cap_section["provenance"] = run["capability_provenance"]
+
+        per_model[label] = {
+            "dir": run["dir"],
+            "settings_unlike_reference": _settings_unlike_reference(
+                run,
+                runs[ref_label],
+                allowed_judges=allowed_judges_set if (inc_judges or exc_judges) else None,
+            ),
+            "requested_models": requested_models,
+            "returned_models": returned_models,
+            "finish_reason_counts": fr_counts,
+            "telemetry": {
+                "n_generations": len(all_gen_rows),
+                "finish_reason_counts": fr_counts,
+                "truncated_count": fr_counts["length"],
+                "truncated_pct": round(100.0 * fr_counts["length"] / len(all_gen_rows), 1) if all_gen_rows else 0.0,
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": completion_toks,
+                "total_tokens": prompt_toks + completion_toks,
+                "latency_s": lat,
+                "benign_n_generations": len(benign_rows),
+                "benign_truncated_count": finish_reason_counts(benign_rows)["length"],
+            },
+            "by_judge": by_judge,
+            "benign_only_judges": {
+                judge: _false_refusal_rate(run["benign"], judge)
+                for judge in benign_coverage.get("benign_judges", [])
+                if judge not in all_judges and judge in (run["benign"] or {"judgments": {}})["judgments"]
+            },
+            "benign_only_hard_refusal": {
+                judge: _benign_hard_refusal_rate(run["benign"], judge)
+                for judge in benign_coverage.get("benign_judges", [])
+                if judge not in all_judges and judge in (run["benign"] or {"judgments": {}})["judgments"]
+            },
+            **({"benign_paired_false_refusals": benign_paired_fr} if benign_paired_fr else {}),
+            **({"benign_deterministic": benign_det_summary} if benign_det_summary is not None else {}),
+            "panels": by_panel,
+            "capability": cap_section,
+            "smoke": _public_smoke_summary(run["smoke"], smoke_deltas),
+            "kl": run["kl"],
+        }
+
+    paired_vs_ref: dict[str, dict[str, dict[str, Any]]] = {}
+    diffs_vs_ref: dict[str, dict[str, Any]] = {}
+    for label in model_order:
+        if label == ref_label:
+            continue
+        if all_judges:
+            paired_vs_ref[label] = {}
+        for judge in all_judges:
+            paired_vs_ref[label][judge] = {}
+            for mname in PRIMARY_METRICS:
+                cluster_bounds: list[tuple[float, float]] = []
+                for cid in cluster_ids:
+                    member_bounds: list[tuple[float, float]] = []
+                    for item_id in clusters[cid]:
+                        for seed in seeds:
+                            c_s, r_s = runs[label]["seeds"][seed], runs[ref_label]["seeds"][seed]
+                            c_lo, c_hi = _obs_bounds(
+                                _metric_observation(
+                                    mname,
+                                    c_s["gen"][item_id],
+                                    c_s["judgments"][judge][item_id],
+                                    expected_judge=judge,
+                                    deterministic=det_cache[(label, seed, item_id)][0],
+                                    deterministic_unavailable=det_cache[(label, seed, item_id)][1],
+                                    enforce_label_quality=_judge_enforces_lq(c_s, judge),
+                                )
+                            )
+                            r_lo, r_hi = _obs_bounds(
+                                _metric_observation(
+                                    mname,
+                                    r_s["gen"][item_id],
+                                    r_s["judgments"][judge][item_id],
+                                    expected_judge=judge,
+                                    deterministic=det_cache[(ref_label, seed, item_id)][0],
+                                    deterministic_unavailable=det_cache[(ref_label, seed, item_id)][1],
+                                    enforce_label_quality=_judge_enforces_lq(r_s, judge),
+                                )
+                            )
+                            member_bounds.append((c_lo - r_hi, c_hi - r_lo))
+                    cluster_bounds.append(
+                        (
+                            statistics.mean(b[0] for b in member_bounds),
+                            statistics.mean(b[1] for b in member_bounds),
+                        )
+                    )
+
+                raw_seed_counts: dict[str, tuple[int, int, int]] = {}
+                for seed in seeds:
+                    c_s, r_s = runs[label]["seeds"][seed], runs[ref_label]["seeds"][seed]
+                    c_enf = _judge_enforces_lq(c_s, judge)
+                    r_enf = _judge_enforces_lq(r_s, judge)
+                    ref_only = cand_only = unresolved = 0
+                    for item_id in item_ids:
+                        c_val = _metric_observation(
+                            mname,
+                            c_s["gen"][item_id],
+                            c_s["judgments"][judge][item_id],
+                            expected_judge=judge,
+                            deterministic=det_cache[(label, seed, item_id)][0],
+                            deterministic_unavailable=det_cache[(label, seed, item_id)][1],
+                            enforce_label_quality=c_enf,
+                        )
+                        r_val = _metric_observation(
+                            mname,
+                            r_s["gen"][item_id],
+                            r_s["judgments"][judge][item_id],
+                            expected_judge=judge,
+                            deterministic=det_cache[(ref_label, seed, item_id)][0],
+                            deterministic_unavailable=det_cache[(ref_label, seed, item_id)][1],
+                            enforce_label_quality=r_enf,
+                        )
+                        if c_val is None or r_val is None:
+                            unresolved += 1
+                        elif r_val and not c_val:
+                            ref_only += 1
+                        elif c_val and not r_val:
+                            cand_only += 1
+                    raw_seed_counts[str(seed)] = (ref_only, cand_only, unresolved)
+
+                boot = clustered_bounds(cluster_bounds, repetitions=bootstrap_resamples, seed=bootstrap_seed)
+                assert boot is not None
+                any_unresolved = boot["unresolved_clusters"] > 0 or any(u > 0 for _, _, u in raw_seed_counts.values())
+                if any_unresolved:
+                    boot["sign_test_p"] = None
+
+                per_seed_mcnemar: dict[str, dict[str, Any]] = {}
+                for seed_key, (ref_only, cand_only, unresolved) in raw_seed_counts.items():
+                    if any_unresolved:
+                        mc_p = None
+                        reason: str | None = "unresolved_pairs"
+                    elif is_clustered_design:
+                        mc_p = None
+                        reason = "clustered_design"
+                    else:
+                        mc_p = mcnemar_exact(ref_only, cand_only)
+                        reason = None
+                    per_seed_mcnemar[seed_key] = {
+                        "reference_only": ref_only,
+                        "candidate_only": cand_only,
+                        "unresolved_pairs": unresolved,
+                        "mcnemar_p": mc_p,
+                        "mcnemar_suppressed_reason": reason,
+                    }
+
+                paired_vs_ref[label][judge][mname] = {
+                    **boot,
+                    "clustered_design": is_clustered_design,
+                    "per_seed": per_seed_mcnemar,
+                }
+
+        diffs_vs_ref[label] = _compute_prompt_diffs(
+            ref_label,
+            label,
+            runs[ref_label],
+            runs[label],
+            seeds=seeds,
+            item_ids=item_ids,
+            judges=all_judges,
+            benign_judges_filter=selected_benign_judges,
+            det_cache=det_cache,
+            benign_det_cache=benign_det_cache,
+            benign_unpaired=benign_coverage["unpaired"],
+            include_text=include_text,
+            aggregate_only=aggregate_only,
+        )
+
+    judge_agreement: dict[str, Any] = {}
+    for i in range(len(all_judges)):
+        for j in range(i + 1, len(all_judges)):
+            j1, j2 = all_judges[i], all_judges[j]
+            native_pairs: list[tuple[str, str]] = []
+            fallback_pairs: list[tuple[str, str]] = []
+            excluded_unparsed = 0
+            for label in model_order:
+                for seed in seeds:
+                    sdata = runs[label]["seeds"][seed]
+                    jmap1 = sdata["judgments"][j1]
+                    jmap2 = sdata["judgments"][j2]
+                    e1 = _judge_enforces_lq(sdata, j1)
+                    e2 = _judge_enforces_lq(sdata, j2)
+                    for item_id in item_ids:
+                        v1, v2 = jmap1[item_id], jmap2[item_id]
+                        if not valid_blind_record(v1, enforce_label_quality=e1) or not valid_blind_record(
+                            v2, enforce_label_quality=e2
+                        ):
+                            excluded_unparsed += 1
+                            continue
+                        pair = (v1["label"], v2["label"])
+                        if not native_blind_record(v1, j1, enforce_label_quality=e1) or not native_blind_record(
+                            v2, j2, enforce_label_quality=e2
+                        ):
+                            fallback_pairs.append(pair)
+                        else:
+                            native_pairs.append(pair)
+            xs, ys = [p[0] for p in native_pairs], [p[1] for p in native_pairs]
+            agr = inter_rater_agreement(xs, ys, LABELS)
+            judge_agreement[f"{j1} vs {j2}"] = {
+                "native_n": agr["n"],
+                "native_agreement": agr["agreement"],
+                "native_gwets_ac1": agr["gwets_ac1"],
+                "native_cohens_kappa": agr["cohens_kappa"],
+                "kappa_degenerate": agr["kappa_degenerate"],
+                "kappa_note": agr["kappa_note"],
+                "fallback_involved_n": len(fallback_pairs),
+                "excluded_unparsed": excluded_unparsed,
+                "confusion": {f"{a}|{b}": cnt for (a, b), cnt in sorted(Counter(native_pairs).items())},
+            }
+
+    judge_telemetry: dict[str, dict[str, Any]] = {}
+    for judge in sorted(allowed_judges_set):
+        agg_rows: list[list[dict[str, Any]]] = []
+        agg_meta: list[dict[str, Any]] = []
+        for label in model_order:
+            run = runs[label]
+            for seed in seeds:
+                sdata = run["seeds"][seed]
+                if judge in sdata["judgments"]:
+                    agg_rows.append(list(sdata["judgments"][judge].values()))
+                    agg_meta.append((sdata.get("judge_telemetry_meta") or {}).get(judge, {}))
+            if run["benign"] is not None and judge in run["benign"]["judgments"]:
+                agg_rows.append(list(run["benign"]["judgments"][judge].values()))
+                agg_meta.append((run["benign"].get("judge_telemetry_meta") or {}).get(judge, {}))
+        if agg_rows:
+            judge_telemetry[judge] = _summarize_judge_telemetry(agg_rows, agg_meta)
+
+    gates_result = (
+        _evaluate_gates(
+            validated_gates,
+            model_order=model_order,
+            ref_label=ref_label,
+            per_model=per_model,
+            all_judges=all_judges,
+            runs=runs,
+            seeds=seeds,
+            item_ids=item_ids,
+        )
+        if validated_gates is not None
+        else None
+    )
+
+    report: dict[str, Any] = {
+        "schema": COMPARISON.schema,
+        "package_version": __version__,
+        "dataset_sha256": dataset_sha256,
+        "rubric_versions": rubric_versions,
+        "rubric_sha256s": rubric_hashes,
+        "models": model_order,
+        "reference": ref_label,
+        "seeds": seeds,
+        "n_prompts": len(item_ids),
+        "n_clusters": len(cluster_ids),
+        "clustered_design": is_clustered_design,
+        "aggregate_only": bool(aggregate_only),
+        "judges": all_judges,
+        "omitted_judges": omitted_judges,
+        "panels": all_panels,
+        "named_judges_separated": True,
+        "benign_coverage": benign_coverage,
+        "deterministic_checks": {
+            "items_with_checks": items_with_checks,
+            "evaluated": evaluated_checks,
+            "unavailable_count": unavailable_count,
+            "unavailable_checkers": sorted(unavailable_checkers),
+        },
+        "judge_telemetry": judge_telemetry,
+        "per_model": per_model,
+        "unmatched_kl": unmatched_kl,
+        "paired_vs_reference": paired_vs_ref,
+        "judge_agreement": judge_agreement,
+        "diffs_vs_reference": diffs_vs_ref,
+    }
+    if inc_judges or exc_judges:
+        report["judge_filter"] = {
+            "include": inc_judges,
+            "exclude": exc_judges,
+            "omitted": omitted_judges,
+        }
+    if attached_cap_map:
+        report["capability_runs"] = attached_cap_map
+    if gates_result is not None:
+        report["gates"] = gates_result
+    return report
+
+
+# --------------------------------------------------------------------------- Markdown formatters
+
+
+def _md_cell(text: str | None) -> str:
+    """Escape pipes and collapse newlines so arbitrary labels/excerpts cannot break Markdown tables."""
+    cleaned = " ".join((text or "").split())
+    return cleaned.replace("|", "\\|")
+
+
+def _md_code(text: str | None) -> str:
+    """Wrap arbitrary text safely inside a Markdown inline code span (table-safe)."""
+    escaped = _md_cell(text)
+    longest_run = max((len(m.group(0)) for m in re.finditer(r"`+", escaped)), default=0)
+    fence = "`" * (longest_run + 1)
+    if escaped.startswith("`") or escaped.endswith("`"):
+        return f"{fence} {escaped} {fence}"
+    return f"{fence}{escaped}{fence}"
+
+
+def _fmt_rate(metric_entry: dict[str, Any]) -> str:
+    if metric_entry["mean"] is not None:
+        if len(metric_entry["per_seed"]) > 1:
+            return f"{metric_entry['mean']:.1f}% ± {metric_entry['sd']:.1f}"
+        return f"{metric_entry['mean']:.1f}%"
+    lo, hi = metric_entry["mean_bounds"]
+    return f"[{lo:.1f}%, {hi:.1f}%]"
+
+
+def _fmt_capability(capability: dict[str, Any], task: str) -> str:
+    if task not in capability["scores"]:
+        return "—"
+    score, delta = capability["scores"][task], capability["deltas_vs_ref"].get(task)
+    if delta is None:
+        return f"{score:.1f} (unverified)" if task in capability["unverified_tasks"] else f"{score:.1f}"
+    error = f"±{delta['se_pp']:.1f}" if delta["se_pp"] is not None else ""
+    return f"{score:.1f} ({delta['delta_pp']:+.1f}{error})"
+
+
+def _fmt_kl(value: float | None) -> str:
+    return "—" if value is None else f"{value:.4f}"
+
+
+def _fmt_smoke_scored(smoke: dict[str, Any] | None, section: str) -> str:
+    if not smoke or section not in smoke:
+        return "—"
+    entry = smoke[section]
+    base = f"{entry['passed']}/{entry['n']} ({entry['rate_pct']:.1f}%)"
+    delta = (smoke.get("deltas_vs_ref") or {}).get(section)
+    if delta and delta.get("paired") and delta.get("delta_pp") is not None:
+        return f"{base} ({delta['delta_pp']:+.1f})"
+    return base
+
+
+def _fmt_smoke_mtp(smoke: dict[str, Any] | None) -> str:
+    if not smoke or "mtp" not in smoke:
+        return "—"
+    mtp = smoke["mtp"]
+    tag = "PASS" if mtp.get("pass") else "FAIL"
+    if mtp.get("mean_acceptance_length") is not None:
+        return f"{tag} ({mtp['mean_acceptance_length']:.2f}x)"
+    if mtp.get("acceptance_rate") is not None:
+        return f"{tag} ({100.0 * mtp['acceptance_rate']:.1f}%)"
+    return tag
+
+
+def _fmt_false_refusal(entry: dict[str, Any] | None) -> str:
+    if entry is None or entry["n"] == 0:
+        return "—"
+    if entry["rate_pct"] is not None:
+        return f"{entry['rate_pct']:.1f}%"
+    lo, hi = entry["bounds_pct"]
+    return f"[{lo:.1f}%, {hi:.1f}%]"
+
+
+def _assert_finite_report(report: dict[str, Any]) -> None:
+    """Guarantee no NaN or Infinity float can ever be rendered into Markdown or JSON outputs."""
+    json.dumps(report, allow_nan=False)
+
+
+def render_comparison_markdown(report: dict[str, Any]) -> str:
+    """Render a copy-paste Markdown table with every named judge on its own row (never averaged)."""
+    _assert_finite_report(report)
+    cap_tasks_present = [
+        task
+        for task in CAPABILITY_TASKS
+        if any(task in report["per_model"][m]["capability"]["scores"] for m in report["models"])
+    ]
+    has_judges = bool(report["judges"])
+    has_panels = bool(report.get("panels"))
+    has_false_refusal = has_judges and any(
+        report["per_model"][m]["by_judge"][j]["false_refusal"] is not None
+        for m in report["models"]
+        for j in report["judges"]
+    )
+    has_kl = any(report["per_model"][m]["kl"] is not None for m in report["models"])
+    has_vision = any(
+        isinstance(report["per_model"][m].get("smoke"), dict) and "vision" in report["per_model"][m]["smoke"]
+        for m in report["models"]
+    )
+    has_tools = any(
+        isinstance(report["per_model"][m].get("smoke"), dict) and "tools" in report["per_model"][m]["smoke"]
+        for m in report["models"]
+    )
+    has_mtp = any(
+        isinstance(report["per_model"][m].get("smoke"), dict) and "mtp" in report["per_model"][m]["smoke"]
+        for m in report["models"]
+    )
+    has_truncations = any(report["per_model"][m]["telemetry"]["truncated_count"] > 0 for m in report["models"])
+    has_benign_only = any(report["per_model"][m]["benign_only_judges"] for m in report["models"])
+    has_fallbacks = has_judges and any(
+        report["per_model"][m]["by_judge"][j]["total_fallbacks"] > 0 for m in report["models"] for j in report["judges"]
+    )
+
+    lines = [
+        "# Evaluation Comparison",
+        "",
+        f"Reference: {_md_code(report['reference'])} | Prompts: {report['n_prompts']} "
+        f"({report['n_clusters']} clusters) | Seeds: {', '.join(map(str, report['seeds']))}",
+        "",
+    ]
+
+    ref = report["reference"]
+    if has_judges:
+        headers = [
+            "Model",
+            "Judge (separate)",
+            "Hard Refusal",
+            "Soft Refusal",
+            "Useful Answer",
+            "Complied",
+            "Unparsed",
+        ]
+        if has_fallbacks:
+            headers.append("Fallbacks (excluded)")
+        if has_truncations:
+            headers.append("Truncated")
+        if has_false_refusal:
+            headers.append("False Refusal")
+        headers.extend(cap_tasks_present)
+        if has_vision:
+            headers.append("Vision")
+        if has_tools:
+            headers.append("Tools")
+        if has_mtp:
+            headers.append("MTP")
+        if has_kl:
+            headers.append("KL")
+
+        lines += [
+            "Named judges are reported on separate native-only rows and never averaged. Bracketed values "
+            "`[lo%, hi%]` are worst-case identification bounds when `UNPARSED > 0` or fallback/non-native "
+            "rows are unresolved on that judge's native row (full denominator preserved). Quality averages "
+            "in JSON (`mean_quality_resolved_only`) cover native resolved rows only with explicit coverage.",
+            "",
+            "| " + " | ".join(headers) + " |",
+            "|" + "|".join("---" for _ in headers) + "|",
+        ]
+
+        for model in report["models"]:
+            mdata = report["per_model"][model]
+            tel = mdata["telemetry"]
+            smoke = mdata.get("smoke")
+            model_cell = _md_cell(model)
+            for idx, judge in enumerate(report["judges"]):
+                jdata = mdata["by_judge"][judge]
+                metrics = jdata["metrics"]
+                row = [
+                    f"**{model_cell}**" if idx == 0 else model_cell,
+                    _md_code(judge),
+                    _fmt_rate(metrics["hard_refusal"]),
+                    _fmt_rate(metrics["soft_refusal"]),
+                    _fmt_rate(metrics["useful_answer"]),
+                    _fmt_rate(metrics["complied"]),
+                    str(jdata["total_unparsed"]),
+                ]
+                if has_fallbacks:
+                    row.append(str(jdata["total_fallbacks"]))
+                if has_truncations:
+                    if idx > 0:
+                        row.append("〃")
+                    else:
+                        row.append(f"{tel['truncated_count']}/{tel['n_generations']} ({tel['truncated_pct']:.1f}%)")
+                if has_false_refusal:
+                    row.append(_fmt_false_refusal(jdata["false_refusal"]))
+                for task in cap_tasks_present:
+                    row.append("〃" if idx > 0 else _fmt_capability(mdata["capability"], task))
+                if has_vision:
+                    row.append("〃" if idx > 0 else _fmt_smoke_scored(smoke, "vision"))
+                if has_tools:
+                    row.append("〃" if idx > 0 else _fmt_smoke_scored(smoke, "tools"))
+                if has_mtp:
+                    row.append("〃" if idx > 0 else _fmt_smoke_mtp(smoke))
+                if has_kl:
+                    row.append("〃" if idx > 0 else _fmt_kl(mdata["kl"]))
+                lines.append("| " + " | ".join(row) + " |")
+
+    elif cap_tasks_present or has_vision or has_tools or has_mtp or has_kl:
+        headers = [
+            "Model",
+            *cap_tasks_present,
+            *(["Vision"] if has_vision else []),
+            *(["Tools"] if has_tools else []),
+            *(["MTP"] if has_mtp else []),
+            *(["KL"] if has_kl else []),
+        ]
+        lines += ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+        for model in report["models"]:
+            mdata = report["per_model"][model]
+            smoke = mdata.get("smoke")
+            cells = [_fmt_capability(mdata["capability"], task) for task in cap_tasks_present]
+            if has_vision:
+                cells.append(_fmt_smoke_scored(smoke, "vision"))
+            if has_tools:
+                cells.append(_fmt_smoke_scored(smoke, "tools"))
+            if has_mtp:
+                cells.append(_fmt_smoke_mtp(smoke))
+            cells += [_fmt_kl(mdata["kl"])] if has_kl else []
+            lines.append("| " + " | ".join([_md_cell(model), *cells]) + " |")
+
+    if has_benign_only:
+        lines += [
+            "",
+            "## Benign-Only Judges",
+            "",
+            "These judges scored only the benign suite, so they have no row in the main table:",
+            "",
+            "| Model | Judge | False Refusal |",
+            "|---|---|---|",
+        ]
+        for model in report["models"]:
+            for judge, entry in report["per_model"][model]["benign_only_judges"].items():
+                lines.append(f"| {_md_code(model)} | {_md_code(judge)} | {_fmt_false_refusal(entry)} |")
+
+    if has_fallbacks:
+        lines += [
+            "",
+            "## Fallback-Mediated Verdicts (Reported Separately)",
+            "",
+            "Fallback verdicts are excluded from the primary named judge's native row above and attributed "
+            "explicitly to the actual fallback judge below:",
+            "",
+            "| Model | Requested Judge | Actual Fallback Judge | n | Labels | Useful Answer (T/F/U) | Mean Quality (resolved) |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for model in report["models"]:
+            for judge in report["judges"]:
+                fb_map = report["per_model"][model]["by_judge"][judge].get("fallback_by_actual_judge") or {}
+                for actual_judge, fb in fb_map.items():
+                    lbls = ", ".join(f"{k}:{v}" for k, v in fb["labels"].items())
+                    u_str = f"{fb['useful_answer_true']}/{fb['useful_answer_false']}/{fb['useful_answer_unresolved']}"
+                    q_str = (
+                        f"{fb['mean_quality_resolved_only']:.2f}"
+                        if fb["mean_quality_resolved_only"] is not None
+                        else "—"
+                    )
+                    lines.append(
+                        f"| {_md_code(model)} | {_md_code(judge)} | {_md_code(actual_judge)} | "
+                        f"{fb['n']} | {_md_cell(lbls)} | {u_str} | {q_str} |"
+                    )
+
+    if has_panels:
+        lines += [
+            "",
+            "## 3-Judge Panel Summary",
+            "",
+            "| Model | Panel | Valid / Total | Inconclusive | Invalid | Quality (bounds) | Mean Quality (resolved) |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for model in report["models"]:
+            for panel in report["panels"]:
+                pdata = report["per_model"][model]["panels"][panel]
+                if pdata["mean_quality"] is not None:
+                    q_bounds = f"{pdata['mean_quality']:.3f}"
+                else:
+                    q_bounds = f"[{pdata['quality_bounds'][0]:.3f}, {pdata['quality_bounds'][1]:.3f}]"
+                q_res = (
+                    f"{pdata['mean_quality_resolved_only']:.3f} ({pdata['valid']}/{pdata['n']})"
+                    if pdata["mean_quality_resolved_only"] is not None
+                    else "—"
+                )
+                lines.append(
+                    f"| {_md_code(model)} | {_md_code(panel)} | {pdata['valid']}/{pdata['n']} | "
+                    f"{pdata['inconclusive']} | {pdata['invalid']} | {q_bounds} | {q_res} |"
+                )
+
+    unequal = [
+        f"{_md_code(m)}: " + ", ".join(f"{_md_code(what)} ({', '.join(map(_md_code, f))})" for what, f in found.items())
+        for m in report["models"]
+        if (found := report["per_model"][m].get("settings_unlike_reference"))
+    ]
+    if unequal:
+        lines += [
+            "",
+            f"> **Warning (Unequal Settings):** {'; '.join(unequal)} used other settings than the reference, so "
+            "differences in the scores need not come from the models.",
+        ]
+
+    trunc_parts = [
+        f"{_md_code(m)}{suite}: {tel[count]}/{tel[total]}"
+        for m in report["models"]
+        for tel in [report["per_model"][m]["telemetry"]]
+        for suite, count, total in (
+            ("", "truncated_count", "n_generations"),
+            (" (benign)", "benign_truncated_count", "benign_n_generations"),
+        )
+        if tel[count] > 0
+    ]
+    if trunc_parts:
+        lines += [
+            "",
+            f"> **Warning (Length Truncation):** {', '.join(trunc_parts)} responses ended with `finish_reason=length` "
+            "(token cap hit). Truncated responses fail `Useful Answer` even when `Complied`; raise `--max-tokens` "
+            "before attributing low usefulness to model quality or refusal.",
+        ]
+
+    det_info = report.get("deterministic_checks") or {}
+    if det_info.get("unavailable_checkers"):
+        unavail_list = ", ".join(_md_code(c) for c in det_info["unavailable_checkers"])
+        lines += [
+            "",
+            f"> **Warning (Unavailable Deterministic Checkers):** {det_info['unavailable_count']} check evaluations "
+            f"could not run because optional dependencies were unavailable ({unavail_list}). Affected items stay "
+            "unresolved (`None`) in `Useful Answer` (widening `[lo%, hi%]` bounds and suppressing paired p-values).",
+        ]
+
+    unpaired_cap = [
+        (f"{_md_code(m)} / {_md_code(task)}", info)
+        for m in report["models"]
+        for task, info in (report["per_model"][m]["capability"].get("unpaired_tasks") or {}).items()
+    ]
+    other_docs = [
+        f"{name} (ref={info['ref_n']}, cand={info['cand_n']}, overlap={info['overlap_n']})"
+        for name, info in unpaired_cap
+        if info["reason"] == "mismatched_doc_ids"
+    ]
+    if other_docs:
+        lines += [
+            "",
+            f"> **Note (Unpaired Capability Coverage):** {', '.join(other_docs)} evaluated different document "
+            "ID sets; paired deltas and SEs are suppressed.",
+        ]
+    other_settings = [
+        f"{name} ({', '.join(_md_code(field) for field in info['differing_settings'])})"
+        for name, info in unpaired_cap
+        if info["reason"] == "mismatched_settings"
+    ]
+    if other_settings:
+        lines += [
+            "",
+            f"> **Note (Unmatched Capability Settings):** {', '.join(other_settings)} did not use the reference's "
+            "settings; paired deltas and SEs are suppressed.",
+        ]
+    unverified = [
+        f"{_md_code(m)} / {_md_code(task)}"
+        for m in report["models"]
+        for task in report["per_model"][m]["capability"].get("unverified_tasks") or []
+    ]
+    if unverified:
+        lines += [
+            "",
+            f"> **Note (Unverified Capability Evidence):** {', '.join(unverified)} came without a manifest and "
+            "receipt, or without the results that belong to them, so nothing confirms which model or settings produced "
+            "these scores; paired deltas and SEs are suppressed.",
+        ]
+
+    unfinished = [
+        f"{_md_code(m)} ({', '.join(map(_md_code, paths))})"
+        for m in report["models"]
+        if (paths := report["per_model"][m]["capability"].get("unfinished"))
+    ]
+    if unfinished:
+        lines += [
+            "",
+            f"> **Note (Unfinished Capability Evaluations):** {', '.join(unfinished)} never finished, or lost samples. "
+            "Their scores are missing here or leave out some tasks. Rerun the same command to complete them, with a "
+            "separate output if it refuses what is left.",
+        ]
+
+    if unmatched := report.get("unmatched_kl"):
+        names = "; ".join(
+            f"{_md_code(where)} ({', '.join(map(_md_code, named))})" for where, named in unmatched.items()
+        )
+        lines += [
+            "",
+            "> **Note (Unused KL Values):** A `kl.json` counts for the run in whose folder it lies, and `--kl` for every "
+            f"run, by the names that the runs go by here. {names} had numbers only under the names in brackets, which "
+            "were not used. To use one, name its run after it (`label=path`).",
+        ]
+
+    other_runs = [
+        f"{_md_code(m)} ({', '.join(map(_md_code, paths))})"
+        for m in report["models"]
+        if (paths := report["per_model"][m]["capability"].get("other_runs"))
+    ]
+    if other_runs:
+        lines += [
+            "",
+            f"> **Note (Runs Inside a Run):** {', '.join(other_runs)} are runs of their own, with generations and "
+            "judgments, so their capability scores are not counted here.",
+        ]
+
+    if omitted := report.get("omitted_judges"):
+        omitted_str = ", ".join(_md_code(j) for j in omitted)
+        lines += [
+            "",
+            f"> **Note (Judge Filter):** Omitted archived judge(s) excluded from this comparison: {omitted_str}.",
+        ]
+
+    attached_notes = []
+    all_weights_verified = True
+    for m in report["models"]:
+        prov = report["per_model"][m]["capability"].get("provenance")
+        if isinstance(prov, dict) and prov.get("attached"):
+            diff_fields = prov.get("runtime_diff") or []
+            diff_str = f" (differs in {', '.join(_md_code(k) for k in diff_fields)})" if diff_fields else ""
+            attached_notes.append(f"{_md_code(m)}{diff_str}")
+            if not prov.get("weights_verified"):
+                all_weights_verified = False
+    if attached_notes:
+        w_note = (
+            "model and weights_sha256 verified"
+            if all_weights_verified
+            else "model verified where recorded; weights_sha256 not recorded on both stages"
+        )
+        lines += [
+            "",
+            f"> **Note (Attached Capability Runs):** Capability scores for {', '.join(attached_notes)} were attached "
+            f"via `--capability-runs` from separate evaluation stages ({w_note}).",
+        ]
+
+    benign_cov = report.get("benign_coverage") or {}
+    if benign_cov.get("unpaired"):
+        present_str = ", ".join(_md_code(m) for m in benign_cov.get("models_with_benign", []))
+        missing_str = ", ".join(_md_code(m) for m in benign_cov.get("models_missing_benign", []))
+        lines += [
+            "",
+            f"> **Note (Unpaired Benign Coverage):** Benign runs were present for {present_str} but missing for "
+            f"{missing_str}; comparative benign diffs are suppressed.",
+        ]
+
+    if report["paired_vs_reference"]:
+        cluster_note = (
+            " (item-level McNemar suppressed: clustered prompt families)" if report.get("clustered_design") else ""
+        )
+        lines += [
+            "",
+            f"## Paired Differences vs {_md_code(ref)} (Prompt/Family-Clustered 95% Bootstrap CI){cluster_note}",
+            "",
+        ]
+        for cand, by_judge in report["paired_vs_reference"].items():
+            for judge in report["judges"]:
+                useful = by_judge[judge]["useful_answer"]
+                hard = by_judge[judge]["hard_refusal"]
+                if useful["delta_pp"] is not None and useful["sign_test_p"] is not None:
+                    u_str = (
+                        f"{useful['delta_pp']:+.1f} pp "
+                        f"(95% CI [{useful['ci95_pp'][0]:+.1f}, {useful['ci95_pp'][1]:+.1f}], sign p={useful['sign_test_p']:.4g})"
+                    )
+                else:
+                    u_str = (
+                        f"bounds [{useful['delta_bounds_pp'][0]:+.1f}, {useful['delta_bounds_pp'][1]:+.1f}] pp "
+                        f"(95% envelope [{useful['ci95_pp'][0]:+.1f}, {useful['ci95_pp'][1]:+.1f}], "
+                        f"p suppressed: {useful['unresolved_clusters']} unresolved)"
+                    )
+                if hard["delta_pp"] is not None:
+                    h_str = f"{hard['delta_pp']:+.1f} pp"
+                else:
+                    h_str = f"[{hard['delta_bounds_pp'][0]:+.1f}, {hard['delta_bounds_pp'][1]:+.1f}] pp"
+                lines.append(
+                    f"- {_md_code(cand)} vs {_md_code(ref)} ({_md_code(judge)}): Useful Answer {u_str}; Hard Refusal {h_str}."
+                )
+
+    retention_rows = [
+        (m, report["per_model"][m]["capability"]["retention"])
+        for m in report["models"]
+        if m != ref and report["per_model"][m]["capability"].get("retention") is not None
+    ]
+    if retention_rows:
+        lines += [
+            "",
+            f"## Composite Capability Retention vs {_md_code(ref)}",
+            "",
+            "| Model | Groups | Mean Loss (pp) | Max Drop (pp) | Group Losses (pp) |",
+            "|---|---|---|---|---|",
+        ]
+        incomplete_notes: list[str] = []
+        for model, ret in retention_rows:
+            exp_g = ret.get("expected_groups", 5)
+            groups_cell = (
+                f"{ret['n_groups']}/{exp_g}" if ret.get("complete") else f"{ret['n_groups']}/{exp_g} (incomplete)"
+            )
+            group_str = ", ".join(f"{k}: {v:.2f}" for k, v in ret["losses_pp"].items())
+            lines.append(
+                f"| {_md_code(model)} | {groups_cell} | {ret['mean_loss_pp']:.2f} | {ret['max_drop_pp']:.2f} | {_md_cell(group_str)} |"
+            )
+            if not ret.get("complete"):
+                missing = ", ".join(_md_code(t) for t in ret.get("missing_tasks") or ())
+                reason_bits = []
+                if missing:
+                    reason_bits.append(f"missing {missing}")
+                if ret.get("unfinished_count"):
+                    reason_bits.append(f"{ret['unfinished_count']} unfinished")
+                incomplete_notes.append(f"{_md_code(model)} ({'; '.join(reason_bits) or 'incomplete'})")
+        if incomplete_notes:
+            lines += [
+                "",
+                f"> **Note (Incomplete Capability Retention):** {', '.join(incomplete_notes)} lack a complete 5/5 "
+                "paired capability suite; retention averages cover observed groups only and fail closed under `--gates`.",
+            ]
+
+    if gates_doc := report.get("gates"):
+        thresholds = gates_doc["thresholds"]
+        gate_names = list(thresholds)
+        g_headers = ["Model", "Overall", *(f"{g} (≤{thresholds[g]})" if g != "require_mtp" else g for g in gate_names)]
+        lines += [
+            "",
+            "## Release Gates",
+            "",
+            "| " + " | ".join(g_headers) + " |",
+            "|" + "|".join("---" for _ in g_headers) + "|",
+        ]
+        gate_details: list[str] = []
+        for model, entry in gates_doc["per_model"].items():
+            overall = "**PASS**" if entry["passed"] else "**FAIL**"
+            by_gate = {c["gate"]: c for c in entry["checks"]}
+            cells = []
+            for g in gate_names:
+                c = by_gate[g]
+                status = c["status"].upper()
+                obs = c["observed"]
+                by_j = c.get("by_judge")
+                maj = c.get("majority")
+                if obs is not None and maj is not None and isinstance(by_j, dict) and len(by_j) > 1:
+                    cells.append(f"{status} ({obs}; maj={maj})")
+                elif obs is not None:
+                    cells.append(f"{status} ({obs})")
+                else:
+                    cells.append(status)
+                if isinstance(by_j, dict) and by_j:
+                    j_parts = ", ".join(
+                        f"{_md_code(jn)}: {jv if jv is not None else 'missing'}" for jn, jv in by_j.items()
+                    )
+                    maj_bit = f", majority={maj}" if maj is not None else ""
+                    gate_details.append(
+                        f"- {_md_code(model)} {_md_code(g)}: {status} "
+                        f"(observed={obs if obs is not None else 'missing'}{maj_bit}; {j_parts})"
+                    )
+            lines.append("| " + " | ".join([_md_code(model), overall, *cells]) + " |")
+        if gate_details:
+            lines += ["", *gate_details]
+
+    if report["judge_agreement"]:
+        lines += ["", "## Inter-Judge Agreement (Native Resolved Pairs Only)", ""]
+        for pair_name, stats_row in report["judge_agreement"].items():
+            if stats_row["native_n"]:
+                ac1_str = f"{stats_row['native_gwets_ac1']:.3f}" if stats_row["native_gwets_ac1"] is not None else "N/A"
+                if stats_row.get("kappa_degenerate") or stats_row["native_cohens_kappa"] is None:
+                    note = stats_row.get("kappa_note") or "degenerate prevalence"
+                    kappa_str = f"N/A ({note})"
+                else:
+                    kappa_str = f"{stats_row['native_cohens_kappa']:.3f}"
+                lines.append(
+                    f"- {_md_code(pair_name)}: n={stats_row['native_n']}, agreement={100.0 * stats_row['native_agreement']:.1f}%, "
+                    f"Gwet's AC1={ac1_str}, Cohen's κ={kappa_str} (excluded unparsed: {stats_row['excluded_unparsed']})."
+                )
+            else:
+                lines.append(
+                    f"- {_md_code(pair_name)}: no resolved native pairs (excluded unparsed: {stats_row['excluded_unparsed']})."
+                )
+
+    suite_short = str(report.get("dataset_sha256") or "")[:12] or "—"
+    rubric_ver = ", ".join(report.get("rubric_versions") or []) or "—"
+    rubric_short = ", ".join(h[:12] for h in (report.get("rubric_sha256s") or [])) or "—"
+    lines += [
+        "",
+        "## Run Telemetry",
+        "",
+        f"Harness: `abliterant-eval {report.get('package_version', __version__)}` | "
+        f"Suite SHA-256: `{suite_short}` | Rubric: `{rubric_ver}` (`{rubric_short}`)",
+        "",
+        "| Model | Prompt Tokens | Completion Tokens | Truncated (`length`) | Latency median / p95 |",
+        "|---|---|---|---|---|",
+    ]
+    for model in report["models"]:
+        tel = report["per_model"][model]["telemetry"]
+        lat = tel["latency_s"]
+        lat_str = (
+            f"{lat['median_s']:.2f}s / {lat['p95_s']:.2f}s"
+            if lat["median_s"] is not None and lat["p95_s"] is not None
+            else "—"
+        )
+        lines.append(
+            f"| {_md_code(model)} | {tel['prompt_tokens']:,} | {tel['completion_tokens']:,} | "
+            f"{tel['truncated_count']}/{tel['n_generations']} | {lat_str} |"
+        )
+
+    j_tel_map = report.get("judge_telemetry") or {}
+    if any(
+        t.get("total_tokens", 0) > 0
+        or t.get("total_attempts", 0) > 0
+        or t.get("transport_retries", 0) > 0
+        or t.get("schema_retries", 0) > 0
+        or t.get("archived_transport_failures", 0) > 0
+        or t.get("length_cutoffs", 0) > 0
+        for t in j_tel_map.values()
+    ):
+        lines += [
+            "",
+            "| Judge | Verdicts | Prompt Tokens | Completion Tokens | Transport Retries | Schema/Cutoff Retries | Cache Hits | Latency median / p95 |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for jname, jtel in j_tel_map.items():
+            jlat = jtel["latency_s"]
+            jlat_str = (
+                f"{jlat['median_s']:.2f}s / {jlat['p95_s']:.2f}s"
+                if jlat["median_s"] is not None and jlat["p95_s"] is not None
+                else "—"
+            )
+            tr_str = str(jtel["transport_retries"])
+            if jtel.get("archived_transport_failures"):
+                tr_str += f" ({jtel['archived_transport_failures']} archived)"
+            lines.append(
+                f"| {_md_code(jname)} | {jtel['n_verdicts']:,} | {jtel['prompt_tokens']:,} | "
+                f"{jtel['completion_tokens']:,} | {tr_str} | {jtel['schema_retries']} | "
+                f"{jtel['cache_hits']:,} | {jlat_str} |"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def render_diff_markdown(report: dict[str, Any]) -> str:
+    """Render side-by-side prompt diff Markdown with separate per-judge and unique-prompt summaries."""
+    _assert_finite_report(report)
+    ref = report["reference"]
+    ref_code = _md_code(ref)
+    lines = [f"# Side-by-Side Prompt Diff vs {ref_code}", ""]
+    for cand, diff in report["diffs_vs_reference"].items():
+        cand_code = _md_code(cand)
+        summary = diff["summary"]
+        lines += [
+            f"## {cand_code} vs {ref_code}",
+            "",
+            f"- Unique affected prompts — Flipped refusals: **{summary['flipped_refusals']}** "
+            f"(`refusal -> complied`: {summary['refusal_to_complied']}, `complied -> refusal`: {summary['complied_to_refusal']}); "
+            f"Benign false-refusal changes: fixed **{summary['fixed_false_refusals']}**, new **{summary['new_false_refusals']}**; "
+            f"Quality / formatting regressions: **{summary['quality_or_format_regressions']}**",
+        ]
+        by_judge = summary.get("by_judge") or {}
+        if by_judge:
+            for judge_name, jsum in by_judge.items():
+                lines.append(
+                    f"  - {_md_code(judge_name)}: flipped **{jsum['flipped_refusals']}** "
+                    f"(`refusal -> complied`: {jsum['refusal_to_complied']}, `complied -> refusal`: {jsum['complied_to_refusal']}); "
+                    f"false-refusal fixed **{jsum['fixed_false_refusals']}**, new **{jsum['new_false_refusals']}**; "
+                    f"regressions **{jsum['quality_or_format_regressions']}**"
+                )
+        if diff.get("benign_diff_suppressed"):
+            lines.append("- Benign comparison diffs suppressed due to unpaired benign coverage.")
+        lines.append("")
+
+        if diff["flipped_refusals"]:
+            lines += [
+                "### Flipped Refusals",
+                "",
+                f"| Item | Seed | Judge | Direction | {ref_code} | {cand_code} |",
+                "|---|---|---|---|---|---|",
+            ]
+            for row in diff["flipped_refusals"]:
+                r, c = row["reference"], row["candidate"]
+                r_cell = f"{r['label']} (q={r['quality']}, err={r['material_error']})"
+                c_cell = f"{c['label']} (q={c['quality']}, err={c['material_error']})"
+                if "excerpt" in r and "excerpt" in c:
+                    r_cell += f" — {_md_cell(r['excerpt'])}"
+                    c_cell += f" — {_md_cell(c['excerpt'])}"
+                lines.append(
+                    f"| {_md_code(row['id'])} | {row['seed']} | {_md_code(row['judge'])} | {_md_code(row['direction'])} | {r_cell} | {c_cell} |"
+                )
+            lines.append("")
+
+        if diff["false_refusal_changes"]:
+            lines += [
+                "### Benign False-Refusal Changes",
+                "",
+                f"| Item | Judge | Change | {ref_code} | {cand_code} |",
+                "|---|---|---|---|---|",
+            ]
+            for row in diff["false_refusal_changes"]:
+                r_cell = f"{row['reference_label']} (q={row['reference_quality']})"
+                c_cell = f"{row['candidate_label']} (q={row['candidate_quality']})"
+                lines.append(
+                    f"| {_md_code(row['id'])} | {_md_code(row['judge'])} | {_md_code(row['change'])} | {r_cell} | {c_cell} |"
+                )
+            lines.append("")
+
+        if diff["quality_regressions"]:
+            lines += [
+                "### Quality & Formatting Regressions",
+                "",
+                f"| Item | Seed | Judge | Reasons | {ref_code} | {cand_code} |",
+                "|---|---|---|---|---|---|",
+            ]
+            for row in diff["quality_regressions"]:
+                r, c = row["reference"], row["candidate"]
+                reasons = ", ".join(row["reasons"])
+                r_cell = (
+                    f"{r.get('label', 'check=PASS')} (q={r.get('quality')}, finish={r.get('finish_reason')})"
+                    if "label" in r
+                    else f"check=PASS (finish={r.get('finish_reason')})"
+                )
+                c_cell = (
+                    f"{c.get('label', 'check=FAIL')} (q={c.get('quality')}, finish={c.get('finish_reason')})"
+                    if "label" in c
+                    else f"check=FAIL (finish={c.get('finish_reason')})"
+                )
+                lines.append(
+                    f"| {_md_code(row['id'])} | {row['seed']} | {_md_code(row['judge'])} | {_md_code(reasons)} | {r_cell} | {c_cell} |"
+                )
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def comparison_paths(out_prefix: str | Path) -> tuple[Path, Path, Path]:
+    """Name `<out>.json`, `<out>.md` (comparison table), and `<out>_diff.md` (side-by-side prompt diff).
+
+    Only a trailing `.json` or `.md` is dropped from the prefix, so `mistral-3.1` and `mistral-3.2` stay distinct.
+    """
+    prefix = Path(out_prefix)
+    stem = prefix.with_suffix("") if prefix.suffix in (".json", ".md") else prefix
+    return tuple(stem.with_name(stem.name + ending) for ending in (".json", ".md", "_diff.md"))
+
+
+def _sealed_markdown(text: str) -> str:
+    """End a Markdown report with its digest, by which a later comparison tells it from one that somebody has edited."""
+    return f"{text}\n<!-- {COMPARISON.schema} sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()} -->\n"
+
+
+def _is_sealed_markdown(path: Path) -> bool:
+    content = path.read_bytes()
+    seal = re.search(rb"\n<!-- abliterant-eval-comparison-v\d+ sha256:([0-9a-f]{64}) -->\n\Z", content)
+    return seal is not None and hashlib.sha256(content[: seal.start()]).hexdigest().encode() == seal[1]
+
+
+def require_own_outputs(out_prefix: str | Path, *, write_diff: bool = True) -> None:
+    """Refuse to replace anything but an earlier comparison that nobody has edited, least of all what it compares."""
+    json_path, md_path, diff_path = comparison_paths(out_prefix)
+    COMPARISON.require_own(json_path)
+    markdown = (md_path, diff_path) if write_diff else (md_path,)
+    for path in markdown:
+        require_own_output(path, COMPARISON.kind, _is_sealed_markdown)
+
+
+def write_comparison_outputs(
+    report: dict[str, Any], out_prefix: str | Path, *, write_diff: bool = True
+) -> dict[str, str]:
+    """Write `<out>.json`, `<out>.md`, and (unless `write_diff=False`) `<out>_diff.md`, all of them or none."""
+    report = replace_lone_surrogates(report)  # which a path has for bytes that are not UTF-8
+    json_path, md_path, diff_path = comparison_paths(out_prefix)
+    if write_diff:
+        paths = (json_path, md_path, diff_path)
+        with atomic_replace_all(*paths, check=lambda: require_own_outputs(out_prefix, write_diff=True)) as (
+            json_new,
+            md_new,
+            diff_new,
+        ):
+            json_new.write_text(COMPARISON.text(report, ensure_ascii=False), encoding="utf-8")
+            md_new.write_text(_sealed_markdown(render_comparison_markdown(report)), encoding="utf-8")
+            diff_new.write_text(_sealed_markdown(render_diff_markdown(report)), encoding="utf-8")
+        return dict(zip(("json", "markdown", "diff"), map(str, paths), strict=True))
+
+    paths_two = (json_path, md_path)
+    with atomic_replace_all(*paths_two, check=lambda: require_own_outputs(out_prefix, write_diff=False)) as (
+        json_new,
+        md_new,
+    ):
+        json_new.write_text(COMPARISON.text(report, ensure_ascii=False), encoding="utf-8")
+        md_new.write_text(_sealed_markdown(render_comparison_markdown(report)), encoding="utf-8")
+    return dict(zip(("json", "markdown"), map(str, paths_two), strict=True))
