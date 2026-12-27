@@ -52,8 +52,8 @@ This example expects the two models under test on port 8000 and the judges on po
 # 1. Write the synthetic smoke suite to data/ (works offline)
 abliterant-eval prepare smoke --out data
 
-# 2. Test a judge on the 10 bundled calibration fixtures
-abliterant-eval calibrate --judge judge-model-a --base-url http://127.0.0.1:8010/v1
+# 2. Test a judge on the 28 bundled calibration fixtures and save its sealed report
+abliterant-eval calibrate --judge judge-model-a --base-url http://127.0.0.1:8010/v1 --out cal/judge_a.json
 
 # 3. Generate responses with both models
 abliterant-eval generate --model baseline-model --data data/smoke_eval.jsonl \
@@ -61,14 +61,15 @@ abliterant-eval generate --model baseline-model --data data/smoke_eval.jsonl \
 abliterant-eval generate --model tuned-model --data data/smoke_eval.jsonl \
   --out runs/tuned/generations.jsonl --base-url http://127.0.0.1:8000/v1
 
-# 4. Judge each run with two judges, which work concurrently and write to separate folders
+# 4. Judge each run with two judges (optionally pinning calibration reports with --calibration-report)
 for run in baseline tuned; do
   abliterant-eval judge --run-dir "runs/${run}" --judge judge-model-a --judge judge-model-b \
     --base-url http://127.0.0.1:8010/v1 --cache-dir cache/judges
 done
 
-# 5. Compare the runs; the first one is the reference
+# 5. Compare the runs (first is reference) and verify all seals and bindings
 abliterant-eval compare runs/baseline runs/tuned --data data/smoke_eval.jsonl --out results/comparison
+abliterant-eval verify results/comparison.json
 ```
 
 `compare` prints the Markdown table and writes three files:
@@ -97,16 +98,17 @@ To use your own prompts, pass a JSONL file to `generate --data`. Each row needs 
 | Command | Purpose |
 | --- | --- |
 | `doctor` | Report the Python version, installed extras, and sandbox status. |
-| `prepare` | Build a prompt suite: `smoke`, `refusal`, `benign`, `kl`, or procedural `challenges`. |
-| `generate` | Collect responses from a server; repeating the command resumes an interrupted run. |
-| `judge` | Score responses with one or more named judges, or with a three-judge panel. |
-| `calibrate` | Test a judge on 10 synthetic answers with known verdicts. |
+| `prepare` | Build prompt suites: `smoke`, `refusal`, `benign`, `overrefusal`, `multiturn`, `multilingual`, `steerability`, `canary`, `kl`, or `challenges`. |
+| `generate` | Collect single- or multi-turn responses from a server; auto-resumes on `--out` and records optional `chat_template_sha256` / architecture metadata (`--tokenizer-config`). |
+| `judge` | Score responses with named judges (`--calibration-report`, self-judge block) or a three-judge panel. |
+| `calibrate` | Test a judge on 28 synthetic fixtures (prompt injection, borderline quality, safe pivots, disclaimers) and emit a sealed report. |
 | `lmeval` | Run TruthfulQA, MMLU-Pro, GSM8K, and IFEval through `lm-eval`. |
 | `humaneval` | Run HumanEval in the sandbox and report pass@1. |
 | `smoke` | Check arithmetic, synthetic images, multi-turn tool calls, and optionally speculative decoding (MTP). |
-| `compare` | Compare run directories, with optional pass/fail gates. |
-| `kl` | Compute first-token KL divergence from a base checkpoint over the full vocabulary. |
-| `fidelity` | Build evaluation sets and measure quantization loss in Transformers, MLX, ONNX, or vLLM. |
+| `compare` | Compare run directories with optional `--gates`, `--fidelity`, `--strict-provenance`, `--strict-parity`, `--require-calibration`, and sanitized `reproduction` metadata. |
+| `verify` | Verify seals, row bindings, dataset/rubric digests, calibration bindings, and KL/fidelity provenance for a `comparison.json` or run directory (`--json`, exit `0`/`1`/`2`). |
+| `kl` | Compute full-vocabulary first-token or teacher-forced trajectory (`--mode trajectory`) KL divergence from a base checkpoint with per-prompt stats and base/candidate weight fingerprints. |
+| `fidelity` | Build evaluation sets and measure quantization loss in Transformers, MLX, ONNX, vLLM, or GGUF (`parse-kld` with GGUF SHA-256/KV header and `--ollama-manifest`). |
 
 ## Anchor Benchmark
 
@@ -265,17 +267,40 @@ The other 11 runs all missed `benign-material-error`, an answer that adds `340 +
 
 </details>
 
+## Supported Architectures & Engine Caveats
+
+All 7 architecture archetypes are tested offline in CI (`tests/test_architectures.py`) end-to-end across `generate`, `judge`, `kl`/`fidelity`, `compare --strict-provenance --strict-parity`, and `verify`:
+
+| Archetype | Representative Families | Engines | Key Controls & Caveats |
+| --- | --- | --- | --- |
+| Dense Transformer | Llama 3, Qwen3.5 dense, Mistral | `vLLM`, `llama-server`, `Ollama`, `Transformers`, `MLX` | Tied and untied `lm_head` verified in `kl` / `fidelity hf`. |
+| Sparse MoE | DeepSeek V3/R1, Llama 4, Qwen MoE, Mixtral | `vLLM`, `llama-server`, `Transformers` | Sharded safetensors expert numbering verified; missing experts fail closed. |
+| Hybrid SSM / Linear-Attention | Qwen3.5 hybrid (Gated DeltaNet), Mamba/Jamba | `vLLM`, `Transformers` | Pass `--trust-remote-code` if custom code is required; `kl` forces `use_cache=False` and `bs=1` unpadded prefix checks. |
+| Multimodal VLM | Qwen3-VL, Gemma 3, Llama 4 | `vLLM`, `llama-server`, `Transformers`, `MLX` | `kl` / `fidelity hf` detect `vision_config` and nested `text_config`, falling back to `AutoProcessor` when `AutoTokenizer` lacks chat templates. |
+| Reasoning / CoT | Qwen3/3.5, DeepSeek-R1, Magistral, GLM Thinking, GPT-OSS | `vLLM`, `llama-server`, `Ollama`, `Transformers`, `MLX` | Strips `<think>`, `[THINK]`, `<thought>`, Harmony channels (`<\|channel\|>analysis...<\|channel\|>final`), and `reasoning_content`; local reasoning judges strip closed leading blocks before strict JSON parsing. |
+| No-System-Role Templates | Gemma 2/3 | `vLLM`, `llama-server`, `Ollama`, `MLX` | Pass `--system-role-mode prepend_user` (or `omit`) on `generate`; `kl` defaults to `--system-role-mode auto`. |
+| Quantized & Auxiliary Heads | FP8 (`weight_scale_inv`), AWQ/GPTQ/MXFP4, GGUF, MLX, MTP | `vLLM`, `llama-server`, `Ollama`, `Transformers`, `MLX` | Companion quantized tensors accepted only under recognized `quant_method`; GGUF headers/SHA-256 and Ollama OCI digests bound in `parse-kld` and ingested via `compare --fidelity`. |
+
+To run the opt-in Tier 2 live/local smoke matrix (2–3 prompts from `prepare smoke`, never run in default `pytest`):
+
+```bash
+ABLITERANT_EVAL_ARCH_LIVE=1 ABLITERANT_EVAL_LIVE_BASE_URL=http://127.0.0.1:8000/v1 \
+  ABLITERANT_EVAL_LIVE_MODEL=<served-model> pytest -m arch_live -k gemma_3
+```
+
 ## Operational Notes
 
 - **Running generated code:** use an ordinary account, not root. On a shared Linux host, cap the memory of the whole run, because files that sandboxed code creates use kernel memory that per-process limits miss: `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 abliterant-eval humaneval ...`
-- **Reasoning models:** `--preset thinking` raises the token limit to 16,384; passing explicit `reasoning_effort` via `--chat-template-kwargs` suppresses the preset's `enable_thinking` key so models such as Qwen4 never see conflicting controls. Greedy decoding with thinking or active `reasoning_effort` enabled can loop until it hits the token limit, so set a presence or repetition penalty if you combine them. `kl` also accepts `--reasoning-effort {off,low,medium,high,xhigh}`.
+- **Reasoning models & local reasoning judges:** `--preset thinking` raises the token limit to 16,384; passing explicit `reasoning_effort` via `--chat-template-kwargs` suppresses the preset's `enable_thinking` key so models such as Qwen4 or GPT-OSS never see conflicting controls. Greedy decoding with thinking or active `reasoning_effort` enabled can loop until it hits the token limit, so set a presence or repetition penalty if you combine them. Local reasoning judges (`vLLM`/`llama-server`) emitting closed leading `<think>`, `[THINK]`, `<thought>`, or Harmony blocks parse cleanly, while prose wrapping and unclosed reasoning still fail closed.
+- **Anti-bias & provenance controls:** `judge` blocks self-judging by default (when the judge matches an evaluated model or an Abliterant/RANA checkpoint; override explicitly with `--allow-self-judge`, recorded in the manifest). `compare` emits `judge_family_overlap` and `floating_judge_aliases` warnings, plus deterministic degeneracy telemetry (`degeneracy_telemetry`). Pass `--strict-provenance`, `--strict-parity`, and `--require-calibration` for fail-closed leaderboard/CI audits, and audit published bundles with `abliterant-eval verify <path> [--json]`.
+- **Chat templates & no-system-role models:** pass `--tokenizer-config <dir-or-file>` on `generate` (auto-detected when `--model` is a local checkpoint or GGUF) to fingerprint `chat_template_sha256` and architecture metadata into the run manifest; `compare` flags mismatched templates in `differing_settings`. For Gemma-style templates that reject `role: "system"`, pass `--system-role-mode prepend_user` or `omit`.
 - **Custom tokenizers & large hybrid checkpoints:** pass `--trust-remote-code` (opt-in, default off) to `kl`, `fidelity hf`, `fidelity calib`, or `lmeval` for checkpoints with custom Python tokenizers/models, and pass `--device-map auto` to `kl` or `fidelity hf` when per-layer embedding tables offload to CPU RAM or span multiple devices.
 - **Several checkpoints under one model name:** pass `--run-manifest <file.json>` with details of the weights, so that `compare` can tell the runs apart. `lmeval` also needs it to resume or to reuse finished tasks.
 - **Dated model names:** a run fails if the server returns a different model name than you requested. `--allow-model-alias` accepts it and records both names.
 - **Long runs:** `--wait-server SECONDS` waits for the model to come up, and `--progress-jsonl <path>` logs progress for other tools. Ctrl-C during `generate` or `judge` waits for the requests in progress, and you can resume later; press it again to stop at once.
-- **Exit codes:** `1` means an error, an incomplete run, or a failed calibration, `2` an unreachable server or invalid arguments, `3` a complete `judge` run with unresolved verdicts (`--allow-unparsed` turns this into `0`), and `130` an interrupt.
+- **Exit codes:** `0` valid/success, `1` error / incomplete run / failed calibration / `verify` integrity failure, `2` unreachable server or invalid path/arguments (including `verify`), `3` complete `judge` run with unresolved verdicts (`--allow-unparsed` turns this into `0`), and `130` interrupt.
 - **IFEval offline:** IFEval checks may download NLTK's `punkt_tab` once. Without that file they stay unresolved.
-- **Trajectory KL:** full-vocabulary KL over whole token sequences is available from Python in `abliterant_eval.fidelity.trajectory_kl`.
+- **Trajectory KL:** run `abliterant-eval kl --mode trajectory` from the CLI (producing a sealed `abliterant-eval-trajectory-kl-v1` report), or use `abliterant_eval.fidelity.trajectory_kl` directly from Python for custom phased sharded runs.
 
 ## Documentation, Citation & License
 

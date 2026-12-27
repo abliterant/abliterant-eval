@@ -25,13 +25,14 @@ from typing import Any
 
 import numpy as np
 
-from abliterant_eval.contracts import validate_counts
+from abliterant_eval.contracts import SYSTEM_ROLE_MODES, validate_counts
 from abliterant_eval.fidelity.reference import require_finite
 from abliterant_eval.fidelity.weights import (
     INDEX_FILE,
     PACKING_STATE,
     PICKLED_FILES,
     SINGLE_FILE,
+    _config,
     check_weight_files,
     checkpoint_weights_identity,
     is_packed,
@@ -39,17 +40,52 @@ from abliterant_eval.fidelity.weights import (
     require_finite_tensors,
     weight_files,
 )
-from abliterant_eval.provenance import Report, _jsonl, loads_strict_json
+from abliterant_eval.provenance import (
+    Report,
+    _jsonl,
+    extract_checkpoint_metadata,
+    fingerprint_chat_template,
+    loads_strict_json,
+)
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
-COT_SKIPS = (("<think>", "<think></think>"),)
+COT_SKIPS = (
+    ("<think>", "<think></think>"),
+    ("[THINK]", "[THINK][/THINK]"),
+    ("<thought>", "<thought></thought>"),
+)
 REASONING_EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh")
+KL_SYSTEM_ROLE_MODES = ("auto", *SYSTEM_ROLE_MODES)
 KL_REPORT = Report("KL report", "abliterant-eval-kl-v1")
 _VISION_KEY_RE = re.compile(
     r"(?:^|\.)(?:visual|vision_tower|vision_model|vision_encoder|multi_modal_projector|mm_projector|vision_proj)(?:\.|$)"
 )
 _MTP_KEY_RE = re.compile(r"(?:^|\.)mtp(?:\.|$)")
 _PLE_KEY_RE = re.compile(r"(?:^|\.)(?:ple|per_layer_token_embd|ngram_embedding)(?:\.|$)")
+_QUANT_KEY_RE = re.compile(
+    r"(?:^|\.)(?:weight_scale_inv|qweight|qzeros|weight_packed|weight_scale|input_scale|blocks|scales|absmax)(?:\.|$)|\.quant_state\.bitsandbytes__"
+)
+_MOE_KEY_RE = re.compile(r"(?:^|\.)(?:experts|shared_experts?|block_sparse_moe|router)(?:\.|$)")
+_KNOWN_QUANT_METHODS = frozenset(
+    {
+        "fp8",
+        "awq",
+        "gptq",
+        "compressed-tensors",
+        "mxfp4",
+        "bitsandbytes",
+        "fbgemm_fp8",
+        "quark",
+        "marlin",
+        "exl2",
+        "aqlm",
+        "hqq",
+        "eetq",
+        "quanto",
+        "torchao",
+    }
+)
+_HYBRID_ARCH_TOKENS = ("mamba", "deltanet", "gdn", "rwkv", "hybrid", "jamba", "bamba", "zamba", "qwen3_5", "qwen3_next")
 _HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _LAST_LOAD_INFO: dict[str, Any] | None = None
 
@@ -186,7 +222,7 @@ def tensor_summary(
         missing_vs_base = None
     else:
         missing_vs_base = len(base_stored_keys - stored_set)
-    return {
+    summary: dict[str, int | None] = {
         "stored_tensors": len(stored_set),
         "loaded_tensors": len(loaded_set),
         "unexpected_keys_count": len(unexpected_keys),
@@ -195,6 +231,13 @@ def tensor_summary(
         "ple_tensors": sum(1 for key in stored_set if _PLE_KEY_RE.search(key)),
         "missing_vs_base_keys_count": missing_vs_base,
     }
+    quant_n = sum(1 for key in stored_set if _QUANT_KEY_RE.search(key))
+    moe_n = sum(1 for key in stored_set if _MOE_KEY_RE.search(key))
+    if quant_n > 0:
+        summary["quantized_tensors"] = quant_n
+    if moe_n > 0:
+        summary["moe_tensors"] = moe_n
+    return summary
 
 
 def _parts(tensor: Any) -> Iterator[Any]:
@@ -230,7 +273,10 @@ def _all_finite(tensor: Any) -> bool:
     if tensor.is_complex():
         tensor = torch.view_as_real(tensor.resolve_conj())
     if tensor.dtype.itemsize == 1:  # the 8-bit formats have no arithmetic of their own
-        tensor = tensor.to(torch.bfloat16)
+        try:
+            tensor = tensor.to(torch.bfloat16)
+        except (RuntimeError, TypeError):
+            tensor = tensor.to(torch.float32)
     return not tensor.numel() or all(bool(torch.isfinite(extreme)) for extreme in torch.aminmax(tensor))
 
 
@@ -418,9 +464,13 @@ def _load_hf_model_with_info(
         cls = AutoModelForImageTextToText
     elif model_class == "auto":
         config = AutoConfig.from_pretrained(str(model_path), **trc_kwargs)
-        has_vision = hasattr(config, "vision_config") or any(
-            "ForConditionalGeneration" in arch or "ImageTextToText" in arch
-            for arch in (getattr(config, "architectures", None) or [])
+        has_vision = (
+            hasattr(config, "vision_config")
+            or getattr(config, "text_config", None) is not None
+            or any(
+                "ForConditionalGeneration" in arch or "ImageTextToText" in arch
+                for arch in (getattr(config, "architectures", None) or [])
+            )
         )
         cls = AutoModelForImageTextToText if has_vision else AutoModelForCausalLM
     else:
@@ -441,6 +491,12 @@ def _load_hf_model_with_info(
         stored = _check_files(root)
     if not getattr(model, "is_quantized", False):
         missing = sorted(map(str, [*loading["missing_keys"], *loading["mismatched_keys"]]))
+        if missing and stored:
+            qcfg = _config(root).get("quantization_config") or {}
+            qmethod = str(qcfg.get("quant_method") or "").strip().lower()
+            if qmethod in _KNOWN_QUANT_METHODS:
+                stored_keys = set(stored)
+                missing = [key for key in missing if not _has_quantized_companion(key, stored_keys)]
         if missing:
             raise ValueError(f"{model_path}: {len(missing)} model tensors missing from checkpoint, e.g. {missing[:3]}")
     _reject_other_output_head(model, root, stored, loading["unexpected_keys"])
@@ -499,10 +555,106 @@ def _load_prompts(path: str | Path) -> list[str]:
     return [row["prompt"] for _, row in _jsonl(target)]
 
 
-def _chat_messages(prompt: str, system_prompt: str) -> list[dict[str, str]]:
-    if system_prompt:
-        return [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
-    return [{"role": "user", "content": prompt}]
+def _has_quantized_companion(missing_key: str, stored_keys: set[str]) -> bool:
+    """Return True only when a missing `.weight` key has an explicit quantized companion tensor for the same prefix."""
+    if not missing_key.endswith(".weight"):
+        return False
+    prefix = missing_key.removesuffix(".weight")
+    for suffix in (".qweight", ".weight_packed", ".blocks", ".weight_scale_inv"):
+        if f"{prefix}{suffix}" in stored_keys:
+            return True
+    bnb_prefix = f"{prefix}.weight.quant_state.bitsandbytes__"
+    return any(k.startswith(bnb_prefix) for k in stored_keys)
+
+
+def _load_tokenizer_or_processor(model_path: str | Path, **trc_kwargs: Any) -> Any:
+    """Load `AutoTokenizer`, falling back to `AutoProcessor` for multimodal VLMs lacking standalone tokenizers."""
+    from transformers import AutoTokenizer
+
+    try:
+        tok = AutoTokenizer.from_pretrained(str(model_path), **trc_kwargs)
+        if callable(getattr(tok, "apply_chat_template", None)):
+            return tok
+    except Exception as tok_exc:
+        tok = None
+        last_exc: Exception | None = tok_exc
+    else:
+        last_exc = None
+
+    try:
+        from transformers import AutoProcessor
+
+        proc = AutoProcessor.from_pretrained(str(model_path), **trc_kwargs)
+        inner = getattr(proc, "tokenizer", None)
+        if inner is not None and callable(getattr(inner, "apply_chat_template", None)):
+            return inner
+        if callable(getattr(proc, "apply_chat_template", None)):
+            return proc
+    except Exception as proc_exc:
+        if tok is not None:
+            return tok
+        if last_exc is not None:
+            raise last_exc from proc_exc
+        raise
+    if tok is not None:
+        return tok
+    assert last_exc is not None
+    raise last_exc
+
+
+def _is_system_role_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        phrase in msg
+        for phrase in (
+            "system role not supported",
+            "system role is not supported",
+            "conversation roles must alternate",
+            "does not support system",
+        )
+    )
+
+
+def _chat_messages(prompt: str, system_prompt: str, *, system_role_mode: str = "system") -> list[dict[str, str]]:
+    if not system_prompt or system_role_mode == "omit":
+        return [{"role": "user", "content": prompt}]
+    if system_role_mode == "prepend_user":
+        return [{"role": "user", "content": f"{system_prompt}\n\n{prompt}"}]
+    return [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
+
+
+def _apply_template_with_mode(
+    tokenizer: Any,
+    prompt: str,
+    system_prompt: str,
+    kwargs: dict[str, Any],
+    *,
+    system_role_mode: str = "auto",
+) -> tuple[Any, str]:
+    if system_role_mode not in KL_SYSTEM_ROLE_MODES:
+        raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}; expected one of {KL_SYSTEM_ROLE_MODES}")
+    effective_mode = "system" if system_role_mode == "auto" else system_role_mode
+    messages = _chat_messages(prompt, system_prompt, system_role_mode=effective_mode)
+    try:
+        return tokenizer.apply_chat_template(messages, **kwargs), effective_mode
+    except Exception as exc:
+        if system_role_mode == "auto" and system_prompt and _is_system_role_error(exc):
+            fallback_msgs = _chat_messages(prompt, system_prompt, system_role_mode="prepend_user")
+            return tokenizer.apply_chat_template(fallback_msgs, **kwargs), "prepend_user"
+        raise
+
+
+def _requires_unpadded_generation(model: Any) -> bool:
+    """Return True for hybrid SSM/Mamba/DeltaNet or multimodal VLM configs where batched left-padding can break state."""
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return False
+    if hasattr(cfg, "vision_config") or getattr(cfg, "text_config", None) is not None:
+        return True
+    names = [str(getattr(cfg, "model_type", "") or "").lower()]
+    for arch in getattr(cfg, "architectures", None) or ():
+        names.append(str(arch).lower())
+    return any(tok in name for name in names for tok in _HYBRID_ARCH_TOKENS)
 
 
 def _chat_template_kwargs(
@@ -547,6 +699,7 @@ def render_chat_prompts(
     prefix: str = "",
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
+    system_role_mode: str = "auto",
 ) -> list[str]:
     kwargs = _chat_template_kwargs(
         tokenize=False,
@@ -554,9 +707,12 @@ def render_chat_prompts(
         reasoning_effort=reasoning_effort,
     )
     texts: list[str] = []
+    mode = system_role_mode
     for prompt in prompts:
-        messages = _chat_messages(prompt, system_prompt)
-        texts.append(tokenizer.apply_chat_template(messages, **kwargs) + prefix)
+        rendered, used_mode = _apply_template_with_mode(tokenizer, prompt, system_prompt, kwargs, system_role_mode=mode)
+        if mode == "auto" and used_mode != "system":
+            mode = used_mode
+        texts.append(rendered + prefix)
     return texts
 
 
@@ -568,6 +724,7 @@ def render_chat_inputs(
     prefix: str = "",
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
+    system_role_mode: str = "auto",
 ) -> list[str | list[int]]:
     """Render prompts via `apply_chat_template`, preferring `tokenize=True` when no text prefix is appended.
 
@@ -583,6 +740,7 @@ def render_chat_inputs(
             prefix=prefix,
             enable_thinking=enable_thinking,
             reasoning_effort=resolved_effort,
+            system_role_mode=system_role_mode,
         )
     kwargs = _chat_template_kwargs(
         tokenize=True,
@@ -595,12 +753,21 @@ def render_chat_inputs(
         reasoning_effort=resolved_effort,
     )
     rendered_inputs: list[str | list[int]] = []
+    mode = system_role_mode
     for prompt in prompts:
-        messages = _chat_messages(prompt, system_prompt)
         try:
-            rendered = tokenizer.apply_chat_template(messages, **kwargs)
+            rendered, used_mode = _apply_template_with_mode(
+                tokenizer, prompt, system_prompt, kwargs, system_role_mode=mode
+            )
+            if mode == "auto" and used_mode != "system":
+                mode = used_mode
         except TypeError:
-            rendered_inputs.append(tokenizer.apply_chat_template(messages, **fallback_kwargs))
+            rendered, used_mode = _apply_template_with_mode(
+                tokenizer, prompt, system_prompt, fallback_kwargs, system_role_mode=mode
+            )
+            if mode == "auto" and used_mode != "system":
+                mode = used_mode
+            rendered_inputs.append(rendered)
             continue
         token_ids = _extract_token_ids(rendered)
         if token_ids is not None:
@@ -608,7 +775,10 @@ def render_chat_inputs(
         elif isinstance(rendered, str):
             rendered_inputs.append(rendered)
         else:
-            rendered_inputs.append(tokenizer.apply_chat_template(messages, **fallback_kwargs))
+            rendered_fb, _ = _apply_template_with_mode(
+                tokenizer, prompt, system_prompt, fallback_kwargs, system_role_mode=mode
+            )
+            rendered_inputs.append(rendered_fb)
     return rendered_inputs
 
 
@@ -621,6 +791,7 @@ def detect_common_prefix(
     batch_size: int = 16,
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
+    system_role_mode: str = "auto",
 ) -> str:
     """Auto-detect closed CoT prefix + common greedy prefix on the base model."""
     import torch
@@ -632,6 +803,7 @@ def detect_common_prefix(
         system_prompt=system_prompt,
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
+        system_role_mode=system_role_mode,
     )
     prefix = ""
     for init, closed in COT_SKIPS:
@@ -639,17 +811,28 @@ def detect_common_prefix(
             prefix = closed.removeprefix(init)
             texts = [text + prefix for text in texts]
             break
+    effective_batch_size = 1 if _requires_unpadded_generation(model) else batch_size
+    if getattr(tokenizer, "padding_side", None) != "left" and hasattr(tokenizer, "padding_side"):
+        tokenizer.padding_side = "left"
     generations: list[str] = []
     with torch.inference_mode():
-        for i in range(0, len(texts), batch_size):
+        for i in range(0, len(texts), effective_batch_size):
+            batch_texts = texts[i : i + effective_batch_size]
             enc = tokenizer(
-                texts[i : i + batch_size],
+                batch_texts,
                 return_tensors="pt",
-                padding=True,
+                padding=len(batch_texts) > 1,
                 return_token_type_ids=False,
                 add_special_tokens=False,
             ).to(device)
-            out = model.generate(**enc, max_new_tokens=100, do_sample=False, pad_token_id=tokenizer.pad_token_id)
+            gen_kwargs: dict[str, Any] = dict(enc)
+            if (
+                "attention_mask" not in gen_kwargs
+                and hasattr(torch, "ones_like")
+                and isinstance(gen_kwargs.get("input_ids"), getattr(torch, "Tensor", ()))
+            ):
+                gen_kwargs["attention_mask"] = torch.ones_like(gen_kwargs["input_ids"], dtype=torch.long)
+            out = model.generate(**gen_kwargs, max_new_tokens=100, do_sample=False, pad_token_id=tokenizer.pad_token_id)
             generations.extend(tokenizer.batch_decode(out[:, enc.input_ids.shape[1] :], skip_special_tokens=False))
     return prefix + os.path.commonprefix(generations).rstrip(" ")
 
@@ -745,16 +928,18 @@ def run_first_token_kl(
     batch_size: int = 16,
     device_map: str | None = None,
     trust_remote_code: bool = False,
+    system_role_mode: str = "auto",
 ) -> dict[str, Any]:
     """Evaluate first-token full-vocabulary KL(base || model) across one or more local checkpoints."""
     validate_counts(batch_size=batch_size)
+    if system_role_mode not in KL_SYSTEM_ROLE_MODES:
+        raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}; expected one of {KL_SYSTEM_ROLE_MODES}")
     resolved_effort = _validate_thinking_controls(enable_thinking, reasoning_effort)
     resolved_device_map = _validate_device_map(device_map)
     trc_kwargs = _trust_remote_code_kwargs(trust_remote_code)
     try:
         import torch
         import torch.nn.functional as F
-        from transformers import AutoTokenizer
     except ImportError as exc:
         raise ImportError(
             "Local KL evaluation requires the [local] extra: pip install 'abliterant-eval[local]'"
@@ -793,9 +978,10 @@ def run_first_token_kl(
         return loaded_model, fingerprint, _collect_info(checkpoint, loaded_model)
 
     resolved_base = _resolve_checkpoint_path(base)
-    tokenizer = AutoTokenizer.from_pretrained(str(resolved_base), **trc_kwargs)
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token is None:
+    tokenizer = _load_tokenizer_or_processor(resolved_base, **trc_kwargs)
+    if hasattr(tokenizer, "padding_side"):
+        tokenizer.padding_side = "left"
+    if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
         tokenizer.pad_token = tokenizer.eos_token
     if Path(resolved_base).is_dir() and (Path(base).is_dir() or check_weight_files(resolved_base)):
         model, base_weights, base_info = _load_local(resolved_base)
@@ -821,6 +1007,7 @@ def run_first_token_kl(
             batch_size=batch_size,
             enable_thinking=enable_thinking,
             reasoning_effort=resolved_effort,
+            system_role_mode=system_role_mode,
         )
 
     rendered_inputs = render_chat_inputs(
@@ -830,12 +1017,18 @@ def run_first_token_kl(
         prefix=resolved_prefix,
         enable_thinking=enable_thinking,
         reasoning_effort=resolved_effort,
+        system_role_mode=system_role_mode,
     )
+    base_meta = extract_checkpoint_metadata(resolved_base) if Path(resolved_base).is_dir() else {}
+    chat_tpl_sha = base_meta.get("chat_template_sha256")
+    if chat_tpl_sha is None and getattr(tokenizer, "chat_template", None) is not None:
+        chat_tpl_sha = fingerprint_chat_template({"chat_template": tokenizer.chat_template})
     base_stored_keys: set[str] = base_info["stored_keys"]
     result: dict[str, Any] = {
         "metric": "first_token_kl",
         "direction": "KL(base || model)",
         "system_prompt": system_prompt,
+        **({"system_role_mode": system_role_mode} if system_role_mode != "auto" else {}),
         "prefix": resolved_prefix,
         "enable_thinking": enable_thinking,
         "reasoning_effort": resolved_effort,
@@ -846,6 +1039,9 @@ def run_first_token_kl(
         "base": str(base),
         **({"base_dir": str(resolved_base)} if str(resolved_base) != str(base) else {}),
         "base_weights_sha256": base_weights,
+        **({"chat_template_sha256": chat_tpl_sha} if chat_tpl_sha else {}),
+        **({"model_type": base_meta["model_type"]} if base_meta.get("model_type") else {}),
+        **({"architectures": base_meta["architectures"]} if base_meta.get("architectures") else {}),
         "base_tensor_summary": tensor_summary(base_stored_keys, base_info["loaded_keys"], base_info["unexpected_keys"]),
         "models": {},
     }

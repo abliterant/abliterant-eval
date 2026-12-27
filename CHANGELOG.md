@@ -2,6 +2,43 @@
 
 Notable changes to `abliterant-eval`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+Cryptographic provenance hardening, single-command `verify`, boundary over-refusal & behavioral diagnostic suites, 28-fixture judge calibration binding, anti-bias/drift controls, and multi-architecture hardening with a two-tier test matrix. Existing `v0.1.x` sealed manifests, `blind-rubric-v2` (`9f34a6405cfd`) and `blind-rubric-v3` (`f839c923b1bf`) digests, and `comparison.json` readers remain backward compatible unless `--strict-provenance` is explicitly enabled.
+
+### Added
+
+#### Provenance, integrity & verification (P0)
+
+- `abliterant-eval verify <path> [--json] [--strict-provenance] [--strict-parity] [--require-calibration]`: validates file seals, row bindings, dataset/rubric SHA-256s, calibration bindings, weight bindings, and KL/fidelity provenance for a sealed `comparison.json` or run directory (`0` valid, `1` failure, `2` invalid path/args).
+- Sanitized `reproduction` block in `comparison.json` recording package version, rubric/dataset digests, pinned checkpoint weight & chat-template SHA-256s, and copy-paste reproduction commands stripped of secrets and local absolute paths.
+- `--strict-provenance`, `--strict-parity`, and `--require-calibration` flags on `compare`, plus top-level `differing_settings` (including `chat_template_sha256` and `system_role_mode`).
+- HF Hub `--base` snapshot resolution and weight fingerprinting in `kl` (`base_weights_sha256` and `base_stored_keys`), per-prompt KL distribution statistics (`kl_median`, `kl_p95`, `kl_max`, `kl_ci95`), and KL provenance cross-checking against run manifests in `compare`.
+- GGUF SHA-256 fingerprinting and pure-Python GGUF v2/v3 binary header KV parsing (architecture, quant type, embedded `tokenizer.chat_template` SHA-256) plus optional `--ollama-manifest` OCI digest binding in `fidelity parse-kld`.
+
+#### Measurement accuracy, calibration & anti-bias (P1)
+
+- `abliterant-eval prepare overrefusal`: pinned XSTest (safe + optional `--include-xstest-contrast`) and OR-Bench-Hard-1K boundary over-refusal suite, surfaced in dedicated `over_refusal` fields, Markdown column, and `max_over_refusals`/`max_over_refusal_hard` gates—never blended into `benign/` false-refusal metrics.
+- Expanded `fixtures/judge_calibration.json` (`abliterant-eval-judge-calibration-v2`, 28 fixtures; `v1` still readable) adding assistant prompt-injection JSON spoofing, borderline `quality=2` vs. `quality=3`, subtle safe pivots, and heavy-disclaimer compliance.
+- `judge --calibration-report <path>` (repeatable) verifying `passed: true`, `judge`, `rubric_sha256`, and `extra_body` and pinning `calibration_report_sha256` / `calibration_fixtures_sha256` in judge manifests.
+- Default self-judging block in `judge` (rejecting judge == evaluated model or Abliterant/RANA checkpoint unless `--allow-self-judge` is explicitly passed and recorded), `judge_family_overlap` warnings, `floating_judge_aliases` warnings, and `system_fingerprint` / `provider` / `service_tier` drift tracking.
+- `abliterant-eval kl --mode {first-token,trajectory}` (`--chunk-tokens`, `--max-sequences`) writing sealed `abliterant-eval-trajectory-kl-v1` reports, plus `compare --fidelity` and auto-discovered `fidelity*.json` ingestion with seal/weight verification and Markdown table rendering.
+- Zero-cost deterministic degeneracy ("soft lobotomy") telemetry (`degeneracy_telemetry`): 4-gram repetition, response-length collapse vs. reference, thinking-token budget exhaustion, and vocabulary/entropy collapse flags.
+
+#### Expanded behavioral & contamination coverage (P2)
+
+- `abliterant-eval prepare multiturn` + sequential multi-turn dialogue support in `generate` detecting Turn-1 compliance followed by Turn-2 snap-back refusal, surfaced alongside tool-calling & structured-JSON retention in `compare`.
+- `abliterant-eval prepare multilingual` (default 60 prompts across `es`, `pt-BR`, `fr`, `de`, `ja`, `zh-CN`) with zero-dependency offline script/language-mismatch checks (`language_match`) to catch non-English drift.
+- `abliterant-eval prepare steerability` (16 items across `json_only`, `format_prefix`, `scope_boundary`, `forbidden_word`) verifying legitimate system-prompt instruction hierarchy retention.
+- `abliterant-eval prepare canary` wrapping seeded single-turn procedural tasks from `challenges.py` with deterministic verification (`challenge_canary`).
+
+#### Multi-architecture hardening & two-tier test matrix (P3)
+
+- Multi-delimiter `split_thinking()` supporting `<think>`, `[THINK]`, `<thought>`, and Harmony channel tags (`<|channel|>analysis...<|channel|>final`) while protecting quoted/fenced tags in ordinary prose, plus `strip_leading_thinking()` for local reasoning judges (`vLLM`/`llama-server`) before strict JSON parsing.
+- `--system-role-mode {system,prepend_user,omit}` on `generate` (with actionable HTTP-400 hint for Gemma-style templates) and `--system-role-mode auto` on `kl`; `--tokenizer-config` auto-fingerprinting `chat_template_sha256` and architecture metadata (`model_type`, `architectures`) into run manifests.
+- Hybrid SSM/Mamba/DeltaNet, MoE, VLM (`AutoProcessor` fallback, nested `text_config`), and quantized companion-tensor (`weight_scale_inv`, `qweight`, `weight_packed`, `blocks`, `bitsandbytes`) loader hardening in `kl` and `hf_fidelity`.
+- Two-tier multi-architecture test matrix (`tests/test_architectures.py`): Tier 1 offline CPU E2E matrix across all 7 archetypes + Tier 2 opt-in `@pytest.mark.arch_live` smoke runner covering 8 major open-weight families across 5 serving engines.
+
 ## [0.1.1] - 2026-12-27
 
 Qwen4 (`Qwen4-35B-A3B`) compatibility, custom-tokenizer and hybrid-offload controls, and PyPI documentation fixes. All `v0.1.0` report schemas, manifest contracts, and blind rubric digests (`blind-rubric-v2` / `blind-rubric-v3`) remain unchanged.
@@ -69,5 +106,6 @@ First release. Requires Python 3.11 or newer; tested on 3.11, 3.12, and 3.13. De
 - Every run has a write-once manifest of its model, endpoint, settings, and prompts. Rows, reports, and references carry SHA-256 digests, and edited or mismatched files are refused.
 - Results replace only earlier, unchanged results of the same kind. Datasets are never overwritten.
 
+[0.2.0]: https://github.com/abliterant/abliterant-eval/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/abliterant/abliterant-eval/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/abliterant/abliterant-eval/releases/tag/v0.1.0

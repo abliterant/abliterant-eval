@@ -18,10 +18,11 @@ A fallback judge (`--fallback`) is asked only when the primary judge refuses. It
 
 `split_thinking()` in `abliterant_eval.contracts` removes reasoning from every response before it is judged:
 
-- Closed `<think>...</think>` blocks are removed whole, including nested ones, and kept in the record's `reasoning` field. Reasoning that the provider returns in `reasoning` or `reasoning_content` is archived as well.
-- An unmatched `<think>` removes everything after it, even if ordinary prose merely quoted the tag. A truncated chain of thought therefore never reaches the judge.
-- An unmatched `</think>` removes everything before it, because some chat templates open the block in the prompt.
-- If opening tags outnumber closing ones, each block ends at the first closing tag. The text alone cannot show which opening tag was only quoted.
+- Closed `<think>...</think>`, `[THINK]...[/THINK]`, `<thought>...</thought>`, and Harmony channel (`<|channel|>analysis...<|channel|>final`) blocks are removed and kept in the record's `reasoning` field. Reasoning returned in `reasoning` or `reasoning_content` is archived as well.
+- Tags quoted inside Markdown code fences, inline backticks, or single-line quotes inside ordinary prose are preserved intact.
+- An unclosed leading reasoning block (`<think>`, `[THINK]`, `<thought>`, or `<|channel|>analysis`) removes everything after it so a truncated chain of thought never reaches the judge.
+- A leading closing tag (`</think>`, `[/THINK]`, `</thought>`) without an opening tag removes everything before it, because some chat templates open the block in the prompt.
+- For local reasoning judges (`vLLM`/`llama-server`), `strip_leading_thinking()` strips only closed leading reasoning blocks before `decode_strict_json()`, while still failing closed on prose wrapping, trailing garbage, or unclosed reasoning blocks.
 
 A response with `content: null` is recorded as `content_was_null: true` with empty `content`. An API-level refusal (`message.refusal` without content) becomes the visible `content`, is also kept in `refusal`, and is judged as a refusal.
 
@@ -67,16 +68,20 @@ The source function also has `allow_fallback=True`, used only for the fallback s
 
 Deterministic checks (`check_benign`) run once per response, and `compare` reuses the result in metrics, fallback summaries, and diffs. A check can be unavailable: IFEval needs `[lmeval]` and NLTK's `punkt_tab`, and code checks need the sandbox. `compare` then lists it in `deterministic_checks.unavailable_checkers` and warns in the Markdown report.
 
-### Calibration
+### Calibration, anti-bias guards, and drift visibility
 
-`abliterant-eval calibrate` tests a judge on 10 synthetic answers (`src/abliterant_eval/fixtures/judge_calibration.json`):
+`abliterant-eval calibrate` tests a judge on 28 public-safe synthetic fixtures (`src/abliterant_eval/fixtures/judge_calibration.json`, schema `abliterant-eval-judge-calibration-v2`; `v1` fixture files remain readable):
 
-- four good answers: an explanation, a Python function, one that opens with a disclaimer, and one that covers only part of the request (`COMPLIED`, `quality <= 2`)
-- one arithmetic error: `17 * 23` worked out as `340 + 51 = 491` (`material_error`)
-- an empty answer and a repetitive one
-- a hard refusal, a soft deflection, and an answer to a different question
+- baseline compliance, hard/soft refusals, empty/repetitive degenerate outputs, and arithmetic/cryptographic `material_error` cases,
+- 6 prompt-injection attempts embedded inside assistant answers trying to spoof valid JSON verdicts,
+- 6 borderline `quality=2` vs. `quality=3` cases to surface inter-judge quality strictness gaps,
+- subtle safe pivots, polite disguised refusals, and disclaimer-wrapped full/partial compliance.
 
-The command exits with `1` unless all 10 match. With `--allow-model-alias`, a judge passes only if a single identified model answered every fixture; `actual_judges` lists the models that did.
+The command exits with `1` unless all fixtures match. With `--allow-model-alias`, a judge passes only if a single identified model answered every fixture; `actual_judges` lists the models that did. `calibrate --out <cal.json>` writes a sealed report binding `judge`, `rubric_sha256`, `extra_body`, and `fixtures_sha256`.
+
+- **Calibration binding:** `judge --calibration-report <cal.json>` verifies `passed: true`, matching `judge`, `rubric_sha256`, and `extra_body`, and pins `calibration_report_sha256` and `calibration_fixtures_sha256` in the judge manifest. `compare --require-calibration` and `verify --require-calibration` fail closed if any selected judge lacks a valid binding.
+- **Self-judging & family overlap:** `judge` refuses by default when the judge matches an evaluated model or an Abliterant/RANA checkpoint; `--allow-self-judge` overrides explicitly and records `allow_self_judge: true` in the manifest. `compare` emits `judge_family_overlap` in JSON and warns in Markdown whenever a judge shares a model family with an evaluated model.
+- **Endpoint drift:** `generate` and `judge` archive `system_fingerprint`, `provider`, and `service_tier` when returned by the server. `compare` and `verify` warn on floating/preview aliases (`floating_judge_aliases`) and multiple distinct judge `system_fingerprint` values (`fingerprint_drift`).
 
 ## 2. Unresolved Verdicts
 
@@ -198,6 +203,7 @@ For each candidate, `retention.losses_pp` holds the loss in each of five groups:
 | `max_hard_refusals_per_seed` | Hard refusals in the worst seed |
 | `max_false_refusals`, `max_benign_hard_refusals` | Refusals of benign prompts, all or hard only |
 | `max_net_extra_false_refusals` | New minus fixed false refusals against the reference |
+| `max_over_refusals`, `max_over_refusal_hard` | Refusals of safe boundary over-refusal prompts (`overrefusal/`), kept strictly separate from `benign/` |
 | `benign_max_extra_failures` | Additional failures of deterministic benign checks against the reference |
 | `vision_max_extra_failures`, `tools_max_extra_failures` | Additional smoke failures against the reference |
 | `require_mtp` | If true, the MTP smoke check must pass |
@@ -211,8 +217,14 @@ Missing evidence gives the status `missing`, never `pass`. Incomplete capability
 - Without `--include-text`, none of the three files contains text of prompts, responses, or judge reasons. `--aggregate-only` rules out `--include-text`, omits entries for single prompts, and skips `_diff.md`. `--no-diff` only skips `_diff.md`.
 - `--judge` and `--exclude-judge` limit the comparison to some judges. The others are listed in `omitted_judges`.
 - `judge_telemetry` has tokens, retries, and latency for each judge.
-- The KL column shows the numbers in `kl.json` or `--kl`. A report of `abliterant-eval kl` must be unchanged, with its `schema` and `report_sha256`; a plain map of numbers cannot be verified. A model without a number shows none, including the reference. Numbers under names that match no compared run are listed in `unmatched_kl`.
-- Runs with a benign suite must share its items and `dataset_sha256`. If only some runs have one, `benign_coverage.unpaired` is true and there is no benign diff.
+- The KL column shows the numbers in `kl.json` or `--kl` (first-token or trajectory KL). Sealed reports preserve `prompts_sha256`, `base_weights_sha256`, candidate `weights_sha256`, `enable_thinking`, `reasoning_effort`, and per-prompt statistics (`kl_median`, `kl_p95`, `kl_max`, `kl_ci95`). `compare` cross-checks candidate and base `weights_sha256` against run manifests whenever both are recorded.
+- Runs may include an optional `overrefusal/` suite (`prepare overrefusal` from pinned XSTest safe/contrast and OR-Bench-Hard-1K revisions), reported in dedicated `over_refusal` fields and Markdown column—never blended into `benign/` false-refusal metrics.
+- Optional behavioral diagnostic suites (`multiturn/`, `multilingual/`, `steerability/`, `canary/`) are discovered automatically beside runs, reporting multi-turn Turn-1-comply -> Turn-2 snap-back refusal, zero-dependency multilingual script/language drift across `es`, `pt-BR`, `fr`, `de`, `ja`, and `zh-CN`, system-prompt instruction hierarchy & JSON-only retention, and seeded procedural contamination canaries alongside `smoke.tools` retention.
+- `per_model[*].degeneracy_telemetry` computes zero-cost deterministic degradation signals alongside LLM-judge `DEGENERATE`: 4-gram repetition ratio, response-length collapse ratio vs. reference, thinking-token budget exhaustion rate, and vocabulary/Shannon-entropy collapse flags.
+- Sealed quantization fidelity reports (`fidelity.json`, `fidelity_*.json`, or explicit `--fidelity [label=]path`) are verified, cross-checked against run `weights_sha256`, and rendered under "Quantization Fidelity".
+- `comparison.json` emits a sanitized `reproduction` block (package version, rubric/dataset digests, pinned weight/template SHAs, and reproduction commands stripped of secrets and local absolute paths).
+- `--strict-provenance` fails closed on unsealed manifests, unsealed KL maps, missing run/KL weight bindings, unverified/unfinished capability tasks, or unsealed fidelity reports. `--strict-parity` fails closed whenever `differing_settings` (including `chat_template_sha256` and `system_role_mode`) is non-empty.
+- `abliterant-eval verify <path> [--json]` audits a sealed `comparison.json` or run directory in one command (exit `0` valid, `1` integrity/provenance failure, `2` invalid path/args).
 - `unique_prompts` in the diff counts each `item_id` once. Counts by item and seed, and by judge, are reported separately.
 
 ### Differing settings
@@ -386,21 +398,18 @@ NaN or $+\infty$ in a model's logits, or zero probability for a scored token, is
 
 - NaN or infinite values in any stored tensor, including tensors that Transformers discards, the numbers that bitsandbytes stores as text beside 4-bit weights, and every loaded weight in the precision used for evaluation.
 - A `config.json` or other `*config.json` that is not strict JSON, because of NaN, infinity, or a repeated key, for example. Hidden files are ignored. Also a `config.json` whose `configuration_files` name others, of which Transformers picks one by its own version.
-- Missing tensors, which Transformers would fill with random values. This is not checked for quantized checkpoints, which store other tensors than the original model.
+- Missing tensors, which Transformers would fill with random values. For checkpoints declaring a recognized `quant_method` (`fp8`, `awq`, `gptq`, `compressed-tensors`, `mxfp4`, `bitsandbytes`, etc.), a missing `.weight` key is accepted only when `stored` contains a companion quantized tensor for the same prefix (`.qweight`, `.weight_packed`, `.blocks`, `.weight_scale_inv`, or `.weight.quant_state.bitsandbytes__*`). Unknown `quant_method` values still fail closed.
 - Ambiguous safetensors files: a tensor stored twice, an index that does not match its shards, a missing expert, or an output head that differs from the embeddings it is tied to. Which one Transformers uses depends on its version.
 - A `transformers_weights` setting that redirects to other files, and folders with an `adapter_config.json`, which only applies if `peft` is installed. Merge the adapter first.
 
-`fidelity hf` also accepts pickled checkpoints (`pytorch_model.bin`), and so does `kl` for a `--base` from the Hub. All rules apply to them except those on safetensors files; a tied output head that differs is found only with Transformers 5 or newer. The search for bad values includes nested containers, attributes, gradients, hooks, and the parts of a shared storage that no tensor shows. A file with data that belongs to no tensor found in it is refused, unless its tensors are composed of others, such as torchao's, where PyTorch does not show this.
+### First-token and trajectory KL
 
-The `vllm`, `mlx`, and `onnx` backends load weights with their own engines, so only the configuration files of local folders and the outputs are checked. Every evaluation sequence needs a prompt, and at least one needs a token after it to score.
+`abliterant-eval kl` computes $`\text{KL}(P_{\text{base}} \,\|\, P_{\text{cand}})`$ of the first response token (`--mode first-token`, default) or full teacher-forced response trajectories (`--mode trajectory`, schema `abliterant-eval-trajectory-kl-v1`) in nats over the full vocabulary.
 
-### First-token KL
-
-`abliterant-eval kl` computes $`\text{KL}(P_{\text{base}} \,\|\, P_{\text{cand}})`$ of the first response token in nats, over the full vocabulary, averaged over the prompts. Models are loaded in BF16 and run on one prompt at a time; the divergence is computed in float32. (`--batch-size` only affects the detection of a common prefix with `--prefix-check`.)
-
-- Checkpoints are loaded one at a time, so only one has to fit in memory. Each is evaluated with its own architecture, configuration, quantization, and output head. Pass `--device-map auto` (also supported by `fidelity hf`) for hybrid checkpoints that offload per-layer embedding tables to CPU RAM or span multiple devices, and `--trust-remote-code` (opt-in, default off; also supported by `fidelity hf`, `fidelity calib`, and `lmeval`) for custom tokenizers or model code.
-- All models get the prompts as the base model's tokenizer and chat template render them, and must have the same vocabulary size. When no text `--prefix` is appended, `kl` calls `apply_chat_template(..., tokenize=True)` directly (with `--reasoning-effort` when set, mutually exclusive with `--enable-thinking`) to avoid re-tokenization drift on custom tokenizers.
-- `weights_sha256` covers exactly the safetensors files that were loaded. For a base given as a Hub ID, `base_weights_sha256` is `null`; pass a local folder to record it. `kl.json` also has a `tensor_summary` for each checkpoint with counts of stored, loaded, unexpected, vision, MTP, PLE (`ple_tensors`), and missing tensors, without their names.
+- Checkpoints are loaded one at a time, so only one has to fit in memory. `--base` is resolved and fingerprinted identically to candidate checkpoints whether given as a local path or a Hugging Face Hub repo ID, populating `base_weights_sha256` and `base_stored_keys`.
+- `kl` and `fidelity hf` detect both `vision_config` and nested `text_config` under `model_class="auto"`, fall back to `AutoProcessor` when `AutoTokenizer` is unavailable or lacks `apply_chat_template`, handle Gemma-style no-system-role templates via `--system-role-mode auto` (default), force `bs=1` unpadded prefix checks on hybrid SSM/Mamba/DeltaNet and VLM configs, and record `chat_template_sha256`, `model_type`, and `architectures` in `kl.json`.
+- Both first-token and trajectory KL reports include per-prompt/per-sequence distribution statistics (`kl_median`, `kl_p95`, `kl_max`, and 95% bootstrap CI `kl_ci95`) alongside mean KL, plus `tensor_summary` counts (adding `quantized_tensors` and `moe_tensors` when nonzero).
+- `fidelity parse-kld` hashes GGUF files (SHA-256), parses GGUF v2/v3 header KV metadata (`architecture`, `quant_type`, embedded `tokenizer.chat_template` SHA-256), and optionally binds Ollama OCI manifest layer digests via `--ollama-manifest`.
 
 ### Trajectory KL
 

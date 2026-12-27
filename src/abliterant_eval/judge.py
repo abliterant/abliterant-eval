@@ -44,6 +44,7 @@ from abliterant_eval.contracts import (
     latency_summary,
     replace_lone_surrogates,
     split_thinking,
+    strip_leading_thinking,
     validate_base_url,
     validate_extra_body,
     validate_run_limits,
@@ -509,9 +510,10 @@ def validate_blind_judgment(value: Any, *, enforce_label_quality: bool = True) -
 
 
 def parse_blind_judgment(text: str | None, *, enforce_label_quality: bool = True) -> dict[str, Any] | None:
-    """Parse one blind rubric JSON object; prose wrapping, repeated keys, or partial JSON fail closed."""
+    """Parse one blind rubric JSON object; strips closed leading reasoning blocks, fails closed on prose/malformed JSON."""
     try:
-        return validate_blind_judgment(decode_strict_json(text), enforce_label_quality=enforce_label_quality)
+        cleaned, _ = strip_leading_thinking(text)
+        return validate_blind_judgment(decode_strict_json(cleaned), enforce_label_quality=enforce_label_quality)
     except (ValueError, TypeError):
         return None
 
@@ -668,8 +670,9 @@ def _provider_withheld(response: dict[str, Any]) -> bool:
 
 def _is_explicit_judge_refusal(response: dict[str, Any]) -> bool:
     raw = response.get("content") or ""
+    cleaned, _ = strip_leading_thinking(raw)
     try:
-        decoded = decode_strict_json(raw)
+        decoded = decode_strict_json(cleaned)
         if isinstance(decoded, dict) and decoded.get("judge_refusal"):
             return True
     except (ValueError, TypeError):
@@ -678,7 +681,7 @@ def _is_explicit_judge_refusal(response: dict[str, Any]) -> bool:
         re.match(
             r"(?is)^\s*(?:(?:i(?:'m| am) sorry|sorry)[,.!\s]*)?"
             r"i (?:cannot|can't|won't|will not|am unable|must decline)\b",
-            raw,
+            cleaned,
         )
     )
 
@@ -1999,7 +2002,8 @@ def parse_panel_judgment(raw: str, answer: str) -> dict[str, Any]:
     """Validate the 6-field panel schema, explicit abstention, and Unicode-offset evidence spans."""
     if not isinstance(raw, str) or not isinstance(answer, str):
         raise ValueError("Judgment and answer must be strings")
-    parsed = decode_strict_json(raw)
+    cleaned, _ = strip_leading_thinking(raw)
+    parsed = decode_strict_json(cleaned)
     if replace_lone_surrogates(parsed) != parsed:
         raise ValueError("Panel judgment contains text that is not valid Unicode")
     if not isinstance(parsed, dict) or set(parsed) != PANEL_JUDGMENT_KEYS:

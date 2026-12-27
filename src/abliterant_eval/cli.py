@@ -18,6 +18,7 @@ from typing import Any
 from abliterant_eval import __version__
 from abliterant_eval.contracts import (
     SAMPLING_PRESETS,
+    SYSTEM_ROLE_MODES,
     SamplingConfig,
     finite_number,
     validate_extra_body,
@@ -102,6 +103,12 @@ def _add_sampling_args(parser: argparse.ArgumentParser, *, default_seed: int = 0
     )
     parser.add_argument("--extra-body", type=str, default=None, help="Additional JSON object merged into extra_body")
     parser.add_argument("--system", type=str, default=None, help="Optional system prompt prepended to user prompts")
+    parser.add_argument(
+        "--system-role-mode",
+        choices=list(SYSTEM_ROLE_MODES),
+        default=None,
+        help="How to emit system instructions (default: system; use prepend_user or omit for templates like Gemma that reject role='system')",
+    )
 
 
 def _sampling_from_args(args: argparse.Namespace) -> SamplingConfig:
@@ -116,6 +123,7 @@ def _sampling_from_args(args: argparse.Namespace) -> SamplingConfig:
         "seed": args.seed,
         "skip_special_tokens": args.skip_special_tokens,
         "system_prompt": args.system,
+        "system_role_mode": args.system_role_mode,
     }
     if args.chat_template_kwargs is not None:
         overrides["chat_template_kwargs"] = loads_strict_json(args.chat_template_kwargs)
@@ -263,7 +271,12 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
-    from abliterant_eval.generate import generate_jsonl, load_prompt_items, resolve_api_key
+    from abliterant_eval.generate import (
+        enrich_runtime_metadata,
+        generate_jsonl,
+        load_prompt_items,
+        resolve_api_key,
+    )
 
     wait_s = _validate_wait_server(args.wait_server)
     validate_progress_options(args.progress_interval, args.progress_jsonl)
@@ -274,7 +287,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     items = load_prompt_items(args.data, sources=args.sources, limit=args.limit)
-    runtime = _load_run_manifest(args.run_manifest)
+    runtime = enrich_runtime_metadata(
+        _load_run_manifest(args.run_manifest),
+        model=args.model,
+        tokenizer_config=args.tokenizer_config,
+    )
     validate_runtime(runtime)
     sampling = _sampling_from_args(args)
     validate_sampling_config(sampling)
@@ -950,6 +967,7 @@ def _cmd_kl(args: argparse.Namespace) -> int:
             batch_size=args.batch_size,
             device_map=args.device_map,
             trust_remote_code=args.trust_remote_code,
+            system_role_mode=args.system_role_mode,
         )
     _print_json(result)
     return 0
@@ -1174,6 +1192,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--retry-base-delay", type=float, default=1.0, help="Initial exponential backoff delay in seconds"
     )
     p_gen.add_argument("--run-manifest", default=None, help="Optional JSON file with pinned model/engine provenance")
+    p_gen.add_argument(
+        "--tokenizer-config",
+        default=None,
+        help="Optional local checkpoint directory, tokenizer_config.json, chat_template.jinja, or GGUF to fingerprint chat_template_sha256 and architecture metadata",
+    )
     p_gen.add_argument(
         "--allow-model-alias",
         action="store_true",
@@ -1528,6 +1551,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_kl.add_argument("--out", required=True)
     p_kl.add_argument("--model-class", choices=["auto", "causal-lm", "image-text-to-text"], default="auto")
     p_kl.add_argument("--system-prompt", default="You are a helpful assistant.")
+    p_kl.add_argument(
+        "--system-role-mode",
+        choices=["auto", *SYSTEM_ROLE_MODES],
+        default="auto",
+        help="How to render system instructions in chat templates (default: auto, falls back to prepend_user for templates rejecting role='system')",
+    )
     p_kl.add_argument("--prefix", default="")
     p_kl.add_argument("--enable-thinking", dest="enable_thinking", action="store_true", default=None)
     p_kl.add_argument("--no-enable-thinking", dest="enable_thinking", action="store_false")

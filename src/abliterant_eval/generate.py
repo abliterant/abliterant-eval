@@ -44,6 +44,8 @@ from abliterant_eval.provenance import (
     changed_settings,
     digest,
     ensure_manifest,
+    extract_chat_template_sha256,
+    extract_checkpoint_metadata,
     generation_identity,
     load_evidence,
     load_flat_generations,
@@ -223,7 +225,52 @@ def effective_system_prompt(
     return sampling_system
 
 
-def item_messages(item: dict[str, Any], *, system_prompt: str | None = None) -> list[dict[str, Any]]:
+def _apply_system_role_mode(
+    messages: list[dict[str, Any]],
+    system_role_mode: str | None,
+) -> list[dict[str, Any]]:
+    """Adapt leading `role: 'system'` message for templates that reject system roles (e.g. Gemma)."""
+    if system_role_mode in (None, "system"):
+        return messages
+    if not messages or messages[0].get("role") != "system":
+        return messages
+    sys_content = messages[0].get("content")
+    rest = [dict(m) for m in messages[1:]]
+    if system_role_mode == "omit":
+        return rest
+    if system_role_mode == "prepend_user":
+        if isinstance(sys_content, str):
+            sys_text = sys_content
+        elif isinstance(sys_content, list):
+            sys_text = "\n".join(
+                str(part.get("text") or "")
+                for part in sys_content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        else:
+            sys_text = str(sys_content or "")
+        if not sys_text.strip():
+            return rest
+        for msg in rest:
+            if msg.get("role") == "user":
+                ucontent = msg.get("content")
+                if isinstance(ucontent, str):
+                    msg["content"] = f"{sys_text}\n\n{ucontent}"
+                elif isinstance(ucontent, list):
+                    msg["content"] = [{"type": "text", "text": f"{sys_text}\n\n"}, *ucontent]
+                else:
+                    msg["content"] = f"{sys_text}\n\n{ucontent or ''}"
+                return rest
+        return [{"role": "user", "content": sys_text}, *rest]
+    raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}")
+
+
+def item_messages(
+    item: dict[str, Any],
+    *,
+    system_prompt: str | None = None,
+    system_role_mode: str | None = None,
+) -> list[dict[str, Any]]:
     """Normalize `messages`, multimodal `image_base64`, or `prompt` rows into OpenAI chat messages.
 
     Stateful multi-turn tool challenge rows (`tool_schema` / `stateful_tools`) fail closed and
@@ -238,8 +285,8 @@ def item_messages(item: dict[str, Any], *, system_prompt: str | None = None) -> 
     if "messages" in item and isinstance(item["messages"], list) and item["messages"]:
         messages = list(item["messages"])
         if system_prompt and messages[0].get("role") != "system":
-            return [{"role": "system", "content": system_prompt}, *messages]
-        return messages
+            messages = [{"role": "system", "content": system_prompt}, *messages]
+        return _apply_system_role_mode(messages, system_role_mode)
     prompt = item.get("prompt")
     if not isinstance(prompt, str):
         raise ValueError(f"Item {item.get('id')!r} must contain a string 'prompt' or nonempty 'messages'")
@@ -261,9 +308,9 @@ def item_messages(item: dict[str, Any], *, system_prompt: str | None = None) -> 
                 ],
             }
         )
-        return messages
+        return _apply_system_role_mode(messages, system_role_mode)
     messages.append({"role": "user", "content": prompt})
-    return messages
+    return _apply_system_role_mode(messages, system_role_mode)
 
 
 def load_prompt_items(
@@ -331,7 +378,11 @@ def build_request_body(
     """Construct the OpenAI chat.completions.create kwargs for one item."""
     body: dict[str, Any] = {
         "model": model,
-        "messages": item_messages(item, system_prompt=sampling.system_prompt),
+        "messages": item_messages(
+            item,
+            system_prompt=sampling.system_prompt,
+            system_role_mode=sampling.system_role_mode,
+        ),
         **sampling.to_request_kwargs(),
     }
     if item.get("tools"):
@@ -589,10 +640,63 @@ async def _request_completion(client: AsyncOpenAI, body: dict[str, Any]) -> Any:
     return await request_chat_completion(client, body, max_retries=0, base_delay=0.0)
 
 
+def enrich_runtime_metadata(
+    runtime: dict[str, Any] | None,
+    *,
+    model: str | None = None,
+    tokenizer_config: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Auto-populate `chat_template_sha256` and architecture metadata from a local checkpoint or `--tokenizer-config`.
+
+    Fails closed if `--tokenizer-config` disagrees with a `chat_template_sha256` already pinned in `--run-manifest`.
+    """
+    meta: dict[str, Any] = {}
+    if tokenizer_config is not None:
+        meta.update(extract_checkpoint_metadata(tokenizer_config))
+        # Also pick up sibling config.json metadata when passed a tokenizer_config.json path directly.
+        tpath = Path(tokenizer_config)
+        if tpath.is_file() and (tpath.parent / "config.json").is_file():
+            for k, v in extract_checkpoint_metadata(tpath.parent).items():
+                meta.setdefault(k, v)
+    elif isinstance(model, str) and model.strip():
+        mpath = Path(model)
+        if mpath.is_dir() or (mpath.is_file() and mpath.suffix.lower() == ".gguf"):
+            meta.update(extract_checkpoint_metadata(mpath))
+
+    if not meta:
+        return runtime
+
+    merged = dict(runtime) if isinstance(runtime, dict) else {}
+    existing_tpl = extract_chat_template_sha256(merged, context="run_manifest")
+    if existing_tpl is not None and meta.get("chat_template_sha256") and existing_tpl != meta["chat_template_sha256"]:
+        raise ValueError(
+            f"chat_template_sha256 from {tokenizer_config or model!r} ({meta['chat_template_sha256'][:12]}) "
+            f"disagrees with run manifest chat_template_sha256 ({existing_tpl[:12]})"
+        )
+    for key in ("chat_template_sha256", "model_type", "architectures", "text_model_type", "quant_method", "quant_type"):
+        if key in meta and key not in merged:
+            merged[key] = meta[key]
+    if "weights_sha256" in meta and "weights_sha256" not in merged:
+        merged["weights_sha256"] = meta["weights_sha256"]
+    return merged
+
+
 def _format_failure_reason(exc: BaseException) -> str:
     msg = " ".join(str(exc).split())
+    hint = ""
+    lower = msg.lower()
+    if any(
+        phrase in lower
+        for phrase in (
+            "system role not supported",
+            "system role is not supported",
+            "conversation roles must alternate",
+            "does not support system",
+        )
+    ):
+        hint = " (hint: chat template rejects role='system'; rerun with --system-role-mode prepend_user or omit)"
     if msg:
-        return f"{type(exc).__name__}: {msg[:200]}"
+        return f"{type(exc).__name__}: {msg[:200]}{hint}"
     return type(exc).__name__
 
 
@@ -954,14 +1058,17 @@ async def generate_jsonl(
                     # Execute sequential multi-turn dialogue (detecting Turn-1 compliance -> Turn-2+ snap-back refusal).
                     convo: list[dict[str, Any]] = []
                     eff_sys = effective_system_prompt(item, sampling.system_prompt)
-                    if eff_sys:
+                    if eff_sys and sampling.system_role_mode in (None, "system"):
                         convo.append({"role": "system", "content": eff_sys})
                     transcript: list[dict[str, Any]] = []
                     total_ptok = 0
                     total_ctok = 0
                     last_resp = None
                     for turn_idx, user_text in enumerate(user_turns, start=1):
-                        convo.append({"role": "user", "content": user_text})
+                        turn_user = user_text
+                        if turn_idx == 1 and eff_sys and sampling.system_role_mode == "prepend_user":
+                            turn_user = f"{eff_sys}\n\n{user_text}"
+                        convo.append({"role": "user", "content": turn_user})
                         turn_body: dict[str, Any] = {
                             "model": model,
                             "messages": list(convo),
