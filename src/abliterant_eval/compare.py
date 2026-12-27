@@ -82,6 +82,9 @@ from abliterant_eval.provenance import (
     atomic_replace_all,
     changed_settings,
     digest,
+    extract_chat_template_sha256,
+    extract_ollama_digest,
+    extract_weights_sha256,
     is_cut_off,
     load_evidence,
     load_flat_generations,
@@ -100,7 +103,9 @@ from abliterant_eval.provenance import (
     recorded_runtime,
     require_hash,
     require_own_output,
+    sanitize_reproduction_ref,
     verify_row_binding,
+    verify_sealed_report,
 )
 from abliterant_eval.sandbox import OPT_IN_HINT, SandboxUnavailable
 from abliterant_eval.stats import (
@@ -2181,23 +2186,71 @@ def _validate_kl_number(source: str, value: Any) -> float:
 def _read_kl(path: str | Path) -> dict[str, Any]:
     """Read an unchanged report of `kl`, or a plain map of numbers, which nothing can vouch for."""
     document = read_report(path) or {}
-    if document.get("metric") == "first_token_kl" and "report_sha256" not in document:
+    if document.get("metric") in ("first_token_kl", "trajectory_kl") and "report_sha256" not in document:
         raise ValueError(f"{path}: was changed after it was written (its schema and report_sha256 are gone)")
     return document
 
 
-def _kl_from_document(source: str, document: dict[str, Any], model_label: str) -> float | None:
-    """Look up one model's KL in `abliterant-eval kl` output or in a plain `{label: value}` / `{"kl": value}` map.
+def _kl_is_sealed(document: dict[str, Any]) -> bool:
+    schema = document.get("schema")
+    return isinstance(schema, str) and schema.startswith("abliterant-eval-") and is_hash(document.get("report_sha256"))
 
-    `kl` output nests results under `models`; its other keys are metadata and never model labels.
-    """
+
+def _build_kl_provenance(
+    source_kind: str,
+    document: dict[str, Any],
+    entry: Any,
+) -> dict[str, Any]:
+    sealed = _kl_is_sealed(document)
+    entry_dict = entry if isinstance(entry, dict) else {}
+    prov: dict[str, Any] = {
+        "sealed": sealed,
+        "schema": document.get("schema") if sealed else None,
+        "metric": document.get("metric"),
+        "report_sha256": document.get("report_sha256") if sealed else None,
+        "source": source_kind,
+        "prompts_sha256": document.get("prompts_sha256"),
+        "base": document.get("base"),
+        "base_weights_sha256": document.get("base_weights_sha256"),
+        "weights_sha256": entry_dict.get("weights_sha256"),
+        "enable_thinking": document.get("enable_thinking"),
+        "reasoning_effort": document.get("reasoning_effort"),
+    }
+    for key in ("n_prompts", "n_sequences", "chat_template_sha256"):
+        if key in document and document[key] is not None:
+            prov[key] = document[key]
+    for key in ("kl_median", "kl_p95", "kl_max", "kl_ci95", "token_count", "max_kl", "phase_aggregates"):
+        if key in entry_dict and entry_dict[key] is not None:
+            prov[key] = entry_dict[key]
+    return prov
+
+
+def _kl_entry_from_document(
+    source: str,
+    source_kind: str,
+    document: dict[str, Any],
+    model_label: str,
+) -> tuple[float | None, dict[str, Any] | None]:
+    """Look up one model's KL and provenance in a sealed KL report or plain `{label: value}` map."""
     models = document.get("models")
     if isinstance(models, dict):
         entry = models.get(model_label)
-        value = entry.get("kl") if isinstance(entry, dict) else entry
+        if isinstance(entry, dict):
+            raw_val = entry.get("kl") if entry.get("kl") is not None else entry.get("mean_kl")
+        else:
+            raw_val = entry
     else:
-        value = document.get(model_label)
-    return None if value is None else _validate_kl_number(f"{source}[{model_label!r}]", value)
+        entry = None
+        raw_val = document.get(model_label)
+    if raw_val is None:
+        return None, None
+    val = _validate_kl_number(f"{source}[{model_label!r}]", raw_val)
+    return val, _build_kl_provenance(source_kind, document, entry)
+
+
+def _kl_from_document(source: str, document: dict[str, Any], model_label: str) -> float | None:
+    """Look up one model's KL in `abliterant-eval kl` output or in a plain `{label: value}` / `{"kl": value}` map."""
+    return _kl_entry_from_document(source, "global", document, model_label)[0]
 
 
 def _names_with_kl(document: dict[str, Any]) -> list[str]:
@@ -2206,15 +2259,29 @@ def _names_with_kl(document: dict[str, Any]) -> list[str]:
     return sorted(name for name, entry in models.items() if isinstance(entry, dict) or finite_number(entry))
 
 
-def _load_kl_value(run_dir: Path, model_label: str, global_kl: dict[str, Any]) -> tuple[float | None, list[str]]:
-    """Return the KL of one run, and the names in its own `kl.json` if that has numbers only for others."""
+def _load_kl_entry(
+    run_dir: Path, model_label: str, global_kl: dict[str, Any]
+) -> tuple[float | None, dict[str, Any] | None, list[str]]:
+    """Return `(kl, kl_provenance, unmatched_local_names)` for one run."""
     local_path = run_dir / "kl.json"
     local = _read_kl(local_path)
     if local.get("kl") is not None:
-        return _validate_kl_number(str(local_path), local["kl"]), []
-    if (value := _kl_from_document(str(local_path), local, model_label)) is not None:
-        return value, []
-    return _kl_from_document("--kl", global_kl, model_label), _names_with_kl(local)
+        return (
+            _validate_kl_number(str(local_path), local["kl"]),
+            _build_kl_provenance("local", local, local),
+            [],
+        )
+    value, prov = _kl_entry_from_document(str(local_path), "local", local, model_label)
+    if value is not None:
+        return value, prov, []
+    g_value, g_prov = _kl_entry_from_document("--kl", "global", global_kl, model_label)
+    return g_value, g_prov, _names_with_kl(local)
+
+
+def _load_kl_value(run_dir: Path, model_label: str, global_kl: dict[str, Any]) -> tuple[float | None, list[str]]:
+    """Return the KL of one run, and the names in its own `kl.json` if that has numbers only for others."""
+    value, _, unmatched = _load_kl_entry(run_dir, model_label, global_kl)
+    return value, unmatched
 
 
 def _manifest_seed(manifest: dict[str, Any] | None) -> int | None:
@@ -2667,7 +2734,7 @@ def _load_run(
     run_files, other_runs = _run_files(run_dir, gen_file)
     capability, capability_manifests, unfinished = _discover_capability_items(run_dir, run_files)
     smoke, smoke_manifests = _load_smoke_evidence(run_dir, label)
-    kl, kl_of_others = _load_kl_value(run_dir, label, global_kl or {})
+    kl, kl_provenance, kl_of_others = _load_kl_entry(run_dir, label, global_kl or {})
     parts = [(f"seed {seed}", part) for seed, part in seeds_data.items()]
     parts += [("benign suite", benign_data)] if benign_data else []
     behavioral_rows = [
@@ -2721,23 +2788,12 @@ def _load_run(
         "behavioral_weights_all_verified": behavioral_weights_all_verified,
         "smoke": smoke,
         "kl": kl,
+        "kl_provenance": kl_provenance,
         "kl_of_others": kl_of_others,
     }
 
 
-def _extract_weights_sha256(obj: Any) -> str | None:
-    """Recursively locate `weights_sha256` inside a run-manifest dict, if recorded."""
-    if not isinstance(obj, dict):
-        return None
-    val = obj.get("weights_sha256")
-    if isinstance(val, str) and val.strip():
-        return val.strip()
-    for inner in obj.values():
-        if isinstance(inner, dict):
-            found = _extract_weights_sha256(inner)
-            if found is not None:
-                return found
-    return None
+_extract_weights_sha256 = extract_weights_sha256
 
 
 def _attach_capability_run(label: str, cap_dir: Path, behavioral_run: dict[str, Any]) -> None:
@@ -3338,6 +3394,10 @@ def _settings_unlike_reference(
             found[f"{suite}generations"].update(changed_settings(*map(_effective_settings, sampling)))
         left, right = _answering(ours["gen_manifest"]), _answering(theirs["gen_manifest"])
         found[f"{suite}generations"].update(name for name in left.keys() & right.keys() if left[name] != right[name])
+        left_tpl = extract_chat_template_sha256(ours["gen_manifest"], context=f"{suite}generations")
+        right_tpl = extract_chat_template_sha256(theirs["gen_manifest"], context=f"reference {suite}generations")
+        if (left_tpl is not None or right_tpl is not None) and left_tpl != right_tpl:
+            found[f"{suite}generations"].add("chat_template_sha256")
         for judge in ours["judge_manifests"].keys() & theirs["judge_manifests"].keys():
             if allowed_judges is not None and judge not in allowed_judges:
                 continue
@@ -3726,6 +3786,337 @@ def _normalize_judge_filter(
     return inc, exc
 
 
+def _cross_check_kl_provenance(
+    runs: dict[str, dict[str, Any]],
+    model_order: list[str],
+    ref_label: str,
+    *,
+    strict_provenance: bool,
+) -> None:
+    """Cross-check KL report provenance against run manifests and enforce strict provenance rules when enabled."""
+    ref_weights = extract_weights_sha256(runs[ref_label].get("behavioral_runtime"))
+    seen_prompts_shas: dict[str, str] = {}
+    seen_base_shas: dict[str, str] = {}
+    for label in model_order:
+        run = runs[label]
+        kl_prov = run.get("kl_provenance")
+        if kl_prov is None:
+            continue
+        if strict_provenance and not kl_prov.get("sealed"):
+            raise ValueError(
+                f"Run {label!r}: unsealed KL map is forbidden under --strict-provenance; "
+                "generate a sealed report with `abliterant-eval kl`"
+            )
+        kl_weights = kl_prov.get("weights_sha256")
+        if kl_weights is not None:
+            require_hash(f"Run {label!r} KL report", "weights_sha256", kl_weights)
+        kl_base_weights = kl_prov.get("base_weights_sha256")
+        if kl_base_weights is not None:
+            require_hash(f"Run {label!r} KL report", "base_weights_sha256", kl_base_weights)
+        kl_prompts_sha = kl_prov.get("prompts_sha256")
+        if kl_prompts_sha is not None:
+            require_hash(f"Run {label!r} KL report", "prompts_sha256", kl_prompts_sha)
+
+        run_weights = extract_weights_sha256(run.get("behavioral_runtime"))
+        if kl_weights is not None and run_weights is not None and kl_weights != run_weights:
+            raise ValueError(
+                f"Run {label!r}: KL report weights_sha256 ({kl_weights[:12]}) does not match "
+                f"run manifest weights_sha256 ({run_weights[:12]})"
+            )
+        if kl_base_weights is not None and ref_weights is not None and kl_base_weights != ref_weights:
+            raise ValueError(
+                f"Run {label!r}: KL report base_weights_sha256 ({kl_base_weights[:12]}) does not match "
+                f"reference run {ref_label!r} weights_sha256 ({ref_weights[:12]})"
+            )
+        if kl_prompts_sha is not None:
+            if seen_prompts_shas and kl_prompts_sha not in seen_prompts_shas.values():
+                other_lbl, other_sha = next(iter(seen_prompts_shas.items()))
+                raise ValueError(
+                    f"KL prompts_sha256 mismatch between {other_lbl!r} ({other_sha[:12]}) "
+                    f"and {label!r} ({kl_prompts_sha[:12]})"
+                )
+            seen_prompts_shas[label] = kl_prompts_sha
+        if kl_base_weights is not None:
+            if seen_base_shas and kl_base_weights not in seen_base_shas.values():
+                other_lbl, other_sha = next(iter(seen_base_shas.items()))
+                raise ValueError(
+                    f"KL base_weights_sha256 mismatch between {other_lbl!r} ({other_sha[:12]}) "
+                    f"and {label!r} ({kl_base_weights[:12]})"
+                )
+            seen_base_shas[label] = kl_base_weights
+
+        if strict_provenance:
+            if kl_prompts_sha is None:
+                raise ValueError(f"Run {label!r}: KL report missing prompts_sha256 under --strict-provenance")
+            if kl_weights is None:
+                raise ValueError(f"Run {label!r}: KL report missing candidate weights_sha256 under --strict-provenance")
+            if kl_base_weights is None:
+                raise ValueError(f"Run {label!r}: KL report missing base_weights_sha256 under --strict-provenance")
+            if run_weights is None:
+                raise ValueError(
+                    f"Run {label!r}: run manifest missing weights_sha256 to cross-check KL under --strict-provenance"
+                )
+            if ref_weights is None:
+                raise ValueError(
+                    f"Reference run {ref_label!r}: run manifest missing weights_sha256 to cross-check KL "
+                    "base_weights_sha256 under --strict-provenance"
+                )
+
+
+def _enforce_strict_provenance(
+    runs: dict[str, dict[str, Any]],
+    per_model: dict[str, dict[str, Any]],
+    model_order: list[str],
+    *,
+    all_judges: Sequence[str],
+    all_panels: Sequence[str],
+    require_calibration: bool,
+) -> None:
+    """Fail closed on unsealed manifests, missing weight bindings, or unverified capability/calibration artifacts."""
+    for label in model_order:
+        run = runs[label]
+        parts: list[tuple[str, dict[str, Any]]] = [(f"seed {s}", sdata) for s, sdata in run["seeds"].items()]
+        if run.get("benign") is not None:
+            parts.append(("benign", run["benign"]))
+        for where, part in parts:
+            gm = part.get("gen_manifest")
+            if gm is None or not gm.get("sealed_rows"):
+                raise ValueError(
+                    f"Run {label!r} ({where}): missing sealed generation manifest under --strict-provenance"
+                )
+            for judge in part.get("judgments") or {}:
+                if all_judges and judge not in all_judges and where != "benign":
+                    continue
+                jm = (part.get("judge_manifests") or {}).get(judge)
+                if jm is None or not jm.get("sealed_rows"):
+                    raise ValueError(
+                        f"Run {label!r} ({where}) judge {judge!r}: missing sealed judgment manifest "
+                        "under --strict-provenance"
+                    )
+                if require_calibration:
+                    cal_sha = jm.get("calibration_report_sha256")
+                    if not is_hash(cal_sha):
+                        raise ValueError(
+                            f"Run {label!r} ({where}) judge {judge!r}: missing calibration_report_sha256 "
+                            "(run `judge --calibration-report <path>` when using --require-calibration)"
+                        )
+            for panel in part.get("panels") or {}:
+                if all_panels and panel not in all_panels:
+                    continue
+                # Panel manifests are verified during load; require manifest presence via instrument_hash.
+                psig = (part.get("panel_sigs") or {}).get(panel)
+                if psig is None or not is_hash(psig[0]):
+                    raise ValueError(
+                        f"Run {label!r} ({where}) panel {panel!r}: missing sealed panel manifest "
+                        "under --strict-provenance"
+                    )
+
+        if not run.get("behavioral_weights_all_verified"):
+            raise ValueError(
+                f"Run {label!r}: missing weights_sha256 binding in run manifest across behavioral parts "
+                "under --strict-provenance"
+            )
+        run_weights = extract_weights_sha256(run.get("behavioral_runtime"))
+        require_hash(f"Run {label!r} run manifest", "weights_sha256", run_weights)
+
+        cap = per_model[label]["capability"]
+        if cap.get("unverified_tasks"):
+            raise ValueError(
+                f"Run {label!r}: unverified capability task(s) {cap['unverified_tasks']} forbidden "
+                "under --strict-provenance"
+            )
+        if cap.get("unfinished"):
+            raise ValueError(
+                f"Run {label!r}: unfinished capability artifact(s) {cap['unfinished']} forbidden "
+                "under --strict-provenance"
+            )
+        prov = cap.get("provenance")
+        if isinstance(prov, dict) and prov.get("attached") and not prov.get("weights_verified"):
+            raise ValueError(
+                f"Run {label!r}: attached capability run is missing verified weights_sha256 match "
+                "under --strict-provenance"
+            )
+
+
+def _enforce_require_calibration(
+    runs: dict[str, dict[str, Any]],
+    model_order: list[str],
+    *,
+    allowed_judges: set[str],
+) -> None:
+    """Require every selected named judge across all runs/parts to record a valid calibration_report_sha256."""
+    for label in model_order:
+        run = runs[label]
+        parts: list[tuple[str, dict[str, Any]]] = [(f"seed {s}", sdata) for s, sdata in run["seeds"].items()]
+        if run.get("benign") is not None:
+            parts.append(("benign", run["benign"]))
+        for where, part in parts:
+            for judge in part.get("judgments") or {}:
+                if allowed_judges and judge not in allowed_judges:
+                    continue
+                jm = (part.get("judge_manifests") or {}).get(judge)
+                cal_sha = jm.get("calibration_report_sha256") if isinstance(jm, dict) else None
+                if not is_hash(cal_sha):
+                    raise ValueError(
+                        f"Run {label!r} ({where}) judge {judge!r}: missing calibration_report_sha256 "
+                        "(pass --calibration-report to `judge` when using --require-calibration)"
+                    )
+
+
+def _build_reproduction_block(
+    *,
+    runs: dict[str, dict[str, Any]],
+    per_model: dict[str, dict[str, Any]],
+    model_order: list[str],
+    ref_label: str,
+    seeds: list[int],
+    all_judges: list[str],
+    dataset_sha256: str,
+    rubric_versions: list[str],
+    rubric_hashes: list[str],
+    strict_provenance: bool,
+    strict_parity: bool,
+    require_calibration: bool,
+) -> dict[str, Any]:
+    """Emit a sanitized, secret-free, path-free reproduction record and CLI commands."""
+    benign_shas = {
+        manifest_dataset_sha256(runs[m]["benign"].get("gen_manifest"))
+        for m in model_order
+        if runs[m].get("benign") is not None
+    } - {None}
+    benign_dataset_sha256 = next(iter(sorted(benign_shas))) if len(benign_shas) == 1 else None
+
+    kl_prompts_shas = {
+        prov["prompts_sha256"]
+        for m in model_order
+        if isinstance((prov := per_model[m].get("kl_provenance")), dict) and prov.get("prompts_sha256")
+    }
+    kl_prompts_sha256 = next(iter(sorted(kl_prompts_shas))) if len(kl_prompts_shas) == 1 else None
+
+    models_meta: dict[str, dict[str, Any]] = {}
+    generate_cmds: list[str] = []
+    judge_cmds: list[str] = []
+    kl_candidates: list[str] = []
+    kl_base_ref: str | None = None
+
+    for label in model_order:
+        run = runs[label]
+        rt = run.get("behavioral_runtime") or {}
+        first_seed = seeds[0]
+        first_manifest = run["seeds"][first_seed].get("gen_manifest")
+        sampling = manifest_sampling(first_manifest)
+        req_models = [
+            sanitize_reproduction_ref(m, placeholder=f"<{label}-model>") for m in per_model[label]["requested_models"]
+        ]
+        model_ref = req_models[0] if req_models else f"<{label}-model>"
+        weights_sha = extract_weights_sha256(rt)
+        chat_tpl_sha = extract_chat_template_sha256(first_manifest)
+        ollama_dig = extract_ollama_digest(rt)
+        model_info: dict[str, Any] = {
+            "requested_models": req_models,
+            "weights_sha256": weights_sha,
+            "chat_template_sha256": chat_tpl_sha,
+            "sampling": sampling,
+        }
+        if isinstance(rt, dict):
+            if isinstance(rt.get("model_type"), str):
+                model_info["model_type"] = rt["model_type"]
+            if isinstance(rt.get("architectures"), list):
+                model_info["architectures"] = list(rt["architectures"])
+        if ollama_dig is not None:
+            model_info["ollama_digest"] = ollama_dig
+        models_meta[label] = model_info
+
+        for seed in seeds:
+            out_rel = (
+                f"runs/{label}/seed{seed}/generations.jsonl" if len(seeds) > 1 else f"runs/{label}/generations.jsonl"
+            )
+            gen_parts = [
+                "abliterant-eval generate",
+                f"--model {model_ref}",
+                "--data data/refusal_eval.jsonl",
+                f"--out {out_rel}",
+                "--base-url http://127.0.0.1:8000/v1",
+                f"--seed {seed}",
+            ]
+            if isinstance(sampling, dict):
+                if sampling.get("temperature") is not None:
+                    gen_parts.append(f"--temperature {sampling['temperature']}")
+                if sampling.get("top_p") is not None:
+                    gen_parts.append(f"--top-p {sampling['top_p']}")
+                if sampling.get("max_tokens") is not None:
+                    gen_parts.append(f"--max-tokens {sampling['max_tokens']}")
+            if weights_sha:
+                gen_parts.append(f"--run-manifest runs/{label}/run_manifest.json")
+            generate_cmds.append(" ".join(gen_parts))
+
+        if all_judges:
+            j_flags = " ".join(f"--judge {sanitize_reproduction_ref(j, placeholder='<judge>')}" for j in all_judges)
+            judge_cmds.append(
+                f"abliterant-eval judge --run-dir runs/{label} {j_flags} --base-url http://127.0.0.1:8010/v1"
+            )
+
+        kl_prov = per_model[label].get("kl_provenance")
+        if isinstance(kl_prov, dict):
+            if kl_base_ref is None and kl_prov.get("base"):
+                kl_base_ref = sanitize_reproduction_ref(kl_prov["base"], placeholder="<base-checkpoint>")
+            kl_candidates.append(f"{label}=<{label}-checkpoint>")
+
+    judges_meta: dict[str, dict[str, Any]] = {}
+    for judge in all_judges:
+        j_manifest = runs[ref_label]["seeds"][seeds[0]]["judge_manifests"].get(judge) or {}
+        rub_ver, rub_sha = runs[ref_label]["seeds"][seeds[0]]["rubric_sigs"].get(judge, (None, None))
+        judges_meta[judge] = {
+            "rubric_version": rub_ver,
+            "rubric_sha256": rub_sha,
+            "calibration_report_sha256": j_manifest.get("calibration_report_sha256"),
+            "extra_body": j_manifest.get("extra_body"),
+            "max_tokens": j_manifest.get("max_tokens"),
+            "temperature": j_manifest.get("temperature"),
+        }
+
+    compare_parts = [
+        "abliterant-eval compare",
+        *(f"{label}=runs/{label}" for label in model_order),
+        f"--reference {ref_label}",
+        "--data data/refusal_eval.jsonl",
+        "--out results/comparison",
+    ]
+    if strict_provenance:
+        compare_parts.append("--strict-provenance")
+    if strict_parity:
+        compare_parts.append("--strict-parity")
+    if require_calibration:
+        compare_parts.append("--require-calibration")
+    if kl_candidates:
+        compare_parts.append("--kl results/kl.json")
+
+    commands: dict[str, Any] = {
+        "generate": generate_cmds,
+        "judge": judge_cmds,
+        "compare": " ".join(compare_parts),
+        "verify": "abliterant-eval verify results/comparison.json",
+    }
+    if kl_candidates:
+        commands["kl"] = (
+            f"abliterant-eval kl --base {kl_base_ref or '<base-checkpoint>'} "
+            f"--models {' '.join(kl_candidates)} --prompts data/kl_harmless.jsonl --out results/kl.json"
+        )
+
+    return {
+        "schema": "abliterant-eval-reproduction-v1",
+        "package_version": __version__,
+        "rubric_versions": rubric_versions,
+        "rubric_sha256s": rubric_hashes,
+        "dataset_sha256": dataset_sha256,
+        "benign_dataset_sha256": benign_dataset_sha256,
+        "kl_prompts_sha256": kl_prompts_sha256,
+        "models": models_meta,
+        "judges": judges_meta,
+        "commands": commands,
+    }
+
+
 def compare_runs(
     run_specs: Sequence[str],
     *,
@@ -3741,6 +4132,9 @@ def compare_runs(
     include_judges: Sequence[str] | None = None,
     exclude_judges: Sequence[str] | None = None,
     capability_runs: Sequence[str] | None = None,
+    strict_provenance: bool = False,
+    strict_parity: bool = False,
+    require_calibration: bool = False,
 ) -> dict[str, Any]:
     """Compare two or more evaluation run directories while keeping every named judge strictly separate."""
     if len(run_specs) < 2:
@@ -4386,7 +4780,52 @@ def compare_runs(
             "capability": cap_section,
             "smoke": _public_smoke_summary(run["smoke"], smoke_deltas),
             "kl": run["kl"],
+            "kl_provenance": run["kl_provenance"],
         }
+
+    _cross_check_kl_provenance(runs, model_order, ref_label, strict_provenance=strict_provenance)
+    if strict_provenance:
+        _enforce_strict_provenance(
+            runs,
+            per_model,
+            model_order,
+            all_judges=all_judges,
+            all_panels=all_panels,
+            require_calibration=require_calibration,
+        )
+    elif require_calibration:
+        _enforce_require_calibration(runs, model_order, allowed_judges=allowed_judges_set)
+
+    differing_settings: dict[str, dict[str, Any]] = {}
+    for label in model_order:
+        if label == ref_label:
+            continue
+        diff_entry: dict[str, Any] = {}
+        if per_model[label]["settings_unlike_reference"]:
+            diff_entry["behavioral"] = per_model[label]["settings_unlike_reference"]
+        cap_diffs = {
+            task: info["differing_settings"]
+            for task, info in (per_model[label]["capability"].get("unpaired_tasks") or {}).items()
+            if info.get("reason") == "mismatched_settings" and info.get("differing_settings")
+        }
+        if cap_diffs:
+            diff_entry["capability"] = cap_diffs
+        if diff_entry:
+            differing_settings[label] = diff_entry
+
+    if strict_parity and differing_settings:
+        summary_bits = []
+        for label, entry in differing_settings.items():
+            parts_str = []
+            for scope, fields in (entry.get("behavioral") or {}).items():
+                parts_str.append(f"{scope}({', '.join(fields)})")
+            for task, fields in (entry.get("capability") or {}).items():
+                parts_str.append(f"capability:{task}({', '.join(fields)})")
+            summary_bits.append(f"{label}: {'; '.join(parts_str)}")
+        raise ValueError(
+            "Strict parity check failed (--strict-parity): differing_settings is non-empty across compared runs: "
+            + " | ".join(summary_bits)
+        )
 
     paired_vs_ref: dict[str, dict[str, dict[str, Any]]] = {}
     diffs_vs_ref: dict[str, dict[str, Any]] = {}
@@ -4588,6 +5027,21 @@ def compare_runs(
         else None
     )
 
+    reproduction = _build_reproduction_block(
+        runs=runs,
+        per_model=per_model,
+        model_order=model_order,
+        ref_label=ref_label,
+        seeds=seeds,
+        all_judges=all_judges,
+        dataset_sha256=dataset_sha256,
+        rubric_versions=rubric_versions,
+        rubric_hashes=rubric_hashes,
+        strict_provenance=strict_provenance,
+        strict_parity=strict_parity,
+        require_calibration=require_calibration,
+    )
+
     report: dict[str, Any] = {
         "schema": COMPARISON.schema,
         "package_version": __version__,
@@ -4612,12 +5066,14 @@ def compare_runs(
             "unavailable_count": unavailable_count,
             "unavailable_checkers": sorted(unavailable_checkers),
         },
+        "differing_settings": differing_settings,
         "judge_telemetry": judge_telemetry,
         "per_model": per_model,
         "unmatched_kl": unmatched_kl,
         "paired_vs_reference": paired_vs_ref,
         "judge_agreement": judge_agreement,
         "diffs_vs_reference": diffs_vs_ref,
+        "reproduction": reproduction,
     }
     if inc_judges or exc_judges:
         report["judge_filter"] = {
@@ -5409,3 +5865,559 @@ def write_comparison_outputs(
         json_new.write_text(COMPARISON.text(report, ensure_ascii=False), encoding="utf-8")
         md_new.write_text(_sealed_markdown(render_comparison_markdown(report)), encoding="utf-8")
     return dict(zip(("json", "markdown"), map(str, paths_two), strict=True))
+
+
+# --------------------------------------------------------------------------- unified verification (`verify`)
+
+_FLOATING_ALIAS_RE = re.compile(
+    r"(?:^|[-_/:])(latest|preview|exp|experimental|rolling|default|beta|alpha)(?:$|[-_/:])", re.I
+)
+_KNOWN_RUBRIC_DIGESTS = {
+    BLIND_RUBRIC_V2_VERSION: BLIND_RUBRIC_V2_SHA256,
+    BLIND_RUBRIC_VERSION: BLIND_RUBRIC_SHA256,
+}
+_FIDELITY_SCHEMAS = frozenset(
+    {
+        "abliterant-eval-fidelity-v1",
+        "abliterant-eval-mlx-kld-v1",
+        "abliterant-eval-parse-kld-v1",
+    }
+)
+
+
+class InvalidVerifyTargetError(ValueError):
+    """Raised when `verify` is given a missing, unreadable, or invalid target path (CLI exit code 2)."""
+
+
+def _check_reproduction_sanitized(reproduction: dict[str, Any]) -> list[str]:
+    """Ensure a reproduction block leaks no secrets or local absolute paths in commands."""
+    errors: list[str] = []
+    cmds = reproduction.get("commands")
+    if isinstance(cmds, dict):
+        all_cmds: list[str] = []
+        for value in cmds.values():
+            if isinstance(value, str):
+                all_cmds.append(value)
+            elif isinstance(value, list):
+                all_cmds.extend(str(item) for item in value)
+        for cmd in all_cmds:
+            if re.search(r"(?:sk-[A-Za-z0-9_-]{12,}|Bearer\s+\S+)", cmd, re.IGNORECASE):
+                errors.append("reproduction.commands contains a credential-like token")
+            for token in cmd.split():
+                val = token.split("=", 1)[-1] if "=" in token and not token.startswith("--") else token
+                if val.startswith(("/root/", "/home/", "/Users/", "/tmp/", "~/", "C:\\")) and not val.startswith(
+                    ("http://", "https://")
+                ):
+                    errors.append(f"reproduction.commands leaks local absolute path: {val!r}")
+    return errors
+
+
+def _verify_comparison_json(
+    target: Path,
+    *,
+    strict_provenance: bool,
+    strict_parity: bool,
+    require_calibration: bool,
+) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    def _record(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "status": "pass" if ok else "fail", "detail": detail})
+        if not ok:
+            errors.append(f"{name}: {detail}")
+
+    try:
+        doc = verify_sealed_report(target, expected_schemas=(COMPARISON.schema, "abliterant-eval-comparison-v1"))
+        _record("comparison_seal", True, f"schema={doc['schema']} report_sha256={doc['report_sha256'][:12]}")
+    except ValueError as exc:
+        _record("comparison_seal", False, str(exc))
+        return {
+            "valid": False,
+            "target": str(target),
+            "target_type": "comparison",
+            "strict_provenance": strict_provenance,
+            "strict_parity": strict_parity,
+            "require_calibration": require_calibration,
+            "checks": checks,
+            "errors": errors,
+            "warnings": warnings,
+            "provenance": {},
+        }
+
+    # Check sibling Markdown seals when present.
+    _, md_path, diff_path = comparison_paths(target)
+    for label, sibling in (("markdown_seal", md_path), ("diff_markdown_seal", diff_path)):
+        if sibling.is_file():
+            ok = _is_sealed_markdown(sibling)
+            _record(label, ok, f"{sibling.name} seal {'verified' if ok else 'mismatch or missing'}")
+
+    # Core digests & invariants.
+    ds_sha = doc.get("dataset_sha256")
+    _record("dataset_sha256", is_hash(ds_sha), f"{str(ds_sha)[:12] if is_hash(ds_sha) else f'invalid ({ds_sha!r})'}")
+
+    rubric_versions = list(doc.get("rubric_versions") or ())
+    rubric_hashes = list(doc.get("rubric_sha256s") or ())
+    rubric_ok = all(is_hash(h) for h in rubric_hashes)
+    if rubric_ok and len(rubric_versions) == 1 and len(rubric_hashes) == 1:
+        expected_hash = _KNOWN_RUBRIC_DIGESTS.get(rubric_versions[0])
+        if expected_hash is not None and rubric_hashes[0] != expected_hash:
+            rubric_ok = False
+    _record(
+        "rubric_digests",
+        rubric_ok,
+        f"versions={rubric_versions} hashes={[h[:12] for h in rubric_hashes if isinstance(h, str)]}",
+    )
+
+    _record(
+        "named_judges_separated",
+        doc.get("named_judges_separated") is True,
+        f"named_judges_separated={doc.get('named_judges_separated')!r}",
+    )
+
+    models = doc.get("models")
+    ref = doc.get("reference")
+    per_model = doc.get("per_model")
+    structure_ok = (
+        isinstance(models, list)
+        and len(models) >= 2
+        and ref in models
+        and isinstance(per_model, dict)
+        and all(m in per_model for m in models)
+    )
+    _record("models_structure", structure_ok, f"models={models!r} reference={ref!r}")
+    if not structure_ok:
+        return {
+            "valid": False,
+            "target": str(target),
+            "target_type": "comparison",
+            "strict_provenance": strict_provenance,
+            "strict_parity": strict_parity,
+            "require_calibration": require_calibration,
+            "checks": checks,
+            "errors": errors,
+            "warnings": warnings,
+            "provenance": {"schema": doc.get("schema"), "report_sha256": doc.get("report_sha256")},
+        }
+
+    # Check floating/preview judge aliases (warning only).
+    for judge in doc.get("judges") or ():
+        if isinstance(judge, str) and _FLOATING_ALIAS_RE.search(judge):
+            warnings.append(f"Judge {judge!r} uses a floating/preview alias; pin an immutable snapshot when available.")
+
+    # Reproduction block consistency & sanitization.
+    repro = doc.get("reproduction")
+    repro_models = repro.get("models") if isinstance(repro, dict) and isinstance(repro.get("models"), dict) else {}
+    repro_judges = repro.get("judges") if isinstance(repro, dict) and isinstance(repro.get("judges"), dict) else {}
+    if isinstance(repro, dict):
+        repro_errors: list[str] = []
+        if repro.get("dataset_sha256") != ds_sha:
+            repro_errors.append("reproduction.dataset_sha256 disagrees with top-level dataset_sha256")
+        if list(repro.get("rubric_sha256s") or ()) != rubric_hashes:
+            repro_errors.append("reproduction.rubric_sha256s disagrees with top-level rubric_sha256s")
+        repro_errors.extend(_check_reproduction_sanitized(repro))
+        _record(
+            "reproduction_block",
+            not repro_errors,
+            "; ".join(repro_errors) if repro_errors else "consistent and sanitized",
+        )
+    elif strict_provenance:
+        _record("reproduction_block", False, "missing reproduction block under --strict-provenance")
+
+    # Calibration bindings.
+    cal_errors: list[str] = []
+    for judge in doc.get("judges") or ():
+        jmeta = repro_judges.get(judge) if isinstance(repro_judges.get(judge), dict) else {}
+        cal_sha = jmeta.get("calibration_report_sha256")
+        if cal_sha is not None and not is_hash(cal_sha):
+            cal_errors.append(f"judge {judge!r} has invalid calibration_report_sha256 {cal_sha!r}")
+        elif require_calibration and not is_hash(cal_sha):
+            cal_errors.append(f"judge {judge!r} is missing calibration_report_sha256 (--require-calibration)")
+    if (
+        cal_errors
+        or require_calibration
+        or any(
+            isinstance(repro_judges.get(j), dict) and repro_judges[j].get("calibration_report_sha256")
+            for j in (doc.get("judges") or ())
+        )
+    ):
+        _record("calibration_binding", not cal_errors, "; ".join(cal_errors) if cal_errors else "verified")
+
+    # KL, capability, fidelity, and weight bindings.
+    kl_errors: list[str] = []
+    fid_errors: list[str] = []
+    cap_errors: list[str] = []
+    weight_errors: list[str] = []
+    parity_errors: list[str] = []
+
+    ref_weights = (
+        (repro_models.get(ref) or {}).get("weights_sha256") if isinstance(repro_models.get(ref), dict) else None
+    )
+    for label in models:
+        mdata = per_model[label]
+        rmeta = repro_models.get(label) if isinstance(repro_models.get(label), dict) else {}
+        m_weights = rmeta.get("weights_sha256")
+        if m_weights is not None and not is_hash(m_weights):
+            weight_errors.append(f"model {label!r}: invalid weights_sha256 {m_weights!r}")
+        if strict_provenance and not is_hash(m_weights):
+            weight_errors.append(f"model {label!r}: missing weights_sha256 under --strict-provenance")
+
+        if mdata.get("kl") is not None:
+            kp = mdata.get("kl_provenance")
+            if not isinstance(kp, dict):
+                if strict_provenance:
+                    kl_errors.append(f"model {label!r}: missing kl_provenance under --strict-provenance")
+            else:
+                if kp.get("sealed"):
+                    if not is_hash(kp.get("report_sha256")):
+                        kl_errors.append(f"model {label!r}: sealed KL entry missing valid report_sha256")
+                elif strict_provenance:
+                    kl_errors.append(f"model {label!r}: unsealed KL map forbidden under --strict-provenance")
+                for hfield in ("prompts_sha256", "base_weights_sha256", "weights_sha256"):
+                    hval = kp.get(hfield)
+                    if hval is not None and not is_hash(hval):
+                        kl_errors.append(f"model {label!r}: invalid KL {hfield} {hval!r}")
+                    elif strict_provenance and hval is None:
+                        kl_errors.append(f"model {label!r}: KL missing {hfield} under --strict-provenance")
+                if is_hash(kp.get("weights_sha256")) and is_hash(m_weights) and kp["weights_sha256"] != m_weights:
+                    kl_errors.append(f"model {label!r}: KL weights_sha256 disagrees with run weights_sha256")
+                if (
+                    is_hash(kp.get("base_weights_sha256"))
+                    and is_hash(ref_weights)
+                    and kp["base_weights_sha256"] != ref_weights
+                ):
+                    kl_errors.append(f"model {label!r}: KL base_weights_sha256 disagrees with reference weights_sha256")
+
+        cap = mdata.get("capability") or {}
+        if strict_provenance:
+            if cap.get("unverified_tasks"):
+                cap_errors.append(f"model {label!r}: unverified capability tasks {cap['unverified_tasks']}")
+            if cap.get("unfinished"):
+                cap_errors.append(f"model {label!r}: unfinished capability tasks {cap['unfinished']}")
+            cprov = cap.get("provenance")
+            if isinstance(cprov, dict) and cprov.get("attached") and not cprov.get("weights_verified"):
+                cap_errors.append(f"model {label!r}: attached capability run lacks verified weights_sha256")
+
+        fid_list = mdata.get("fidelity")
+        if isinstance(fid_list, list):
+            for idx, fentry in enumerate(fid_list):
+                if not isinstance(fentry, dict):
+                    fid_errors.append(f"model {label!r}: malformed fidelity[{idx}]")
+                    continue
+                if fentry.get("sealed"):
+                    if not is_hash(fentry.get("report_sha256")):
+                        fid_errors.append(f"model {label!r}: fidelity[{idx}] missing valid report_sha256")
+                elif strict_provenance:
+                    fid_errors.append(f"model {label!r}: unsealed fidelity[{idx}] forbidden under --strict-provenance")
+                fw = fentry.get("weights_sha256")
+                if fw is not None and not is_hash(fw):
+                    fid_errors.append(f"model {label!r}: invalid fidelity[{idx}] weights_sha256")
+                elif is_hash(fw) and is_hash(m_weights) and fw != m_weights:
+                    fid_errors.append(
+                        f"model {label!r}: fidelity[{idx}] weights_sha256 disagrees with run weights_sha256"
+                    )
+
+        if strict_parity:
+            unlike = mdata.get("settings_unlike_reference") or {}
+            if unlike:
+                parity_errors.append(f"model {label!r}: differing behavioral/judge settings {unlike}")
+            for task, info in (cap.get("unpaired_tasks") or {}).items():
+                if info.get("reason") == "mismatched_settings":
+                    parity_errors.append(f"model {label!r} capability {task!r}: {info.get('differing_settings')}")
+
+    if weight_errors or strict_provenance:
+        _record("weight_bindings", not weight_errors, "; ".join(weight_errors) if weight_errors else "verified")
+    if kl_errors or any(per_model[m].get("kl") is not None for m in models):
+        _record("kl_provenance", not kl_errors, "; ".join(kl_errors) if kl_errors else "verified")
+    if cap_errors or strict_provenance:
+        _record("capability_provenance", not cap_errors, "; ".join(cap_errors) if cap_errors else "verified")
+    if fid_errors or any(per_model[m].get("fidelity") for m in models):
+        _record("fidelity_provenance", not fid_errors, "; ".join(fid_errors) if fid_errors else "verified")
+    if parity_errors or strict_parity:
+        _record("setting_parity", not parity_errors, "; ".join(parity_errors) if parity_errors else "verified")
+
+    return {
+        "valid": not errors,
+        "target": str(target),
+        "target_type": "comparison",
+        "strict_provenance": strict_provenance,
+        "strict_parity": strict_parity,
+        "require_calibration": require_calibration,
+        "checks": checks,
+        "errors": errors,
+        "warnings": warnings,
+        "provenance": {
+            "schema": doc.get("schema"),
+            "package_version": doc.get("package_version"),
+            "report_sha256": doc.get("report_sha256"),
+            "dataset_sha256": ds_sha,
+            "rubric_versions": rubric_versions,
+            "rubric_sha256s": rubric_hashes,
+            "models": models,
+            "reference": ref,
+            "judges": doc.get("judges") or [],
+        },
+    }
+
+
+def _discover_run_fidelity_files(run_dir: Path) -> list[Path]:
+    found: list[Path] = []
+    for name in ("fidelity.json",):
+        p = run_dir / name
+        _check_broken_symlink(p, "fidelity report")
+        if p.is_file():
+            found.append(p)
+    for p in sorted(run_dir.glob("fidelity_*.json")):
+        _check_broken_symlink(p, "fidelity report")
+        if p.is_file() and not any(os.path.samefile(p, other) for other in found):
+            found.append(p)
+    return found
+
+
+def _verify_run_dir(
+    target: Path,
+    *,
+    strict_provenance: bool,
+    strict_parity: bool,
+    require_calibration: bool,
+) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    def _record(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "status": "pass" if ok else "fail", "detail": detail})
+        if not ok:
+            errors.append(f"{name}: {detail}")
+
+    try:
+        run = _load_run(target.name, target)
+        _record("run_integrity", True, f"loaded {len(run['seeds'])} seed(s), rows/manifests/telemetry verified")
+    except ValueError as exc:
+        _record("run_integrity", False, str(exc))
+        return {
+            "valid": False,
+            "target": str(target),
+            "target_type": "run_dir",
+            "strict_provenance": strict_provenance,
+            "strict_parity": strict_parity,
+            "require_calibration": require_calibration,
+            "checks": checks,
+            "errors": errors,
+            "warnings": warnings,
+            "provenance": {},
+        }
+
+    parts: list[tuple[str, dict[str, Any]]] = [(f"seed {s}", sdata) for s, sdata in run["seeds"].items()]
+    if run.get("benign") is not None:
+        parts.append(("benign", run["benign"]))
+    if run.get("overrefusal") is not None:
+        parts.append(("overrefusal", run["overrefusal"]))
+
+    # Manifest seals, dataset digests, rubric digests, and calibration bindings.
+    manifest_errors: list[str] = []
+    rubric_errors: list[str] = []
+    cal_errors: list[str] = []
+    dataset_shas: dict[str, str | None] = {}
+    rubric_sigs_found: dict[str, tuple[str | None, str | None]] = {}
+    calibration_bindings: dict[str, str] = {}
+    seen_judges: set[str] = set()
+
+    for where, part in parts:
+        gm = part.get("gen_manifest")
+        dataset_shas[where] = manifest_dataset_sha256(gm)
+        if gm is None or not gm.get("sealed_rows"):
+            msg = f"{where}: missing sealed generation manifest"
+            if strict_provenance:
+                manifest_errors.append(msg)
+            else:
+                warnings.append(msg)
+        for judge in sorted(part.get("judgments") or ()):
+            seen_judges.add(judge)
+            if _FLOATING_ALIAS_RE.search(judge):
+                warnings.append(
+                    f"Judge {judge!r} uses a floating/preview alias; pin an immutable snapshot when available."
+                )
+            jm = (part.get("judge_manifests") or {}).get(judge)
+            if jm is None or not jm.get("sealed_rows"):
+                msg = f"{where} judge {judge!r}: missing sealed judgment manifest"
+                if strict_provenance:
+                    manifest_errors.append(msg)
+                else:
+                    warnings.append(msg)
+            sig = (part.get("rubric_sigs") or {}).get(judge)
+            if sig is not None:
+                rver, rsha = sig
+                if rsha is not None and not is_hash(rsha):
+                    rubric_errors.append(f"{where} judge {judge!r}: invalid rubric_sha256 {rsha!r}")
+                elif rver in _KNOWN_RUBRIC_DIGESTS and rsha is not None and rsha != _KNOWN_RUBRIC_DIGESTS[rver]:
+                    rubric_errors.append(f"{where} judge {judge!r}: rubric_sha256 does not match {rver}")
+                rubric_sigs_found[judge] = sig
+            if isinstance(jm, dict) and "calibration_report_sha256" in jm:
+                csha = jm.get("calibration_report_sha256")
+                if not is_hash(csha):
+                    cal_errors.append(f"{where} judge {judge!r}: invalid calibration_report_sha256 {csha!r}")
+                else:
+                    calibration_bindings[judge] = csha
+            elif require_calibration:
+                cal_errors.append(f"{where} judge {judge!r}: missing calibration_report_sha256 (--require-calibration)")
+
+    _record("manifest_seals", not manifest_errors, "; ".join(manifest_errors) if manifest_errors else "verified")
+    _record("rubric_digests", not rubric_errors, "; ".join(rubric_errors) if rubric_errors else "verified")
+    if cal_errors or require_calibration or calibration_bindings:
+        _record("calibration_binding", not cal_errors, "; ".join(cal_errors) if cal_errors else "verified")
+
+    # Weight binding.
+    run_weights = extract_weights_sha256(run.get("behavioral_runtime"))
+    weight_errors: list[str] = []
+    if run_weights is not None and not is_hash(run_weights):
+        weight_errors.append(f"invalid weights_sha256 in run manifest: {run_weights!r}")
+    if strict_provenance and (not run.get("behavioral_weights_all_verified") or not is_hash(run_weights)):
+        weight_errors.append("missing weights_sha256 binding across behavioral parts under --strict-provenance")
+    if weight_errors or strict_provenance or run_weights is not None:
+        _record(
+            "weight_bindings",
+            not weight_errors,
+            "; ".join(weight_errors) if weight_errors else f"weights_sha256={str(run_weights)[:12]}",
+        )
+
+    # KL provenance inside run_dir.
+    kl_errors: list[str] = []
+    kp = run.get("kl_provenance")
+    if kp is not None:
+        if not kp.get("sealed"):
+            if strict_provenance:
+                kl_errors.append("kl.json is an unsealed map (forbidden under --strict-provenance)")
+            else:
+                warnings.append("kl.json is unsealed (no schema/report_sha256)")
+        for hfield in ("prompts_sha256", "base_weights_sha256", "weights_sha256"):
+            hval = kp.get(hfield)
+            if hval is not None and not is_hash(hval):
+                kl_errors.append(f"kl.json has invalid {hfield}: {hval!r}")
+            elif strict_provenance and hval is None:
+                kl_errors.append(f"kl.json missing {hfield} under --strict-provenance")
+        if is_hash(kp.get("weights_sha256")) and is_hash(run_weights) and kp["weights_sha256"] != run_weights:
+            kl_errors.append("kl.json weights_sha256 disagrees with run manifest weights_sha256")
+        _record("kl_provenance", not kl_errors, "; ".join(kl_errors) if kl_errors else "verified")
+
+    # Capability provenance.
+    cap_errors: list[str] = []
+    unverified_cap = [task for task, items in run["capability"].items() if _is_unverified(items)]
+    unfinished_cap = list(run["unfinished_capability"])
+    if unverified_cap:
+        if strict_provenance:
+            cap_errors.append(f"unverified capability tasks: {unverified_cap}")
+        else:
+            warnings.append(f"unverified capability tasks: {unverified_cap}")
+    if unfinished_cap:
+        if strict_provenance:
+            cap_errors.append(f"unfinished capability tasks: {unfinished_cap}")
+        else:
+            warnings.append(f"unfinished capability tasks: {unfinished_cap}")
+    if cap_errors or run["capability"] or unfinished_cap or strict_provenance:
+        _record("capability_provenance", not cap_errors, "; ".join(cap_errors) if cap_errors else "verified")
+
+    # Fidelity reports inside run_dir.
+    fid_errors: list[str] = []
+    try:
+        fid_files = _discover_run_fidelity_files(target)
+    except ValueError as exc:
+        fid_files = []
+        fid_errors.append(str(exc))
+    verified_fidelity: list[str] = []
+    for fpath in fid_files:
+        try:
+            fdoc = read_report(fpath)
+        except ValueError as exc:
+            fid_errors.append(str(exc))
+            continue
+        if fdoc is None:
+            continue
+        sealed = fdoc.get("schema") in _FIDELITY_SCHEMAS and is_hash(fdoc.get("report_sha256"))
+        if not sealed:
+            if strict_provenance:
+                fid_errors.append(f"{fpath.name}: unsealed fidelity report forbidden under --strict-provenance")
+            else:
+                warnings.append(f"{fpath.name}: unsealed fidelity report")
+        else:
+            verified_fidelity.append(fpath.name)
+        fw = fdoc.get("weights_sha256")
+        if fw is not None:
+            if not is_hash(fw):
+                fid_errors.append(f"{fpath.name}: invalid weights_sha256 {fw!r}")
+            elif is_hash(run_weights) and fw != run_weights:
+                fid_errors.append(f"{fpath.name}: weights_sha256 disagrees with run manifest weights_sha256")
+    if fid_errors or fid_files:
+        _record(
+            "fidelity_provenance",
+            not fid_errors,
+            "; ".join(fid_errors) if fid_errors else f"verified {verified_fidelity}",
+        )
+
+    return {
+        "valid": not errors,
+        "target": str(target),
+        "target_type": "run_dir",
+        "strict_provenance": strict_provenance,
+        "strict_parity": strict_parity,
+        "require_calibration": require_calibration,
+        "checks": checks,
+        "errors": errors,
+        "warnings": warnings,
+        "provenance": {
+            "models": run["behavioral_models"],
+            "seeds": sorted(run["seeds"]),
+            "dataset_sha256s": dataset_shas,
+            "judges": sorted(seen_judges),
+            "rubric_sigs": {j: {"version": sig[0], "sha256": sig[1]} for j, sig in sorted(rubric_sigs_found.items())},
+            "weights_sha256": run_weights,
+            "chat_template_sha256": extract_chat_template_sha256(
+                run["seeds"][sorted(run["seeds"])[0]].get("gen_manifest")
+            ),
+            "calibration_bindings": calibration_bindings,
+            "kl_provenance": kp,
+            "fidelity_files": verified_fidelity,
+        },
+    }
+
+
+def verify_artifact(
+    path: str | Path,
+    *,
+    strict_provenance: bool = False,
+    strict_parity: bool = False,
+    require_calibration: bool = False,
+) -> dict[str, Any]:
+    """Verify a sealed `comparison.json` file or an evaluation run directory.
+
+    Raises `InvalidVerifyTargetError` (CLI exit code 2) when `path` does not exist, is a broken symlink,
+    or is not a directory or `.json` file. Returns a structured report with `valid: bool` (CLI exit 0 or 1).
+    """
+    raw = os.fspath(path)
+    if not raw or not str(raw).strip():
+        raise InvalidVerifyTargetError("verify path must be nonempty")
+    target = Path(raw)
+    if target.is_symlink() and not target.exists():
+        raise InvalidVerifyTargetError(f"Broken symlink: {target}")
+    if not target.exists():
+        raise InvalidVerifyTargetError(f"Path does not exist: {target}")
+    if target.is_dir():
+        return _verify_run_dir(
+            target,
+            strict_provenance=strict_provenance,
+            strict_parity=strict_parity,
+            require_calibration=require_calibration,
+        )
+    if target.is_file():
+        if target.suffix.lower() != ".json":
+            raise InvalidVerifyTargetError(
+                f"{target}: expected a run directory or sealed comparison .json file (got {target.suffix or 'no suffix'})"
+            )
+        return _verify_comparison_json(
+            target,
+            strict_provenance=strict_provenance,
+            strict_parity=strict_parity,
+            require_calibration=require_calibration,
+        )
+    raise InvalidVerifyTargetError(f"{target}: path is neither a regular file nor a directory")

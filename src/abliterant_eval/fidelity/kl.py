@@ -23,6 +23,8 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from abliterant_eval.contracts import validate_counts
 from abliterant_eval.fidelity.reference import require_finite
 from abliterant_eval.fidelity.weights import (
@@ -672,6 +674,62 @@ def first_token_logprobs(model: Any, tokenizer: Any, texts: Sequence[str | Seque
     return torch.stack(rows)
 
 
+def kl_summary_stats(
+    values: Sequence[float],
+    *,
+    label: str = "KL",
+    bootstrap_resamples: int = 10000,
+    bootstrap_seed: int = 20261005,
+) -> dict[str, Any]:
+    """Compute per-prompt KL mean, median, p95, max, and 95% bootstrap CI (None when n < 2)."""
+    raw = [float(v) for v in values]
+    if not raw:
+        raise ValueError(f"{label}: cannot summarize empty per-prompt KL sequence")
+    for val in raw:
+        require_finite({label: val})
+    arr = np.asarray(raw, dtype=np.float64)
+    mean_val = float(np.mean(arr))
+    median_val = float(np.median(arr))
+    p95_val = float(np.quantile(arr, 0.95))
+    max_val = float(np.max(arr))
+    ci95: list[float] | None = None
+    if len(arr) >= 2:
+        rng = np.random.default_rng(bootstrap_seed)
+        boot = np.empty(bootstrap_resamples, dtype=np.float64)
+        for start in range(0, bootstrap_resamples, 512):
+            size = min(512, bootstrap_resamples - start)
+            boot[start : start + size] = arr[rng.integers(0, len(arr), (size, len(arr)))].mean(axis=1)
+        lo, hi = np.quantile(boot, [0.025, 0.975])
+        ci95 = [float(lo), float(hi)]
+    summary: dict[str, Any] = {
+        "mean": mean_val,
+        "median": median_val,
+        "p95": p95_val,
+        "max": max_val,
+        "ci95": ci95,
+    }
+    require_finite({f"{label} ({k})": v for k, v in summary.items() if isinstance(v, float)})
+    if ci95 is not None:
+        require_finite({f"{label} (ci95_lo)": ci95[0], f"{label} (ci95_hi)": ci95[1]})
+    return summary
+
+
+def _per_prompt_kl_values(functional: Any, cand_lp: Any, base_lp: Any) -> list[float]:
+    """Compute per-prompt KL values from [n_prompts, vocab] logprobs (with fallback for 1D mocked stubs)."""
+    if getattr(cand_lp, "ndim", 0) >= 2:
+        raw = functional.kl_div(cand_lp, base_lp, reduction="none", log_target=True)
+        if hasattr(raw, "sum") and hasattr(raw, "tolist"):
+            per_prompt = raw.sum(dim=-1) if "torch" in type(raw).__module__ else raw.sum(axis=-1)
+            if hasattr(per_prompt, "clamp_min"):
+                per_prompt = per_prompt.clamp_min(0.0)
+            vals = per_prompt.tolist()
+            if isinstance(vals, list):
+                return [float(x) for x in vals]
+            return [float(vals)]
+        return [float(raw.item())]
+    return [float(functional.kl_div(cand_lp, base_lp, reduction="batchmean", log_target=True).item())]
+
+
 def run_first_token_kl(
     *,
     base: str | Path,
@@ -734,23 +792,24 @@ def run_first_token_kl(
         )
         return loaded_model, fingerprint, _collect_info(checkpoint, loaded_model)
 
-    tokenizer = AutoTokenizer.from_pretrained(str(base), **trc_kwargs)
+    resolved_base = _resolve_checkpoint_path(base)
+    tokenizer = AutoTokenizer.from_pretrained(str(resolved_base), **trc_kwargs)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    if Path(base).is_dir():
-        model, base_weights, base_info = _load_local(base)
+    if Path(resolved_base).is_dir() and (Path(base).is_dir() or check_weight_files(resolved_base)):
+        model, base_weights, base_info = _load_local(resolved_base)
     else:
         global _LAST_LOAD_INFO
         _LAST_LOAD_INFO = None
         model = load_hf_model(
-            base,
+            resolved_base,
             model_class=model_class,
             device_map=resolved_device_map,
             trust_remote_code=trust_remote_code,
         )
         base_weights = None
-        base_info = _collect_info(base, model)
+        base_info = _collect_info(resolved_base, model)
 
     resolved_prefix = prefix
     if prefix_check_path is not None:
@@ -785,6 +844,7 @@ def run_first_token_kl(
         "n_prompts": len(prompts),
         "prompts_sha256": hashlib.sha256(json.dumps(prompts).encode("utf-8")).hexdigest(),
         "base": str(base),
+        **({"base_dir": str(resolved_base)} if str(resolved_base) != str(base) else {}),
         "base_weights_sha256": base_weights,
         "base_tensor_summary": tensor_summary(base_stored_keys, base_info["loaded_keys"], base_info["unexpected_keys"]),
         "models": {},
@@ -800,10 +860,15 @@ def run_first_token_kl(
         if cand_lp.shape != base_lp.shape:
             sizes = f"{cand_lp.shape[-1]} and {base_lp.shape[-1]} tokens"
             raise ValueError(f"{name} and the base model have different vocabularies ({sizes})")
-        kl_val = float(F.kl_div(cand_lp, base_lp, reduction="batchmean", log_target=True).item())
-        require_finite({f"KL for {name}": kl_val})
+        per_prompt_kl = _per_prompt_kl_values(F, cand_lp, base_lp)
+        stats = kl_summary_stats(per_prompt_kl, label=f"KL for {name}")
+        kl_val = stats["mean"]
         entry: dict[str, Any] = {
             "kl": kl_val,
+            "kl_median": stats["median"],
+            "kl_p95": stats["p95"],
+            "kl_max": stats["max"],
+            "kl_ci95": stats["ci95"],
             "dir": str(ckpt_dir),
             "weights_sha256": weights_sha256,
             "tensor_summary": tensor_summary(

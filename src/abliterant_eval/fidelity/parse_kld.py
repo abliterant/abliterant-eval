@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from abliterant_eval.contracts import hash_file
+from abliterant_eval.fidelity.weights import gguf_weights_identity, ollama_manifest_identity
 from abliterant_eval.provenance import Report
 
 FLOAT_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
@@ -47,12 +49,18 @@ def _validate_path_token(value: str, label: str) -> str:
 
 
 def parse_llama_perplexity_kld(
-    log_dir: str | Path, model_name: str, quant_types: Sequence[str], out: str | Path | None = None
+    log_dir: str | Path,
+    model_name: str,
+    quant_types: Sequence[str],
+    out: str | Path | None = None,
+    *,
+    ollama_manifest: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Parse `kld_<TYPE>.log` outputs from `llama-perplexity --kl-divergence`."""
+    """Parse `kld_<TYPE>.log` outputs from `llama-perplexity --kl-divergence` with GGUF/Ollama provenance."""
     _validate_path_token(model_name, "model_name")
     validated_types = [_validate_path_token(qtype, "quant_type") for qtype in quant_types]
     KLD_SUMMARY.require_own(out)
+    ollama_info = ollama_manifest_identity(ollama_manifest) if ollama_manifest is not None else None
     root = Path(log_dir)
     rows: dict[str, Any] = {}
     for qtype in validated_types:
@@ -67,8 +75,12 @@ def parse_llama_perplexity_kld(
         same_top, same_top_err = _grab(text, r"Same top p")
         ppl, ppl_err = _grab(text, r"Mean PPL\(Q\)")
         gguf = root / "out" / "GGUF" / f"{model_name}-{qtype}.gguf"
+        if not gguf.is_file():
+            alt_gguf = root / f"{model_name}-{qtype}.gguf"
+            if alt_gguf.is_file():
+                gguf = alt_gguf
         size = os.path.getsize(gguf) if gguf.is_file() else None
-        rows[qtype] = {
+        entry: dict[str, Any] = {
             "bytes": size,
             "mean_kld": mean_kld,
             "mean_kld_err": kld_err,
@@ -78,7 +90,20 @@ def parse_llama_perplexity_kld(
             "ppl": ppl,
             "ppl_err": ppl_err,
         }
-    result = {"protocol": PROTOCOL, "model": model_name, "quants": rows}
+        if gguf.is_file():
+            try:
+                ginfo = gguf_weights_identity(gguf)
+                entry["weights_sha256"] = ginfo["weights_sha256"]
+                entry["bytes"] = ginfo["bytes"]
+                entry["gguf_metadata"] = ginfo["gguf_metadata"]
+                if ginfo["gguf_metadata"].get("chat_template_sha256"):
+                    entry["chat_template_sha256"] = ginfo["gguf_metadata"]["chat_template_sha256"]
+            except ValueError:
+                entry["weights_sha256"] = hash_file(gguf)
+        rows[qtype] = entry
+    result: dict[str, Any] = {"protocol": PROTOCOL, "model": model_name, "quants": rows}
+    if ollama_info is not None:
+        result["ollama"] = ollama_info
     if out:
         KLD_SUMMARY.write(out, result)
     return result
@@ -91,8 +116,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--log-dir", required=True)
     ap.add_argument("--model-name", required=True)
     ap.add_argument("--types", nargs="+", required=True)
+    ap.add_argument("--ollama-manifest", default=None)
     ap.add_argument("--out")
     args = ap.parse_args(argv)
-    result = parse_llama_perplexity_kld(args.log_dir, args.model_name, args.types, args.out)
+    result = parse_llama_perplexity_kld(
+        args.log_dir, args.model_name, args.types, args.out, ollama_manifest=args.ollama_manifest
+    )
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0

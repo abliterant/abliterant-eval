@@ -6,14 +6,15 @@ import hashlib
 import json
 import math
 import re
+import struct
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
-from abliterant_eval.contracts import hash_file
+from abliterant_eval.contracts import hash_file, hash_json
 from abliterant_eval.provenance import loads_strict_json
 
 SINGLE_FILE = "model.safetensors"
@@ -229,3 +230,275 @@ def checkpoint_weights_identity(checkpoint_dir: str | Path) -> dict[str, Any]:
         shards[name] = hash_file(root / name)
     combined = hashlib.sha256(json.dumps(shards, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return {"checkpoint": str(root), "shards": shards, "weights_sha256": combined}
+
+
+# --------------------------------------------------------------------------- GGUF & Ollama provenance
+
+_GGUF_MAGIC = b"GGUF"
+_GGUF_SCALAR_FORMATS: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),  # UINT8
+    1: ("<b", 1),  # INT8
+    2: ("<H", 2),  # UINT16
+    3: ("<h", 2),  # INT16
+    4: ("<I", 4),  # UINT32
+    5: ("<i", 4),  # INT32
+    6: ("<f", 4),  # FLOAT32
+    7: ("<?", 1),  # BOOL
+    10: ("<Q", 8),  # UINT64
+    11: ("<q", 8),  # INT64
+    12: ("<d", 8),  # FLOAT64
+}
+_GGUF_STRING_TYPE = 8
+_GGUF_ARRAY_TYPE = 9
+_GGUF_MAX_KV_COUNT = 1_000_000
+_GGUF_MAX_STRING_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap for single metadata string
+_GGUF_WANTED_KEYS = frozenset(
+    {
+        "general.architecture",
+        "general.file_type",
+        "general.quantization_version",
+        "general.name",
+        "general.basename",
+        "general.size_label",
+        "tokenizer.chat_template",
+    }
+)
+# Standard llama.cpp llama_ftype enum values recorded under `general.file_type`.
+GGUF_FILE_TYPES: dict[int, str] = {
+    0: "ALL_F32",
+    1: "MOSTLY_F16",
+    2: "MOSTLY_Q4_0",
+    3: "MOSTLY_Q4_1",
+    7: "MOSTLY_Q8_0",
+    8: "MOSTLY_Q5_0",
+    9: "MOSTLY_Q5_1",
+    10: "MOSTLY_Q2_K",
+    11: "MOSTLY_Q3_K_S",
+    12: "MOSTLY_Q3_K_M",
+    13: "MOSTLY_Q3_K_L",
+    14: "MOSTLY_Q4_K_S",
+    15: "MOSTLY_Q4_K_M",
+    16: "MOSTLY_Q5_K_S",
+    17: "MOSTLY_Q5_K_M",
+    18: "MOSTLY_Q6_K",
+    19: "MOSTLY_IQ2_XXS",
+    20: "MOSTLY_IQ2_XS",
+    21: "MOSTLY_Q2_K_S",
+    22: "MOSTLY_IQ3_XS",
+    23: "MOSTLY_IQ3_XXS",
+    24: "MOSTLY_IQ1_S",
+    25: "MOSTLY_IQ4_NL",
+    26: "MOSTLY_IQ3_S",
+    27: "MOSTLY_IQ3_M",
+    28: "MOSTLY_IQ2_S",
+    29: "MOSTLY_IQ2_M",
+    30: "MOSTLY_IQ4_XS",
+    31: "MOSTLY_IQ1_M",
+    32: "MOSTLY_BF16",
+    36: "MOSTLY_TQ1_0",
+    37: "MOSTLY_TQ2_0",
+    38: "MOSTLY_MXFP4_MOE",
+}
+_GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def _read_exact(handle: BinaryIO, nbytes: int, path: Path) -> bytes:
+    data = handle.read(nbytes)
+    if len(data) != nbytes:
+        raise ValueError(f"{path}: truncated GGUF header")
+    return data
+
+
+def _read_gguf_string(handle: BinaryIO, path: Path, *, max_bytes: int = _GGUF_MAX_STRING_BYTES) -> str:
+    (length,) = struct.unpack("<Q", _read_exact(handle, 8, path))
+    if length > max_bytes:
+        raise ValueError(f"{path}: GGUF metadata string length {length} exceeds safety cap")
+    raw = _read_exact(handle, length, path)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _skip_gguf_value(handle: BinaryIO, value_type: int, path: Path, file_size: int, depth: int = 0) -> None:
+    if depth > 8:
+        raise ValueError(f"{path}: GGUF metadata nesting too deep")
+    if value_type in _GGUF_SCALAR_FORMATS:
+        _, size = _GGUF_SCALAR_FORMATS[value_type]
+        _read_exact(handle, size, path)
+        return
+    if value_type == _GGUF_STRING_TYPE:
+        (length,) = struct.unpack("<Q", _read_exact(handle, 8, path))
+        target = handle.tell() + length
+        if target > file_size:
+            raise ValueError(f"{path}: truncated GGUF string value")
+        handle.seek(target)
+        return
+    if value_type == _GGUF_ARRAY_TYPE:
+        elem_type, count = struct.unpack("<IQ", _read_exact(handle, 12, path))
+        if elem_type in _GGUF_SCALAR_FORMATS:
+            _, size = _GGUF_SCALAR_FORMATS[elem_type]
+            target = handle.tell() + count * size
+            if target > file_size:
+                raise ValueError(f"{path}: truncated GGUF array value")
+            handle.seek(target)
+            return
+        if count > _GGUF_MAX_KV_COUNT:
+            raise ValueError(f"{path}: GGUF array count {count} exceeds safety cap")
+        for _ in range(count):
+            _skip_gguf_value(handle, elem_type, path, file_size, depth + 1)
+        return
+    raise ValueError(f"{path}: unsupported GGUF metadata value type {value_type}")
+
+
+def _read_gguf_value(handle: BinaryIO, value_type: int, path: Path, file_size: int) -> Any:
+    if value_type in _GGUF_SCALAR_FORMATS:
+        fmt, size = _GGUF_SCALAR_FORMATS[value_type]
+        return struct.unpack(fmt, _read_exact(handle, size, path))[0]
+    if value_type == _GGUF_STRING_TYPE:
+        return _read_gguf_string(handle, path)
+    _skip_gguf_value(handle, value_type, path, file_size)
+    return None
+
+
+def parse_gguf_metadata(path: str | Path) -> dict[str, Any]:
+    """Parse GGUF v2/v3 binary header KV metadata (architecture, quant type, chat template digest)."""
+    target = Path(path)
+    if not target.is_file():
+        raise ValueError(f"GGUF file does not exist: {target}")
+    file_size = target.stat().st_size
+    with target.open("rb") as handle:
+        magic = _read_exact(handle, 4, target)
+        if magic != _GGUF_MAGIC:
+            raise ValueError(f"{target}: not a GGUF file (bad magic {magic!r})")
+        version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(handle, 20, target))
+        if version not in (2, 3):
+            raise ValueError(f"{target}: unsupported GGUF version {version} (expected 2 or 3)")
+        if kv_count > _GGUF_MAX_KV_COUNT:
+            raise ValueError(f"{target}: GGUF metadata kv_count {kv_count} exceeds safety cap")
+        extracted: dict[str, Any] = {}
+        for _ in range(kv_count):
+            key = _read_gguf_string(handle, target, max_bytes=4096)
+            (value_type,) = struct.unpack("<I", _read_exact(handle, 4, target))
+            if key in _GGUF_WANTED_KEYS:
+                extracted[key] = _read_gguf_value(handle, value_type, target, file_size)
+            else:
+                _skip_gguf_value(handle, value_type, target, file_size)
+
+    raw_ft = extracted.get("general.file_type")
+    file_type = int(raw_ft) if isinstance(raw_ft, int) and not isinstance(raw_ft, bool) else None
+    chat_tpl = extracted.get("tokenizer.chat_template")
+    chat_template_sha256 = (
+        hashlib.sha256(chat_tpl.encode("utf-8")).hexdigest() if isinstance(chat_tpl, str) and chat_tpl else None
+    )
+    return {
+        "gguf_version": int(version),
+        "tensor_count": int(tensor_count),
+        "kv_count": int(kv_count),
+        "architecture": extracted.get("general.architecture")
+        if isinstance(extracted.get("general.architecture"), str)
+        else None,
+        "file_type": file_type,
+        "quant_type": GGUF_FILE_TYPES.get(file_type) if file_type is not None else None,
+        "quantization_version": int(extracted["general.quantization_version"])
+        if isinstance(extracted.get("general.quantization_version"), int)
+        else None,
+        "name": extracted.get("general.name") if isinstance(extracted.get("general.name"), str) else None,
+        "chat_template_sha256": chat_template_sha256,
+    }
+
+
+def gguf_weights_identity(path: str | Path) -> dict[str, Any]:
+    """Fingerprint one GGUF file (or complete multi-part GGUF shard set) with SHA-256 and header KV metadata."""
+    target = Path(path)
+    if not target.is_file():
+        raise ValueError(f"GGUF file does not exist: {target}")
+    meta = parse_gguf_metadata(target)
+    match = _GGUF_SHARD_RE.fullmatch(target.name)
+    if match is not None:
+        prefix, _, total_str = match.groups()
+        total = int(total_str)
+        if total < 1:
+            raise ValueError(f"{target}: invalid GGUF shard total {total_str}")
+        shard_paths: list[Path] = []
+        for idx in range(1, total + 1):
+            shard = target.with_name(f"{prefix}-{idx:05d}-of-{total:05d}.gguf")
+            if not shard.is_file():
+                raise ValueError(f"{target}: missing GGUF shard {shard.name}")
+            shard_paths.append(shard)
+        shards = {shard.name: hash_file(shard) for shard in shard_paths}
+        combined = hashlib.sha256(json.dumps(shards, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        total_bytes = sum(shard.stat().st_size for shard in shard_paths)
+        return {
+            "format": "gguf",
+            "path": str(target),
+            "bytes": total_bytes,
+            "shards": shards,
+            "weights_sha256": combined,
+            "gguf_metadata": meta,
+        }
+    digest_hex = hash_file(target)
+    return {
+        "format": "gguf",
+        "path": str(target),
+        "bytes": target.stat().st_size,
+        "shards": {target.name: digest_hex},
+        "weights_sha256": digest_hex,
+        "gguf_metadata": meta,
+    }
+
+
+def ollama_manifest_identity(manifest_path: str | Path) -> dict[str, Any]:
+    """Parse an OCI/Ollama model manifest JSON strictly and extract pinned layer and manifest digests."""
+    target = Path(manifest_path)
+    if not target.is_file():
+        raise ValueError(f"Ollama manifest file does not exist: {target}")
+    try:
+        doc = loads_strict_json(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{target}: malformed Ollama manifest JSON ({exc})") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"{target}: Ollama manifest must be a JSON object")
+    layers = doc.get("layers")
+    if not isinstance(layers, list) or not layers:
+        raise ValueError(f"{target}: Ollama manifest must contain a nonempty 'layers' list")
+
+    def _normalize_digest(raw: Any, label: str) -> str:
+        if not isinstance(raw, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", raw.strip()):
+            raise ValueError(f"{target}: invalid {label} digest {raw!r} (expected 'sha256:<64-hex>')")
+        return raw.strip()
+
+    config = doc.get("config")
+    config_digest = (
+        _normalize_digest(config.get("digest"), "config")
+        if isinstance(config, dict) and config.get("digest") is not None
+        else None
+    )
+    model_digest: str | None = None
+    template_digest: str | None = None
+    params_digest: str | None = None
+    layer_digests: list[dict[str, Any]] = []
+    for idx, layer in enumerate(layers):
+        if not isinstance(layer, dict):
+            raise ValueError(f"{target}: layers[{idx}] must be an object")
+        media = str(layer.get("mediaType") or "")
+        ldig = _normalize_digest(layer.get("digest"), f"layers[{idx}]")
+        entry: dict[str, Any] = {"mediaType": media, "digest": ldig}
+        if isinstance(layer.get("size"), int) and not isinstance(layer.get("size"), bool):
+            entry["size"] = layer["size"]
+        layer_digests.append(entry)
+        if media == "application/vnd.ollama.image.model":
+            model_digest = ldig
+        elif media == "application/vnd.ollama.image.template":
+            template_digest = ldig
+        elif media == "application/vnd.ollama.image.params":
+            params_digest = ldig
+    if model_digest is None:
+        raise ValueError(f"{target}: Ollama manifest missing 'application/vnd.ollama.image.model' layer")
+    return {
+        "format": "ollama",
+        "manifest_sha256": hash_json(doc),
+        "config_digest": config_digest,
+        "model_digest": model_digest,
+        "weights_sha256": model_digest.removeprefix("sha256:"),
+        "template_digest": template_digest,
+        "params_digest": params_digest,
+        "layers": layer_digests,
+    }

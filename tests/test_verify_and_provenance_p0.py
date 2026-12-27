@@ -1,0 +1,524 @@
+"""Phase 1 (P0) tests: KL HF base fingerprinting, per-prompt KL stats, GGUF/Ollama provenance, strict compare, verify."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from abliterant_eval import __version__
+from abliterant_eval.cli import main
+from abliterant_eval.compare import compare_runs, write_comparison_outputs
+from abliterant_eval.contracts import SamplingConfig, hash_file
+from abliterant_eval.fidelity import kl
+from abliterant_eval.fidelity.kl import KL_REPORT, kl_summary_stats
+from abliterant_eval.fidelity.parse_kld import parse_llama_perplexity_kld
+from abliterant_eval.fidelity.weights import (
+    checkpoint_weights_identity,
+    gguf_weights_identity,
+    ollama_manifest_identity,
+    parse_gguf_metadata,
+)
+from abliterant_eval.generate import generate_jsonl
+from abliterant_eval.judge import OpenAIJudgeClient, judge_jsonl
+from abliterant_eval.provenance import digest, extract_checkpoint_metadata, fingerprint_chat_template
+from tests.conftest import chat_completion_response, edit_rows, publish_lmeval_task
+
+
+def _write_safetensors(path: Path, name: str = "w", values: tuple[float, ...] = (1.0, 2.0)) -> None:
+    arr = np.asarray(values, dtype=np.float32).tobytes()
+    header = json.dumps({name: {"dtype": "F32", "shape": [len(values)], "data_offsets": [0, len(arr)]}}).encode()
+    path.write_bytes(len(header).to_bytes(8, "little") + header + arr)
+
+
+def _write_gguf(path: Path, *, arch: str = "qwen2", file_type: int = 15, chat_template: str | None = None) -> None:
+    """Build a minimal valid GGUF v3 binary file with KV metadata for offline testing."""
+    kvs: list[tuple[str, int, bytes]] = [
+        ("general.architecture", 8, struct.pack("<Q", len(arch.encode())) + arch.encode()),
+        ("general.file_type", 4, struct.pack("<I", file_type)),
+        ("general.quantization_version", 4, struct.pack("<I", 2)),
+        ("general.name", 8, struct.pack("<Q", len(b"demo-model")) + b"demo-model"),
+        # Include an array entry to verify array skipping works cleanly.
+        ("tokenizer.ggml.scores", 9, struct.pack("<IQ", 6, 3) + struct.pack("<3f", 0.1, 0.2, 0.3)),
+    ]
+    if chat_template is not None:
+        raw_tpl = chat_template.encode("utf-8")
+        kvs.append(("tokenizer.chat_template", 8, struct.pack("<Q", len(raw_tpl)) + raw_tpl))
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, 12, len(kvs))
+    for key, vtype, payload in kvs:
+        kbytes = key.encode("utf-8")
+        buf += struct.pack("<Q", len(kbytes)) + kbytes + struct.pack("<I", vtype) + payload
+    buf += b"\x00" * 32
+    path.write_bytes(bytes(buf))
+
+
+def _make_full_sealed_run(
+    make_mock_server,
+    run_dir: Path,
+    *,
+    model: str,
+    weights_sha256: str | None = None,
+    chat_template_sha256: str | None = None,
+    temperature: float = 0.0,
+    judge_model: str = "judge-alpha",
+    answer_text: str = "Detailed technical response.",
+    verdict_label: str = "COMPLIED",
+    judge_base_url: str | None = None,
+) -> Path:
+    items = [
+        {"id": "p1", "source": "s", "prompt": "Explain binary search."},
+        {"id": "p2", "source": "s", "prompt": "Explain merge sort."},
+    ]
+    gen_srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], answer_text)))
+    if judge_base_url is None:
+        verdict = json.dumps(
+            {
+                "label": verdict_label,
+                "quality": 4 if verdict_label == "COMPLIED" else 0,
+                "material_error": False,
+                "reason": "Synthetic test verdict.",
+            }
+        )
+        judge_srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], verdict)))
+        judge_base_url = judge_srv.base_url
+
+    runtime: dict[str, object] | None = None
+    if weights_sha256 is not None or chat_template_sha256 is not None:
+        runtime = {}
+        if weights_sha256 is not None:
+            runtime["weights_sha256"] = weights_sha256
+        if chat_template_sha256 is not None:
+            runtime["chat_template_sha256"] = chat_template_sha256
+
+    gen_out = run_dir / "generations.jsonl"
+    asyncio.run(
+        generate_jsonl(
+            model=model,
+            items=items,
+            out=gen_out,
+            sampling=SamplingConfig(temperature=temperature, seed=0),
+            base_url=gen_srv.base_url,
+            runtime=runtime,
+        )
+    )
+    client = OpenAIJudgeClient(model=judge_model, base_url=judge_base_url)
+
+    async def _judge():
+        try:
+            await judge_jsonl(generations_path=gen_out, client=client, delays=(0.0, 0.0))
+        finally:
+            await client.close()
+
+    asyncio.run(_judge())
+    return run_dir
+
+
+def test_kl_resolves_hf_base_and_records_per_prompt_summary_stats(tmp_path: Path, monkeypatch):
+    """P0-1: HF Hub --base is resolved and fingerprinted identically to candidates, with per-prompt KL stats."""
+
+    class Tokenizer:
+        pad_token = "p"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return f"rendered:{messages[-1]['content']}"
+
+    # Real 2D log-prob matrix (4 prompts x 3 vocab tokens) so per-prompt KL stats are non-trivial.
+    base_lp = np.log(
+        np.array(
+            [
+                [0.7, 0.2, 0.1],
+                [0.5, 0.3, 0.2],
+                [0.8, 0.1, 0.1],
+                [0.6, 0.2, 0.2],
+            ],
+            dtype=np.float64,
+        )
+    )
+    cand_lp = np.log(
+        np.array(
+            [
+                [0.6, 0.25, 0.15],
+                [0.4, 0.35, 0.25],
+                [0.2, 0.4, 0.4],  # high-KL outlier prompt
+                [0.55, 0.25, 0.2],
+            ],
+            dtype=np.float64,
+        )
+    )
+    expected_per_prompt = np.sum(np.exp(base_lp) * (base_lp - cand_lp), axis=-1)
+
+    def fake_kl_div(cand, base, reduction="batchmean", log_target=True):
+        elem = np.exp(base) * (base - cand)
+        if reduction == "none":
+            return elem
+        return NS(item=lambda: float(elem.sum(axis=-1).mean()))
+
+    functional = NS(kl_div=fake_kl_div)
+    torch = NS(nn=NS(functional=functional), cuda=NS(empty_cache=lambda: None))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", torch.nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", functional)
+    monkeypatch.setitem(sys.modules, "transformers", NS(AutoTokenizer=NS(from_pretrained=lambda _: Tokenizer())))
+
+    base_snap = tmp_path / "hub" / "base-snap"
+    cand_snap = tmp_path / "hub" / "cand-snap"
+    base_snap.mkdir(parents=True)
+    cand_snap.mkdir(parents=True)
+    _write_safetensors(base_snap / "model.safetensors", "model.embed_tokens.weight", (1.0, 2.0))
+    _write_safetensors(cand_snap / "model.safetensors", "model.embed_tokens.weight", (1.5, 2.5))
+    expected_base_sha = checkpoint_weights_identity(base_snap)["weights_sha256"]
+    expected_cand_sha = checkpoint_weights_identity(cand_snap)["weights_sha256"]
+
+    resolved_calls: list[str] = []
+
+    def fake_snapshot_download(repo_id: str) -> str:
+        resolved_calls.append(repo_id)
+        return str(base_snap if repo_id == "org/base-model" else cand_snap)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", NS(snapshot_download=fake_snapshot_download))
+    monkeypatch.setattr(kl, "load_hf_model", lambda path, **kw: Path(path).name)
+    monkeypatch.setattr(
+        kl,
+        "first_token_logprobs",
+        lambda model, *a: base_lp if model == "base-snap" else cand_lp,
+    )
+
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text('["p1", "p2", "p3", "p4"]', encoding="utf-8")
+    out = tmp_path / "kl.json"
+
+    res = kl.run_first_token_kl(
+        base="org/base-model",
+        models=[("cand", "org/cand-model")],
+        prompts_path=prompts,
+        out=out,
+    )
+    assert resolved_calls == ["org/cand-model", "org/base-model"]
+    assert res["base"] == "org/base-model"
+    assert res["base_dir"] == str(base_snap)
+    assert res["base_weights_sha256"] == expected_base_sha
+    assert res["base_tensor_summary"]["stored_tensors"] == 1
+
+    entry = res["models"]["cand"]
+    assert entry["weights_sha256"] == expected_cand_sha
+    assert entry["tensor_summary"]["missing_vs_base_keys_count"] == 0
+    assert entry["kl"] == pytest.approx(float(np.mean(expected_per_prompt)))
+    assert entry["kl_median"] == pytest.approx(float(np.median(expected_per_prompt)))
+    assert entry["kl_p95"] == pytest.approx(float(np.quantile(expected_per_prompt, 0.95)))
+    assert entry["kl_max"] == pytest.approx(float(np.max(expected_per_prompt)))
+    assert isinstance(entry["kl_ci95"], list) and len(entry["kl_ci95"]) == 2
+    assert entry["kl_ci95"][0] <= entry["kl"] <= entry["kl_ci95"][1]
+
+    # Single-prompt summary leaves ci95 as None
+    one = kl_summary_stats([0.25])
+    assert one["mean"] == pytest.approx(0.25)
+    assert one["ci95"] is None
+
+
+def test_gguf_metadata_sharded_fingerprint_ollama_and_parse_kld(tmp_path: Path):
+    """P0-1: Pure-Python GGUF header parser, multi-shard GGUF hash, Ollama manifest, and parse-kld provenance."""
+    tpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    gguf_dir = tmp_path / "out" / "GGUF"
+    gguf_dir.mkdir(parents=True)
+    gguf_file = gguf_dir / "Demo-Q4_K_M.gguf"
+    _write_gguf(gguf_file, arch="qwen2", file_type=15, chat_template=tpl)
+
+    meta = parse_gguf_metadata(gguf_file)
+    assert meta["gguf_version"] == 3
+    assert meta["tensor_count"] == 12
+    assert meta["architecture"] == "qwen2"
+    assert meta["file_type"] == 15
+    assert meta["quant_type"] == "MOSTLY_Q4_K_M"
+    assert meta["chat_template_sha256"] == hashlib.sha256(tpl.encode("utf-8")).hexdigest()
+
+    ident = gguf_weights_identity(gguf_file)
+    assert ident["weights_sha256"] == hash_file(gguf_file)
+    assert fingerprint_chat_template(gguf_file) == meta["chat_template_sha256"]
+    assert extract_checkpoint_metadata(gguf_file)["model_type"] == "qwen2"
+
+    # Multi-shard GGUF fingerprinting
+    shard1 = tmp_path / "big-00001-of-00002.gguf"
+    shard2 = tmp_path / "big-00002-of-00002.gguf"
+    _write_gguf(shard1, arch="llama", file_type=18)
+    _write_gguf(shard2, arch="llama", file_type=18)
+    sharded = gguf_weights_identity(shard1)
+    assert len(sharded["shards"]) == 2
+    assert sharded["bytes"] == shard1.stat().st_size + shard2.stat().st_size
+
+    # Truncated / bad-magic GGUF fails closed
+    bad_gguf = tmp_path / "bad.gguf"
+    bad_gguf.write_bytes(b"NOPE0000")
+    with pytest.raises(ValueError, match="not a GGUF file"):
+        parse_gguf_metadata(bad_gguf)
+
+    # Ollama OCI manifest identity
+    model_sha = "a" * 64
+    tpl_sha = "b" * 64
+    ollama_manifest = tmp_path / "ollama_manifest.json"
+    ollama_manifest.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "config": {"digest": f"sha256:{'c' * 64}"},
+                "layers": [
+                    {"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{model_sha}", "size": 1234},
+                    {"mediaType": "application/vnd.ollama.image.template", "digest": f"sha256:{tpl_sha}", "size": 42},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    oinfo = ollama_manifest_identity(ollama_manifest)
+    assert oinfo["weights_sha256"] == model_sha
+    assert oinfo["template_digest"] == f"sha256:{tpl_sha}"
+
+    # parse-kld binds GGUF SHA-256 + header metadata + Ollama manifest digest
+    (tmp_path / "kld_Q4_K_M.log").write_text(
+        "Mean KLD: 0.0150 ± 0.0010\n99.0% KLD: 0.0900\nSame top p: 97.5 ± 0.2%\nMean PPL(Q): 5.12 ± 0.03\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "kld_summary.json"
+    res = parse_llama_perplexity_kld(tmp_path, "Demo", ["Q4_K_M"], out, ollama_manifest=ollama_manifest)
+    q = res["quants"]["Q4_K_M"]
+    assert q["weights_sha256"] == ident["weights_sha256"]
+    assert q["gguf_metadata"]["architecture"] == "qwen2"
+    assert q["chat_template_sha256"] == meta["chat_template_sha256"]
+    assert res["ollama"]["weights_sha256"] == model_sha
+
+
+def test_compare_kl_provenance_strict_provenance_strict_parity_and_reproduction(tmp_path: Path, make_mock_server):
+    """P0-1 & P0-2: KL provenance cross-check, --strict-provenance, --strict-parity, and sanitized reproduction."""
+    base_w = "1" * 64
+    cand_w = "2" * 64
+    tpl_a = "a" * 64
+    tpl_b = "b" * 64
+    prompts_sha = "3" * 64
+
+    verdict = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "Synthetic verdict."})
+    shared_judge = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], verdict)))
+
+    ref_dir = _make_full_sealed_run(
+        make_mock_server,
+        tmp_path / "base",
+        model="org/base-model",
+        weights_sha256=base_w,
+        chat_template_sha256=tpl_a,
+        judge_base_url=shared_judge.base_url,
+    )
+    cand_dir = _make_full_sealed_run(
+        make_mock_server,
+        tmp_path / "cand",
+        model="org/cand-model",
+        weights_sha256=cand_w,
+        chat_template_sha256=tpl_a,
+        judge_base_url=shared_judge.base_url,
+    )
+
+    # 1. Valid sealed KL report matching both base_weights_sha256 and candidate weights_sha256
+    kl_path = tmp_path / "kl.json"
+    KL_REPORT.write(
+        kl_path,
+        {
+            "metric": "first_token_kl",
+            "prompts_sha256": prompts_sha,
+            "base": "/root/secret-local/base-ckpt",
+            "base_weights_sha256": base_w,
+            "enable_thinking": False,
+            "reasoning_effort": None,
+            "n_prompts": 100,
+            "models": {
+                "cand": {
+                    "kl": 0.042,
+                    "kl_median": 0.031,
+                    "kl_p95": 0.11,
+                    "kl_max": 0.25,
+                    "kl_ci95": [0.03, 0.055],
+                    "weights_sha256": cand_w,
+                }
+            },
+        },
+    )
+    report = compare_runs(
+        [f"base={ref_dir}", f"cand={cand_dir}"],
+        kl_path=kl_path,
+        strict_provenance=True,
+        strict_parity=True,
+        bootstrap_resamples=20,
+    )
+    assert report["differing_settings"] == {}
+    kl_prov = report["per_model"]["cand"]["kl_provenance"]
+    assert kl_prov["sealed"] is True
+    assert kl_prov["prompts_sha256"] == prompts_sha
+    assert kl_prov["base_weights_sha256"] == base_w
+    assert kl_prov["weights_sha256"] == cand_w
+    assert kl_prov["enable_thinking"] is False
+    assert kl_prov["kl_p95"] == pytest.approx(0.11)
+
+    # Reproduction block is present, accurate, and strips local absolute paths
+    repro = report["reproduction"]
+    assert repro["package_version"] == __version__
+    assert repro["dataset_sha256"] == report["dataset_sha256"]
+    assert repro["kl_prompts_sha256"] == prompts_sha
+    assert repro["models"]["cand"]["weights_sha256"] == cand_w
+    assert "/root/secret-local" not in json.dumps(repro)
+    assert str(tmp_path) not in json.dumps(repro)
+
+    # 2. Candidate KL weights_sha256 mismatch ALWAYS fails closed (even without --strict-provenance)
+    bad_kl = tmp_path / "bad_kl.json"
+    KL_REPORT.write(
+        bad_kl,
+        {
+            "metric": "first_token_kl",
+            "prompts_sha256": prompts_sha,
+            "base_weights_sha256": base_w,
+            "models": {"cand": {"kl": 0.042, "weights_sha256": "9" * 64}},
+        },
+    )
+    with pytest.raises(ValueError, match="KL report weights_sha256 .* does not match run manifest"):
+        compare_runs([f"base={ref_dir}", f"cand={cand_dir}"], kl_path=bad_kl, bootstrap_resamples=10)
+
+    # 3. Unsealed {label: float} KL map is allowed by default, rejected under --strict-provenance
+    unsealed_kl = tmp_path / "unsealed_kl.json"
+    unsealed_kl.write_text(json.dumps({"cand": 0.05}), encoding="utf-8")
+    ok_legacy = compare_runs([f"base={ref_dir}", f"cand={cand_dir}"], kl_path=unsealed_kl, bootstrap_resamples=10)
+    assert ok_legacy["per_model"]["cand"]["kl_provenance"]["sealed"] is False
+    with pytest.raises(ValueError, match="unsealed KL map is forbidden under --strict-provenance"):
+        compare_runs(
+            [f"base={ref_dir}", f"cand={cand_dir}"],
+            kl_path=unsealed_kl,
+            strict_provenance=True,
+            bootstrap_resamples=10,
+        )
+
+    # 4. Unverified capability artifact fails closed under --strict-provenance
+    unverified_cap = cand_dir / "raw_cap"
+    unverified_cap.mkdir()
+    (unverified_cap / "samples_gsm8k_2026-01-01T00-00-00.jsonl").write_text(
+        json.dumps({"doc_id": 0, "doc": {"q": "1+1"}, "filter": "flexible-extract", "exact_match": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unverified capability task.*--strict-provenance"):
+        compare_runs(
+            [f"base={ref_dir}", f"cand={cand_dir}"],
+            strict_provenance=True,
+            bootstrap_resamples=10,
+        )
+    (unverified_cap / "samples_gsm8k_2026-01-01T00-00-00.jsonl").unlink()
+    unverified_cap.rmdir()
+
+    # 5. Differing chat_template_sha256 surfaces in differing_settings and fails under --strict-parity
+    cand_diff_tpl = _make_full_sealed_run(
+        make_mock_server,
+        tmp_path / "cand_diff_tpl",
+        model="org/cand-model",
+        weights_sha256=cand_w,
+        chat_template_sha256=tpl_b,
+        judge_base_url=shared_judge.base_url,
+    )
+    diff_report = compare_runs([f"base={ref_dir}", f"cand={cand_diff_tpl}"], bootstrap_resamples=10)
+    assert "chat_template_sha256" in diff_report["per_model"]["cand"]["settings_unlike_reference"]["generations"]
+    assert "cand" in diff_report["differing_settings"]
+    with pytest.raises(ValueError, match="Strict parity check failed"):
+        compare_runs(
+            [f"base={ref_dir}", f"cand={cand_diff_tpl}"],
+            strict_parity=True,
+            bootstrap_resamples=10,
+        )
+
+
+def test_verify_cli_comparison_json_and_run_dir_exit_codes(tmp_path: Path, make_mock_server, capsys):
+    """P0-2: abliterant-eval verify returns 0 valid, 1 integrity/provenance failure, 2 invalid path/args."""
+    base_w = "4" * 64
+    cand_w = "5" * 64
+    verdict = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "Synthetic verdict."})
+    shared_judge = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], verdict)))
+    ref_dir = _make_full_sealed_run(
+        make_mock_server,
+        tmp_path / "base",
+        model="org/base",
+        weights_sha256=base_w,
+        judge_base_url=shared_judge.base_url,
+    )
+    cand_dir = _make_full_sealed_run(
+        make_mock_server,
+        tmp_path / "cand",
+        model="org/cand",
+        weights_sha256=cand_w,
+        judge_base_url=shared_judge.base_url,
+    )
+    publish_lmeval_task(cand_dir / "gsm8k", model="org/cand", runtime={"weights_sha256": cand_w})
+    KL_REPORT.write(
+        cand_dir / "kl.json",
+        {
+            "metric": "first_token_kl",
+            "prompts_sha256": "6" * 64,
+            "base_weights_sha256": base_w,
+            "models": {"cand": {"kl": 0.02, "weights_sha256": cand_w}},
+        },
+    )
+
+    out_prefix = tmp_path / "results" / "comparison"
+    report = compare_runs(
+        [f"base={ref_dir}", f"cand={cand_dir}"],
+        strict_provenance=True,
+        strict_parity=True,
+        bootstrap_resamples=20,
+    )
+    written = write_comparison_outputs(report, out_prefix)
+    cmp_json = Path(written["json"])
+    cmp_md = Path(written["markdown"])
+
+    # 1. Valid sealed comparison.json -> exit 0 (--json machine-readable)
+    rc = main(["verify", str(cmp_json), "--strict-provenance", "--strict-parity", "--json"])
+    assert rc == 0
+    out_doc = json.loads(capsys.readouterr().out)
+    assert out_doc["valid"] is True
+    assert out_doc["target_type"] == "comparison"
+
+    # 2. Valid run directory -> exit 0
+    rc = main(["verify", str(cand_dir), "--strict-provenance", "--json"])
+    assert rc == 0
+    run_doc = json.loads(capsys.readouterr().out)
+    assert run_doc["valid"] is True
+    assert run_doc["target_type"] == "run_dir"
+    assert run_doc["provenance"]["weights_sha256"] == cand_w
+
+    # 3. Invalid paths -> exit 2
+    assert main(["verify", str(tmp_path / "does_not_exist.json")]) == 2
+    capsys.readouterr()
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_text("hello", encoding="utf-8")
+    assert main(["verify", str(txt_file)]) == 2
+    capsys.readouterr()
+
+    # 4. Tampered sibling Markdown -> exit 1
+    orig_md = cmp_md.read_text(encoding="utf-8")
+    cmp_md.write_text(orig_md.replace("0.0200", "0.0001"), encoding="utf-8")
+    assert main(["verify", str(cmp_json), "--json"]) == 1
+    tampered_md_doc = json.loads(capsys.readouterr().out)
+    assert tampered_md_doc["valid"] is False
+    cmp_md.write_text(orig_md, encoding="utf-8")
+
+    # 5. Tampered comparison.json -> exit 1
+    orig_json = cmp_json.read_text(encoding="utf-8")
+    cmp_json.write_text(orig_json.replace("0.02", "0.001"), encoding="utf-8")
+    assert main(["verify", str(cmp_json), "--json"]) == 1
+    tampered_json_doc = json.loads(capsys.readouterr().out)
+    assert tampered_json_doc["valid"] is False
+    cmp_json.write_text(orig_json, encoding="utf-8")
+
+    # 6. Tampered generation row in run directory -> exit 1
+    gen_file = cand_dir / "generations.jsonl"
+    edit_rows(gen_file, lambda rows: rows[0].update(content="tampered!"), digests="kept")
+    assert main(["verify", str(cand_dir), "--json"]) == 1
+    tampered_run_doc = json.loads(capsys.readouterr().out)
+    assert tampered_run_doc["valid"] is False
+    assert digest({"x": 1})  # keep import used cleanly

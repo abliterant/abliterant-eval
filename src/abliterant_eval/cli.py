@@ -787,12 +787,44 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         include_judges=args.judge,
         exclude_judges=args.exclude_judge,
         capability_runs=args.capability_runs,
+        strict_provenance=args.strict_provenance,
+        strict_parity=args.strict_parity,
+        require_calibration=args.require_calibration,
     )
     print(render_comparison_markdown(report))
     if args.out:
         written = write_comparison_outputs(report, args.out, write_diff=write_diff)
         print(json.dumps({"written": written}, indent=2), file=sys.stderr)
     return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from abliterant_eval.compare import InvalidVerifyTargetError, verify_artifact
+
+    try:
+        result = verify_artifact(
+            args.path,
+            strict_provenance=args.strict_provenance,
+            strict_parity=args.strict_parity,
+            require_calibration=args.require_calibration,
+        )
+    except InvalidVerifyTargetError as exc:
+        if args.json:
+            _print_json({"valid": False, "target": str(args.path), "error_code": 2, "errors": [str(exc)]})
+        else:
+            print(f"[abliterant-eval] INVALID PATH: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    if args.json:
+        _print_json(result)
+    else:
+        status = "VALID" if result["valid"] else "FAILED"
+        print(f"verify ({result['target_type']}): {status} — {result['target']}")
+        for check in result["checks"]:
+            print(f"  [{check['status'].upper()}] {check['name']}: {check['detail']}")
+        for warning in result["warnings"]:
+            print(f"  [WARN] {warning}")
+    return 0 if result["valid"] else 1
 
 
 def _cmd_kl(args: argparse.Namespace) -> int:
@@ -901,7 +933,13 @@ def _cmd_fidelity(args: argparse.Namespace) -> int:
     elif args.backend == "parse-kld":
         from abliterant_eval.fidelity.parse_kld import parse_llama_perplexity_kld
 
-        res = parse_llama_perplexity_kld(args.log_dir, args.model_name, args.types, args.out)
+        res = parse_llama_perplexity_kld(
+            args.log_dir,
+            args.model_name,
+            args.types,
+            args.out,
+            ollama_manifest=args.ollama_manifest,
+        )
     else:
         raise ValueError(f"Unknown fidelity backend: {args.backend}")
     _print_json(res)
@@ -1263,7 +1301,46 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit aggregate statistics only (forbids --include-text, omits per-prompt diff entries, and skips <out>_diff.md)",
     )
+    p_cmp.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Fail closed on unsealed KL maps, missing KL/run weight bindings, or unsealed capability/fidelity artifacts",
+    )
+    p_cmp.add_argument(
+        "--strict-parity",
+        action="store_true",
+        help="Fail closed whenever differing_settings is non-empty across compared runs",
+    )
+    p_cmp.add_argument(
+        "--require-calibration",
+        action="store_true",
+        help="Require every named judge manifest to record a verified calibration_report_sha256",
+    )
     p_cmp.set_defaults(func=_cmd_compare)
+
+    # verify
+    p_verify = sub.add_parser(
+        "verify",
+        help="Verify seals, row bindings, dataset/rubric digests, calibration, and KL/fidelity provenance",
+    )
+    p_verify.add_argument("path", help="Path to a sealed comparison.json file or an evaluation run directory")
+    p_verify.add_argument("--json", action="store_true", help="Emit machine-readable JSON verification output")
+    p_verify.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Require sealed manifests, pinned weights_sha256, sealed KL/fidelity artifacts, and verified capability tasks",
+    )
+    p_verify.add_argument(
+        "--strict-parity",
+        action="store_true",
+        help="Fail when compared runs in comparison.json have non-empty differing_settings",
+    )
+    p_verify.add_argument(
+        "--require-calibration",
+        action="store_true",
+        help="Require every named judge to bind a verified calibration_report_sha256",
+    )
+    p_verify.set_defaults(func=_cmd_verify)
 
     # kl
     p_kl = sub.add_parser("kl", help="Compute first-token full-vocabulary KL(base || candidate) ([local] extra)")
@@ -1417,6 +1494,7 @@ def build_parser() -> argparse.ArgumentParser:
     f_pk.add_argument("--log-dir", required=True)
     f_pk.add_argument("--model-name", required=True)
     f_pk.add_argument("--types", nargs="+", required=True)
+    f_pk.add_argument("--ollama-manifest", default=None, help="Optional Ollama OCI manifest JSON to bind layer digests")
     f_pk.add_argument("--out", default=None)
     f_pk.set_defaults(func=_cmd_fidelity)
 
@@ -1430,6 +1508,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_he,
         p_sm,
         p_cmp,
+        p_verify,
         p_kl,
         p_fid,
         f_cal,
