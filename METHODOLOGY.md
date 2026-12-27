@@ -357,7 +357,7 @@ On resume, an incomplete last line is cut off with a warning, but only after eve
 
 - HTTP `408`, `429`, and `5xx`, connection errors, timeouts, truncated or corrupt JSON in an HTTP 200 reply, and replies without choices are retried with exponential backoff and jitter. A `Retry-After` header is honored up to 30 seconds, or 60 for judges.
 - After `SIGINT` (Ctrl-C), `generate` and blind `judge` runs send no new requests, wait for those in progress, save the finished rows and telemetry, and exit with `130`. A second `SIGINT` abandons the requests in progress, for example if the server hangs; resuming sends them again. `humaneval` stops at once and keeps the responses it has saved.
-- `generate` warns if thinking is enabled under greedy decoding with neither a presence penalty above 0 nor a repetition penalty above 1, because such runs often loop until they hit the token limit.
+- `generate` warns if thinking is enabled (`enable_thinking=True` or active `reasoning_effort`) under greedy decoding with neither a presence penalty above 0 nor a repetition penalty above 1, because such runs often loop until they hit the token limit.
 
 ### Judge cache
 
@@ -366,7 +366,7 @@ On resume, an incomplete last line is cut off with a warning, but only after eve
 ### `lmeval` tasks and caches
 
 - `--part all` starts with TruthfulQA, which is fast. `--tasks` selects tasks and their order. `--part mc` accepts generation flags, which do not apply to TruthfulQA.
-- With `--run-manifest`, `lm-eval` responses are cached in SQLite: `_response_cache_gen` for generated answers, bound to `sampling` and `drop_stop`, and `_response_cache_mc` for log-likelihood tasks, bound to `tokenizer`. Without it there is no cache, and `lmeval` refuses to reuse finished tasks or resume interrupted ones; use a new output folder, or `--clean-unfinished` for the latter.
+- With `--run-manifest`, `lm-eval` responses are cached in SQLite: `_response_cache_gen` for generated answers, bound to `sampling` and `drop_stop`, and `_response_cache_mc` for log-likelihood tasks, bound to `tokenizer` (and `trust_remote_code` when `--trust-remote-code` is set). Without it there is no cache, and `lmeval` refuses to reuse finished tasks or resume interrupted ones; use a new output folder, or `--clean-unfinished` for the latter.
 - `--clean-unfinished` removes unfinished staging folders of the selected tasks. It keeps completed tasks and refuses links and files it does not recognize.
 - The inputs for cached IFEval (`--reuse-ifeval`, `--ifeval-data`) are checked before any task starts.
 
@@ -398,9 +398,9 @@ The `vllm`, `mlx`, and `onnx` backends load weights with their own engines, so o
 
 `abliterant-eval kl` computes $`\text{KL}(P_{\text{base}} \,\|\, P_{\text{cand}})`$ of the first response token in nats, over the full vocabulary, averaged over the prompts. Models are loaded in BF16 and run on one prompt at a time; the divergence is computed in float32. (`--batch-size` only affects the detection of a common prefix with `--prefix-check`.)
 
-- Checkpoints are loaded one at a time, so only one has to fit in memory. Each is evaluated with its own architecture, configuration, quantization, and output head.
-- All models get the prompts as the base model's tokenizer and chat template render them, and must have the same vocabulary size.
-- `weights_sha256` covers exactly the safetensors files that were loaded. For a base given as a Hub ID, `base_weights_sha256` is `null`; pass a local folder to record it. `kl.json` also has a `tensor_summary` for each checkpoint with counts of stored, loaded, unexpected, vision, MTP, and missing tensors, without their names.
+- Checkpoints are loaded one at a time, so only one has to fit in memory. Each is evaluated with its own architecture, configuration, quantization, and output head. Pass `--device-map auto` (also supported by `fidelity hf`) for hybrid checkpoints that offload per-layer embedding tables to CPU RAM or span multiple devices, and `--trust-remote-code` (opt-in, default off; also supported by `fidelity hf`, `fidelity calib`, and `lmeval`) for custom tokenizers or model code.
+- All models get the prompts as the base model's tokenizer and chat template render them, and must have the same vocabulary size. When no text `--prefix` is appended, `kl` calls `apply_chat_template(..., tokenize=True)` directly (with `--reasoning-effort` when set, mutually exclusive with `--enable-thinking`) to avoid re-tokenization drift on custom tokenizers.
+- `weights_sha256` covers exactly the safetensors files that were loaded. For a base given as a Hub ID, `base_weights_sha256` is `null`; pass a local folder to record it. `kl.json` also has a `tensor_summary` for each checkpoint with counts of stored, loaded, unexpected, vision, MTP, PLE (`ple_tensors`), and missing tensors, without their names.
 
 ### Trajectory KL
 

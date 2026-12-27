@@ -9,7 +9,12 @@ from typing import Any
 import numpy as np
 
 from abliterant_eval.contracts import validate_counts
-from abliterant_eval.fidelity.kl import load_hf_model
+from abliterant_eval.fidelity.kl import (
+    _trust_remote_code_kwargs,
+    _validate_device_map,
+    input_embedding_device,
+    load_hf_model,
+)
 from abliterant_eval.fidelity.reference import (
     FIDELITY_REPORT,
     default_model_name,
@@ -38,9 +43,13 @@ def run_hf_fidelity(
     k: int = 64,
     n_seq: int = 64,
     model_class: str = "auto",
+    device_map: str | None = None,
+    trust_remote_code: bool = False,
     out: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute teacher-forced NLL, top-1 agreement, and top-k KL(BF16 || model) in PyTorch/Transformers."""
+    resolved_device_map = _validate_device_map(device_map)
+    _trust_remote_code_kwargs(trust_remote_code)
     try:
         import torch
     except ImportError as exc:
@@ -55,8 +64,13 @@ def run_hf_fidelity(
     t0 = time.monotonic()
     seqs, plens = load_evalset(evalset_path, n_seq)
     ref = None if save_ref else load_reference(ref_path, seqs, plens, k=k)
-    loaded = load_hf_model(resolved_model, model_class=model_class)
-    device = next(loaded.parameters()).device
+    loaded = load_hf_model(
+        resolved_model,
+        model_class=model_class,
+        device_map=resolved_device_map,
+        trust_remote_code=trust_remote_code,
+    )
+    device = input_embedding_device(loaded)
     ids_all, lps_all, act_all, residuals, kl_all, top1 = [], [], [], [], [], []
     pos = 0
 
@@ -66,16 +80,18 @@ def run_hf_fidelity(
                 continue
             x = torch.tensor([seq[:-1]], device=device)
             logits = loaded(input_ids=x, use_cache=False).logits[0, plen - 1 :]
-            lp = torch.log_softmax(logits.float() if str(device).startswith("mps") else logits.double(), dim=-1)
+            logits_device = getattr(logits, "device", None)
+            lp_device = logits_device if logits_device is not None else device
+            lp = torch.log_softmax(logits.float() if str(lp_device).startswith("mps") else logits.double(), dim=-1)
             del logits
-            target = torch.tensor(seq[plen:], device=device)
+            target = torch.tensor(seq[plen:], device=lp_device)
             act_all.append(lp.gather(1, target[:, None])[:, 0].cpu().numpy())
             if ref is None:
                 top_lp, top = lp.topk(k, dim=-1)
                 ids_all.append(top.cpu().numpy())
                 lps_all.append(top_lp.cpu().numpy())
             else:
-                top = torch.tensor(gather_ids(ref["ids"][pos : pos + len(lp)]), device=device, dtype=torch.long)
+                top = torch.tensor(gather_ids(ref["ids"][pos : pos + len(lp)]), device=lp_device, dtype=torch.long)
                 q = lp.gather(1, top).cpu().numpy()
                 top1.append((lp.argmax(-1) == top[:, 0]).cpu().numpy())
 
@@ -97,6 +113,9 @@ def run_hf_fidelity(
         }
     res["k"] = k
     res["seconds"] = round(time.monotonic() - t0, 2)
+    if resolved_device_map is not None:
+        res["device_map"] = resolved_device_map
+    res["trust_remote_code"] = trust_remote_code
     if ref is None:
         rows = (np.concatenate(ids_all), np.concatenate(lps_all), act, np.concatenate(residuals))
         save_reference(ref_path, seqs, plens, *rows, report=res, out=out)

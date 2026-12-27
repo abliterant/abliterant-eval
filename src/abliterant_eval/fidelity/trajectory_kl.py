@@ -22,6 +22,7 @@ except ImportError as exc:  # pragma: no cover - optional [local] dependency
     ) from exc
 
 from abliterant_eval.contracts import Validity, hash_json
+from abliterant_eval.fidelity.kl import input_embedding_device
 
 
 @dataclass(kw_only=True)
@@ -244,6 +245,33 @@ def observation_mode(*models: nn.Module) -> Iterator[None]:
             raise RuntimeError("diagnostic forward mutated model parameters")
 
 
+def _single_model_device(model: Any, expected: Any) -> bool:
+    """Return True only when parameters, buffers, and hf_device_map prove placement solely on `expected`."""
+    expected_str = str(expected)
+    if not expected_str or expected_str == "meta":
+        return False
+    devices: set[str] = set()
+    hf_map = getattr(model, "hf_device_map", None)
+    if isinstance(hf_map, dict):
+        for loc in hf_map.values():
+            loc_str = f"cuda:{loc}" if isinstance(loc, int) else str(loc)
+            if loc_str in ("disk", "meta"):
+                return False
+            devices.add(loc_str)
+    for attr in ("parameters", "buffers"):
+        fn = getattr(model, attr, None)
+        if callable(fn):
+            for tensor in fn():
+                dev = getattr(tensor, "device", None)
+                if dev is None:
+                    continue
+                dev_str = str(dev)
+                if getattr(dev, "type", None) == "meta" or dev_str == "meta":
+                    return False
+                devices.add(dev_str)
+    return devices == {expected_str}
+
+
 def forward_logits(
     model: nn.Module,
     input_ids: Tensor,
@@ -267,7 +295,7 @@ def forward_logits(
     if forbidden:
         raise ValueError(f"model_inputs cannot override diagnostic ownership: {sorted(forbidden)}")
 
-    device = next(model.parameters()).device if any(True for _ in model.parameters()) else input_ids.device
+    device = input_embedding_device(model, default=input_ids.device)
     params = inspect.signature(model.forward).parameters
     kwargs: dict[str, Any] = {
         "input_ids": input_ids.to(device=device),
@@ -284,13 +312,15 @@ def forward_logits(
     post_select: Tensor | None = None
     if logits_to_keep is not None:
         if "logits_to_keep" in params:
-            kwargs["logits_to_keep"] = (
-                logits_to_keep.to(device=device, dtype=torch.long)
-                if isinstance(logits_to_keep, Tensor)
-                else logits_to_keep
-            )
+            if isinstance(logits_to_keep, Tensor):
+                if _single_model_device(model, device):
+                    kwargs["logits_to_keep"] = logits_to_keep.to(device=device, dtype=torch.long)
+                else:
+                    post_select = logits_to_keep
+            else:
+                kwargs["logits_to_keep"] = logits_to_keep
         elif isinstance(logits_to_keep, Tensor):
-            post_select = logits_to_keep.to(device=device, dtype=torch.long)
+            post_select = logits_to_keep
 
     with observation_mode(model):
         with observation_context() if observation_context is not None else nullcontext():
@@ -299,7 +329,8 @@ def forward_logits(
         if not isinstance(logits, Tensor):
             raise ValueError("model forward did not return a logits Tensor")
         if post_select is not None:
-            logits = logits.index_select(1, post_select)
+            logits_device = getattr(logits, "device", device)
+            logits = logits.index_select(1, post_select.to(device=logits_device, dtype=torch.long))
         return logits
 
 

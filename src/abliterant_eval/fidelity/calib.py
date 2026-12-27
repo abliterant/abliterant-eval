@@ -87,9 +87,13 @@ def build_calibration_and_evalset(
     top_p: float = 0.95,
     top_k: int = -1,
     no_generate: bool = False,
+    trust_remote_code: bool = False,
 ) -> dict[str, Any]:
     """Construct ultrachat_200k calibration rows and held-out teacher-forced fidelity sequences."""
     validate_counts(n=n, n_eval=n_eval, gen_tokens=gen_tokens, eval_tokens=eval_tokens)
+    if type(trust_remote_code) is not bool:
+        raise ValueError(f"trust_remote_code must be a bool (got {trust_remote_code!r})")
+    trc_kwargs: dict[str, Any] = {"trust_remote_code": True} if trust_remote_code else {}
     try:
         from datasets import load_dataset
         from transformers import AutoTokenizer
@@ -114,7 +118,7 @@ def build_calibration_and_evalset(
                 "Self-generated calibration requires vLLM (`pip install vllm`), or pass --no-generate"
             ) from exc
 
-    tok = AutoTokenizer.from_pretrained(model)
+    tok = AutoTokenizer.from_pretrained(model, **trc_kwargs)
     rng = random.Random(1234)
     train = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft").shuffle(seed=42)
     test = load_dataset("HuggingFaceH4/ultrachat_200k", split="test_sft").shuffle(seed=42)
@@ -144,6 +148,7 @@ def build_calibration_and_evalset(
             max_model_len=gen_tokens + 2048,
             gpu_memory_utilization=0.85,
             seed=0,
+            **trc_kwargs,
         )
 
         def chat(prompt: str) -> str:
@@ -184,4 +189,5 @@ def build_calibration_and_evalset(
     stats["calibration_rows"] = len(texts)
     stats["calib_path"] = str(paths[0])
     stats["evalset_path"] = str(paths[1])
+    stats["trust_remote_code"] = trust_remote_code
     return stats

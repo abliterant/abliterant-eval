@@ -2592,3 +2592,157 @@ def test_d3_humaneval_sandbox_preflight_leaves_no_orphan_dir_or_manifest(
     assert not out.exists()
     assert not (out / "generation.manifest.json").exists()
     assert srv.requests == []
+
+
+def test_qwen4_lmeval_trust_remote_code_and_manifest_isolation(tmp_path: Path, monkeypatch, capsys):
+    """v0.1.1 P0: lmeval --trust-remote-code threads into TruthfulQA model_args and isolates manifests/caches."""
+    import importlib.metadata
+    import sys
+    import types
+
+    from abliterant_eval.capability import RESPONSE_CACHE_MC, run_lmeval
+    from abliterant_eval.cli import main
+
+    seen_model_args: list[str] = []
+
+    def _fake_cli_evaluate():
+        argv = sys.argv[1:]
+        out_stage = Path(argv[argv.index("--output_path") + 1])
+        out_stage.mkdir(parents=True, exist_ok=True)
+        model_args_str = argv[argv.index("--model_args") + 1]
+        seed_val = int(argv[argv.index("--seed") + 1])
+        seen_model_args.append(model_args_str)
+        res_dict, nsamples, configs = {}, {}, {}
+        for st in ("truthfulqa_mc1", "truthfulqa_mc2"):
+            rows = [
+                {
+                    "doc_id": str(i),
+                    "doc": {"q": i},
+                    "filter": "none",
+                    "resps": [["x"]],
+                    "filtered_resps": ["x"],
+                    "acc": 1.0,
+                }
+                for i in range(2)
+            ]
+            (out_stage / f"samples_{st}_2026-01-01T00-00-00.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+            )
+            res_dict[st] = {"sample_len": 2, "acc,none": 1.0}
+            nsamples[st] = {"original": 2, "effective": 2}
+            configs[st] = {}
+        results_doc = {
+            "lm_eval_version": "0.4.12",
+            "config": {
+                "model_args": model_args_str,
+                "limit": None,
+                "random_seed": seed_val,
+                "numpy_seed": seed_val,
+                "torch_seed": seed_val,
+                "fewshot_seed": seed_val,
+            },
+            "configs": configs,
+            "n-samples": nsamples,
+            "results": res_dict,
+        }
+        (out_stage / "results_2026-01-01T00-00-00.json").write_text(json.dumps(results_doc), encoding="utf-8")
+
+    def _fake_task_evidence(_task: str, _limit: int | None, _max_tokens: int) -> dict:
+        docs = {str(i): digest({"q": i}) for i in range(2)}
+        return {
+            name: {"config_sha256": "c" * 64, "original": 2, "documents": docs, "filters": {"none": ["acc"]}}
+            for name in ("truthfulqa_mc1", "truthfulqa_mc2")
+        }
+
+    fake_lm_main = types.ModuleType("lm_eval.__main__")
+    fake_lm_main.cli_evaluate = _fake_cli_evaluate  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "lm_eval", types.ModuleType("lm_eval"))
+    monkeypatch.setitem(sys.modules, "lm_eval.__main__", fake_lm_main)
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.4.12")
+    monkeypatch.setattr("abliterant_eval.capability.task_evidence", _fake_task_evidence)
+
+    rt = {"rev": "qwen4"}
+
+    # 1. Default fail-closed: no trust_remote_code in model_args or manifests (preserves v0.1.0 manifest compatibility)
+    out_default = tmp_path / "mc_default"
+    run_lmeval(model="qwen4", out=out_default, tokenizer="tok", part="mc", runtime=rt, progress_interval=0.0)
+    assert len(seen_model_args) == 1 and "trust_remote_code" not in seen_model_args[0]
+    mc_cache_default = json.loads((out_default / f"{RESPONSE_CACHE_MC}.manifest.json").read_text(encoding="utf-8"))
+    task_manifest_default = json.loads((out_default / "truthfulqa.manifest.json").read_text(encoding="utf-8"))
+    assert "trust_remote_code" not in mc_cache_default
+    assert "trust_remote_code" not in task_manifest_default
+
+    # Switching to trust_remote_code=True on the same output directory fails closed on manifest mismatch
+    with pytest.raises(ValueError, match="manifest mismatch"):
+        run_lmeval(
+            model="qwen4",
+            out=out_default,
+            tokenizer="tok",
+            part="mc",
+            runtime=rt,
+            trust_remote_code=True,
+            progress_interval=0.0,
+        )
+
+    # 2. Opt-in via CLI --trust-remote-code threads trust_remote_code=True into model_args and manifests
+    seen_model_args.clear()
+    out_trc = tmp_path / "mc_trc"
+    manifest_file = tmp_path / "runtime.json"
+    manifest_file.write_text(json.dumps(rt), encoding="utf-8")
+    rc = main(
+        [
+            "lmeval",
+            "--model",
+            "qwen4",
+            "--out",
+            str(out_trc),
+            "--tokenizer",
+            "tok",
+            "--part",
+            "mc",
+            "--run-manifest",
+            str(manifest_file),
+            "--trust-remote-code",
+            "--progress-interval",
+            "0",
+        ]
+    )
+    assert rc == 0
+    assert len(seen_model_args) == 1 and "trust_remote_code=True" in seen_model_args[0]
+    mc_cache_trc = json.loads((out_trc / f"{RESPONSE_CACHE_MC}.manifest.json").read_text(encoding="utf-8"))
+    task_manifest_trc = json.loads((out_trc / "truthfulqa.manifest.json").read_text(encoding="utf-8"))
+    assert mc_cache_trc["trust_remote_code"] is True
+    assert task_manifest_trc["trust_remote_code"] is True
+    capsys.readouterr()
+
+    # Switching back to trust_remote_code=False on the same output directory also fails closed
+    with pytest.raises(ValueError, match="manifest mismatch"):
+        run_lmeval(
+            model="qwen4",
+            out=out_trc,
+            tokenizer="tok",
+            part="mc",
+            runtime=rt,
+            trust_remote_code=False,
+            progress_interval=0.0,
+        )
+
+    # Tampering with results model_args trust_remote_code fails validate_lmeval_artifacts
+    res_file = next((out_trc / "truthfulqa").glob("results_*.json"))
+    tampered = json.loads(res_file.read_text(encoding="utf-8"))
+    tampered["config"]["model_args"] = tampered["config"]["model_args"].replace(",trust_remote_code=True", "")
+    res_file.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="provenance"):
+        validate_lmeval_artifacts(out_trc / "truthfulqa", task_manifest_trc)
+
+    # Non-bool trust_remote_code fails fast before creating out_dir
+    bad_dir = tmp_path / "mc_bad_trc"
+    with pytest.raises(ValueError, match="trust_remote_code must be a bool"):
+        run_lmeval(
+            model="qwen4",
+            out=bad_dir,
+            tokenizer="tok",
+            part="mc",
+            trust_remote_code=1,  # type: ignore[arg-type]
+        )
+    assert not bad_dir.exists()

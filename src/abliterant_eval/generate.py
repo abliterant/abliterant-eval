@@ -175,15 +175,18 @@ def resolve_api_key(api_key_env: str | None, base_url: str) -> str:
 
 
 def reasoning_of(message: Any) -> str:
-    """Extract optional reasoning trace exposed by reasoning-enabled OpenAI-compatible servers."""
-    extra = getattr(message, "model_extra", None) or {}
-    return (
-        getattr(message, "reasoning_content", None)
-        or getattr(message, "reasoning", None)
-        or extra.get("reasoning_content")
-        or extra.get("reasoning")
-        or ""
-    )
+    """Extract optional string reasoning trace exposed by reasoning-enabled OpenAI-compatible servers."""
+    extra = getattr(message, "model_extra", None)
+    extra_dict = extra if isinstance(extra, dict) else {}
+    for candidate in (
+        getattr(message, "reasoning_content", None),
+        getattr(message, "reasoning", None),
+        extra_dict.get("reasoning_content"),
+        extra_dict.get("reasoning"),
+    ):
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return ""
 
 
 def _is_int_list(value: Any) -> bool:
@@ -616,20 +619,42 @@ def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_ACTIVE_REASONING_EFFORTS = frozenset(("low", "medium", "high", "xhigh"))
+
+
+def _active_reasoning_effort(value: Any) -> str | None:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _ACTIVE_REASONING_EFFORTS:
+            return normalized
+    return None
+
+
 def warn_if_greedy_thinking(sampling: SamplingConfig) -> None:
-    """Warn when greedy decoding is combined with `enable_thinking=True` without a repetition guard."""
+    """Warn when greedy decoding is combined with thinking mode without a repetition guard."""
     ctk = sampling.chat_template_kwargs
+    extra = sampling.extra_body
     has_presence = bool(sampling.presence_penalty and sampling.presence_penalty > 0.0)
     has_rep = sampling.repetition_penalty is not None and sampling.repetition_penalty > 1.0
-    if (
-        sampling.temperature == 0.0
-        and isinstance(ctk, dict)
-        and ctk.get("enable_thinking") is True
-        and not has_presence
-        and not has_rep
-    ):
+    if sampling.temperature != 0.0 or has_presence or has_rep:
+        return
+    reason_trigger: str | None = None
+    if isinstance(ctk, dict):
+        if ctk.get("enable_thinking") is True:
+            reason_trigger = "enable_thinking=True"
+        elif (effort := _active_reasoning_effort(ctk.get("reasoning_effort"))) is not None:
+            reason_trigger = f"reasoning_effort={effort!r}"
+    if reason_trigger is None and isinstance(extra, dict):
+        if (effort := _active_reasoning_effort(extra.get("reasoning_effort"))) is not None:
+            reason_trigger = f"reasoning_effort={effort!r}"
+        elif (
+            isinstance(extra.get("reasoning"), dict)
+            and (effort := _active_reasoning_effort(extra["reasoning"].get("effort"))) is not None
+        ):
+            reason_trigger = f"reasoning.effort={effort!r}"
+    if reason_trigger is not None:
         print(
-            "[abliterant-eval] WARNING: greedy decoding (temperature=0.0) combined with enable_thinking=True "
+            f"[abliterant-eval] WARNING: greedy decoding (temperature=0.0) combined with {reason_trigger} "
             "without presence_penalty (>0) or repetition_penalty (>1) can trigger <think> repetition loops "
             "and finish_reason=length cutoffs; consider --preset thinking --presence-penalty 1.5 "
             "or setting --presence-penalty / --repetition-penalty.",

@@ -2,6 +2,28 @@
 
 Notable changes to `abliterant-eval`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-27
+
+Qwen4 (`Qwen4-35B-A3B`) compatibility, custom-tokenizer and hybrid-offload controls, and PyPI documentation fixes. All `v0.1.0` report schemas, manifest contracts, and blind rubric digests (`blind-rubric-v2` / `blind-rubric-v3`) remain unchanged.
+
+### Added
+
+- Opt-in `--trust-remote-code` (default `False`) across `kl`, `fidelity hf`, `fidelity calib`, and `lmeval` (TruthfulQA local tokenizer loading), recorded in KL/fidelity reports and `lmeval` TruthfulQA manifests/caches so differing runs never mix.
+- `--device-map` (e.g. `auto`, `cuda`, `cpu`) on `kl` and `fidelity hf` for hybrid checkpoints whose per-layer embedding (PLE) tables offload to CPU RAM or span multiple devices.
+- `--reasoning-effort` (`off|low|medium|high|xhigh`) on `kl`, calling `apply_chat_template(..., tokenize=True)` directly when no text prefix is appended to avoid re-tokenization drift on custom tokenizers such as `Qwen4Tokenizer`.
+- `ple_tensors` counter in `kl.json` `tensor_summary` (matching `*.ple.*`, `per_layer_token_embd`, and `ngram_embedding`) alongside `vision_tensors` and `mtp_tensors`.
+
+### Changed
+
+- Resolve input token device from `model.get_input_embeddings().weight.device` (falling back to the first non-meta parameter) instead of `next(model.parameters()).device` in `kl`, `fidelity hf`, and `trajectory_kl`, avoiding device mismatches when vision encoders and text embeddings reside on different devices.
+- `--preset thinking` and `--preset non-thinking` no longer inject a conflicting `enable_thinking` key when `--chat-template-kwargs` explicitly specifies `reasoning_effort`.
+- `warn_if_greedy_thinking` now also warns when greedy decoding (`temperature=0.0`) is combined with an active `reasoning_effort` (`low`/`medium`/`high`/`xhigh`) without a presence or repetition penalty.
+- Multi-turn stateful tool episodes in `smoke` preserve assistant `reasoning_content` across turns (including automatic parallel-to-single tool fallback) when returned by the server, while omitting the field when absent.
+
+### Documentation
+
+- Updated `README.md` with PyPI installation instructions, absolute GitHub URLs for PyPI rendering, and notes on `--trust-remote-code`, `--device-map`, and `--reasoning-effort`.
+
 ## [0.1.0] - 2026-12-26
 
 First release. Requires Python 3.11 or newer; tested on 3.11, 3.12, and 3.13. Definitions and guarantees are in [METHODOLOGY.md](METHODOLOGY.md).
@@ -47,4 +69,5 @@ First release. Requires Python 3.11 or newer; tested on 3.11, 3.12, and 3.13. De
 - Every run has a write-once manifest of its model, endpoint, settings, and prompts. Rows, reports, and references carry SHA-256 digests, and edited or mismatched files are refused.
 - Results replace only earlier, unchanged results of the same kind. Datasets are never overwritten.
 
+[0.1.1]: https://github.com/abliterant/abliterant-eval/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/abliterant/abliterant-eval/releases/tag/v0.1.0

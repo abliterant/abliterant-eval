@@ -523,8 +523,19 @@ class SamplingConfig:
             known = ", ".join(sorted(SAMPLING_PRESETS))
             raise ValueError(f"Unknown sampling preset {name!r}; expected one of: {known}")
         base = dict(SAMPLING_PRESETS[name])
+        preset_ctk = base.get("chat_template_kwargs")
+        if isinstance(preset_ctk, dict):
+            base["chat_template_kwargs"] = dict(preset_ctk)
         for key, value in overrides.items():
-            if value is not None:
+            if value is None:
+                continue
+            if key == "chat_template_kwargs" and isinstance(preset_ctk, dict) and isinstance(value, dict):
+                if value.get("reasoning_effort") is not None or not value:
+                    # Explicit reasoning_effort (or empty {}) replaces preset enable_thinking without conflict.
+                    base[key] = dict(value)
+                else:
+                    base[key] = {**preset_ctk, **value}
+            else:
                 base[key] = value
         return cls(**base)
 

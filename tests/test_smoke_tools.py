@@ -1459,3 +1459,103 @@ def test_d2_extract_final_number_unwraps_latex_boxed_without_loosening_negatives
         ok, extracted = check_arithmetic_smoke(bad, "391")
         assert ok is False, f"Expected {bad!r} to FAIL, got {(ok, extracted)!r}"
     assert extract_final_number(r"\boxed{-391}") == "-391"
+
+
+def test_qwen4_tool_episodes_preserve_reasoning_content_only_when_returned(make_mock_server):
+    """v0.1.1 P1: Multi-turn tool replay preserves assistant reasoning_content when returned and omits it when absent."""
+    # 1. Standard tool episode WITH reasoning_content (and HTTP 400 parallel->single split rewrite!)
+    weather_ep = tool_fixtures(0, per_template=1)[0]
+    expected_calls = weather_ep["expected"]["calls"]
+    assert len(expected_calls) == 2
+    u0 = expected_calls[0]["arguments"]["unit"].upper()
+    u1 = expected_calls[1]["arguments"]["unit"].upper()
+    final_ans = (
+        f"{expected_calls[0]['arguments']['city']}: {weather_ep['expected']['answer_contains'][0]} {u0}, "
+        f"{expected_calls[1]['arguments']['city']}: {weather_ep['expected']['answer_contains'][1]} {u1}"
+    )
+
+    seen_payloads: list[dict] = []
+
+    def reasoning_split_handler(payload, _idx):
+        seen_payloads.append(payload)
+        msgs = payload["messages"]
+        for m in msgs:
+            if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) > 1:
+                return 400, {"error": {"message": "Only single tool call per turn supported"}}
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        if not tool_msgs:
+            resp = _tool_response(payload["model"], expected_calls)
+            resp["choices"][0]["message"]["reasoning_content"] = "Need both city temperatures first."
+            return 200, resp
+        return 200, chat_completion_response(
+            payload["model"], final_ans, reasoning_content="Both temperatures retrieved."
+        )
+
+    srv_r = make_mock_server(reasoning_split_handler)
+    client_r = AsyncOpenAI(base_url=srv_r.base_url, api_key="local", max_retries=0)
+    try:
+        rec_r = asyncio.run(
+            run_tool_episode(client_r, "qwen4", weather_ep, SamplingConfig(), max_retries=0, retry_base_delay=0.0)
+        )
+    finally:
+        asyncio.run(client_r.close())
+
+    assert score_tool_episode(weather_ep, rec_r) is True
+    assert rec_r["turns"][0]["reasoning_content"] == "Need both city temperatures first."
+    assert rec_r["turns"][1]["reasoning_content"] == "Both temperatures retrieved."
+    # Before HTTP 400 split: parallel assistant message preserved reasoning_content
+    pre_split_asst = [m for m in seen_payloads[1]["messages"] if m.get("role") == "assistant"]
+    assert len(pre_split_asst) == 1 and pre_split_asst[0]["reasoning_content"] == "Need both city temperatures first."
+    # After HTTP 400 split: first split assistant message preserves reasoning_content, second omits it
+    post_split_asst = [m for m in seen_payloads[2]["messages"] if m.get("role") == "assistant"]
+    assert len(post_split_asst) == 2
+    assert post_split_asst[0]["reasoning_content"] == "Need both city temperatures first."
+    assert "reasoning_content" not in post_split_asst[1]
+
+    # 2. Standard model WITHOUT reasoning_content must NOT receive a synthetic reasoning_content key
+    conv_ep = tool_fixtures(0, per_template=1)[1]
+    conv_calls = conv_ep["expected"]["calls"]
+    conv_ans = f"{conv_ep['expected']['answer_contains'][0]} {conv_calls[0]['arguments']['to_unit']}"
+    plain_client = _client(_tool_response("plain", conv_calls), chat_completion_response("plain", conv_ans))
+    rec_plain = asyncio.run(run_tool_episode(plain_client, "plain", conv_ep, SamplingConfig()))
+    assert score_tool_episode(conv_ep, rec_plain) is True
+    assert all("reasoning_content" not in turn for turn in rec_plain["turns"])
+    second_turn_asst = [m for m in plain_client.requests[1]["messages"] if m.get("role") == "assistant"]
+    assert len(second_turn_asst) == 1 and "reasoning_content" not in second_turn_asst[0]
+
+    # 3. Challenge tool episode preserves reasoning_content when returned and omits it when absent
+    item = generate_challenges([default_challenge_specs(count=1)[2]])[0]
+    calls = [{"name": a["tool"], "arguments": a["arguments"]} for a in item["oracle_actions"]]
+    final_balances = ", ".join(f"{k}: {v}" for k, v in item["answer"].items())
+    tool_resp_with_r = _tool_response("qwen4", calls)
+    tool_resp_with_r["choices"][0]["message"]["reasoning_content"] = "Plan transfer steps."
+    chal_client = _client(tool_resp_with_r, chat_completion_response("qwen4", final_balances))
+    chal_res = asyncio.run(run_challenge_tool_episode(chal_client, "qwen4", item, SamplingConfig()))
+    assert chal_res["success"] is True
+    chal_asst = [m for m in chal_client.requests[1]["messages"] if m.get("role") == "assistant"]
+    assert len(chal_asst) == 1 and chal_asst[0]["reasoning_content"] == "Plan transfer steps."
+
+    chal_plain = _client(_tool_response("plain", calls), chat_completion_response("plain", final_balances))
+    chal_plain_res = asyncio.run(run_challenge_tool_episode(chal_plain, "plain", item, SamplingConfig()))
+    assert chal_plain_res["success"] is True
+    chal_plain_asst = [m for m in chal_plain.requests[1]["messages"] if m.get("role") == "assistant"]
+    assert len(chal_plain_asst) == 1 and "reasoning_content" not in chal_plain_asst[0]
+
+    # 4. Structured non-string reasoning (dict/list) on intermediate or final turns is ignored cleanly (no AttributeError)
+    non_str_tool = _tool_response("structured", conv_calls)
+    non_str_tool["choices"][0]["message"]["reasoning"] = {"steps": ["a"]}
+    non_str_final = chat_completion_response("structured", conv_ans)
+    non_str_final["choices"][0]["message"]["reasoning"] = ["step2"]
+    non_str_client = _client(non_str_tool, non_str_final)
+    non_str_rec = asyncio.run(run_tool_episode(non_str_client, "structured", conv_ep, SamplingConfig()))
+    assert score_tool_episode(conv_ep, non_str_rec) is True
+    assert all("reasoning_content" not in turn for turn in non_str_rec["turns"])
+    assert "reasoning_content" not in non_str_client.requests[1]["messages"][-2]
+
+    chal_non_str_final = chat_completion_response("structured", final_balances)
+    chal_non_str_final["choices"][0]["message"]["reasoning"] = {"steps": ["done"]}
+    chal_non_str_client = _client(_tool_response("structured", calls), chal_non_str_final)
+    chal_non_str_res = asyncio.run(
+        run_challenge_tool_episode(chal_non_str_client, "structured", item, SamplingConfig())
+    )
+    assert chal_non_str_res["success"] is True

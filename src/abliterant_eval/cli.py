@@ -598,6 +598,7 @@ def _cmd_lmeval(args: argparse.Namespace) -> int:
         model=args.model,
         base_url=args.base_url,
         tokenizer=args.tokenizer,
+        trust_remote_code=args.trust_remote_code,
         part=args.part,
         tasks=tasks_list,
         limit_mmlu=args.limit_mmlu,
@@ -618,6 +619,7 @@ def _cmd_lmeval(args: argparse.Namespace) -> int:
         out=args.out,
         base_url=args.base_url,
         tokenizer=args.tokenizer,
+        trust_remote_code=args.trust_remote_code,
         part=args.part,
         tasks=tasks_list,
         limit_mmlu=args.limit_mmlu,
@@ -806,8 +808,11 @@ def _cmd_kl(args: argparse.Namespace) -> int:
         system_prompt=args.system_prompt,
         prefix=args.prefix,
         enable_thinking=args.enable_thinking,
+        reasoning_effort=args.reasoning_effort,
         prefix_check_path=args.prefix_check,
         batch_size=args.batch_size,
+        device_map=args.device_map,
+        trust_remote_code=args.trust_remote_code,
     )
     _print_json(result)
     return 0
@@ -825,6 +830,7 @@ def _cmd_fidelity(args: argparse.Namespace) -> int:
             gen_tokens=args.gen_tokens,
             eval_tokens=args.eval_tokens,
             no_generate=args.no_generate,
+            trust_remote_code=args.trust_remote_code,
         )
     elif args.backend == "vllm":
         from abliterant_eval.fidelity.vllm_fidelity import run_vllm_fidelity
@@ -852,6 +858,8 @@ def _cmd_fidelity(args: argparse.Namespace) -> int:
             k=args.k,
             n_seq=args.n_seq,
             model_class=args.model_class,
+            device_map=args.device_map,
+            trust_remote_code=args.trust_remote_code,
             out=args.out,
         )
     elif args.backend == "mlx":
@@ -1103,6 +1111,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_lm.add_argument("--out", required=True)
     p_lm.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     p_lm.add_argument("--tokenizer", default=None)
+    p_lm.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Opt in to trust_remote_code=True when loading the local Hugging Face tokenizer for TruthfulQA",
+    )
     p_lm.add_argument("--part", choices=["gen", "mc", "all", "mmlu_pro", "gsm8k", "ifeval"], default="all")
     p_lm.add_argument(
         "--tasks",
@@ -1273,8 +1286,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_kl.add_argument("--prefix", default="")
     p_kl.add_argument("--enable-thinking", dest="enable_thinking", action="store_true", default=None)
     p_kl.add_argument("--no-enable-thinking", dest="enable_thinking", action="store_false")
+    p_kl.add_argument(
+        "--reasoning-effort",
+        choices=["off", "low", "medium", "high", "xhigh"],
+        default=None,
+        help="Optional reasoning_effort passed to tokenizer.apply_chat_template (mutually exclusive with --enable-thinking/--no-enable-thinking)",
+    )
     p_kl.add_argument("--prefix-check", default=None)
     p_kl.add_argument("--batch-size", type=int, default=16)
+    p_kl.add_argument(
+        "--device-map",
+        default=None,
+        help="Transformers device_map (e.g. auto, cuda, cpu; default uses cuda when available else cpu)",
+    )
+    p_kl.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Opt in to trust_remote_code=True for custom Hugging Face tokenizers/models (default: False)",
+    )
     p_kl.set_defaults(func=_cmd_kl)
 
     # fidelity
@@ -1298,6 +1327,11 @@ def build_parser() -> argparse.ArgumentParser:
     f_cal.add_argument("--gen-tokens", type=int, default=2048)
     f_cal.add_argument("--eval-tokens", type=int, default=1024)
     f_cal.add_argument("--no-generate", action="store_true")
+    f_cal.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Opt in to trust_remote_code=True for custom Hugging Face tokenizers and vLLM models (default: False)",
+    )
     f_cal.set_defaults(func=_cmd_fidelity)
 
     f_vllm = fsub.add_parser("vllm", help="Teacher-forced fidelity via vLLM")
@@ -1329,6 +1363,16 @@ def build_parser() -> argparse.ArgumentParser:
     f_hf.add_argument("--k", type=int, default=64)
     f_hf.add_argument("--n-seq", type=int, default=64)
     f_hf.add_argument("--model-class", choices=["auto", "causal-lm", "image-text-to-text"], default="auto")
+    f_hf.add_argument(
+        "--device-map",
+        default=None,
+        help="Transformers device_map (e.g. auto, cuda, cpu; default uses cuda when available else cpu)",
+    )
+    f_hf.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Opt in to trust_remote_code=True for custom Hugging Face models (default: False)",
+    )
     f_hf.add_argument("--out", default=None)
     f_hf.set_defaults(func=_cmd_fidelity)
 

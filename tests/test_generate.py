@@ -2044,3 +2044,67 @@ def test_a_second_interrupt_abandons_requests_that_the_first_waits_for(
     assert not _interrupted()
     assert sorted(load_rows(out)) == ["p1", "p2", "p3", "p4"]
     assert len(srv.requests) == 2 + len(items) - len(finished)  # nothing that was saved is asked for again
+
+
+def test_qwen4_preset_reasoning_effort_and_greedy_thinking_warning(capsys: pytest.CaptureFixture[str]):
+    """v0.1.1 P1: presets do not inject conflicting enable_thinking over reasoning_effort; greedy warning catches reasoning_effort."""
+    from abliterant_eval.contracts import SAMPLING_PRESETS
+    from abliterant_eval.generate import warn_if_greedy_thinking
+
+    # Explicit reasoning_effort suppresses preset enable_thinking in both thinking and non-thinking presets
+    t_high = SamplingConfig.from_preset("thinking", chat_template_kwargs={"reasoning_effort": "high"})
+    assert t_high.chat_template_kwargs == {"reasoning_effort": "high"}
+    assert "enable_thinking" not in t_high.to_request_kwargs()["extra_body"]["chat_template_kwargs"]
+    assert t_high.max_tokens == 16384
+
+    nt_off = SamplingConfig.from_preset(
+        "non-thinking", chat_template_kwargs={"reasoning_effort": "off", "preserve_thinking": True}
+    )
+    assert nt_off.chat_template_kwargs == {"reasoning_effort": "off", "preserve_thinking": True}
+
+    # Unrelated template kwargs still inherit preset enable_thinking; empty {} clears it; global presets stay immutable
+    t_preserve = SamplingConfig.from_preset("thinking", chat_template_kwargs={"preserve_thinking": True})
+    assert t_preserve.chat_template_kwargs == {"enable_thinking": True, "preserve_thinking": True}
+    t_clear = SamplingConfig.from_preset("thinking", chat_template_kwargs={})
+    assert t_clear.chat_template_kwargs == {}
+    t_default = SamplingConfig.from_preset("thinking")
+    assert t_default.chat_template_kwargs == {"enable_thinking": True}
+    assert SAMPLING_PRESETS["thinking"]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert SAMPLING_PRESETS["non-thinking"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # warn_if_greedy_thinking catches active reasoning_effort levels under temperature=0.0 without penalties
+    for effort in ("low", "medium", "high", "xhigh", "HIGH"):
+        warn_if_greedy_thinking(SamplingConfig.from_preset("greedy", chat_template_kwargs={"reasoning_effort": effort}))
+        err = capsys.readouterr().err
+        assert f"greedy decoding (temperature=0.0) combined with reasoning_effort={effort.lower()!r}" in err
+
+    # Also catches reasoning_effort and reasoning.effort passed via extra_body
+    warn_if_greedy_thinking(SamplingConfig.from_preset("greedy", extra_body={"reasoning_effort": "high"}))
+    assert "greedy decoding (temperature=0.0) combined with reasoning_effort='high'" in capsys.readouterr().err
+    warn_if_greedy_thinking(SamplingConfig.from_preset("greedy", extra_body={"reasoning": {"effort": "medium"}}))
+    assert "greedy decoding (temperature=0.0) combined with reasoning.effort='medium'" in capsys.readouterr().err
+
+    # Off / non-greedy / presence_penalty > 0 / repetition_penalty > 1 stay silent
+    for safe_cfg in (
+        SamplingConfig.from_preset("greedy", chat_template_kwargs={"reasoning_effort": "off"}),
+        SamplingConfig.from_preset("greedy", extra_body={"reasoning_effort": "off"}),
+        SamplingConfig.from_preset("greedy", extra_body={"reasoning": {"effort": "off"}}),
+        SamplingConfig.from_preset("greedy", presence_penalty=1.5, chat_template_kwargs={"reasoning_effort": "high"}),
+        SamplingConfig.from_preset(
+            "greedy", repetition_penalty=1.1, chat_template_kwargs={"reasoning_effort": "xhigh"}
+        ),
+        SamplingConfig.from_preset("sampled", chat_template_kwargs={"reasoning_effort": "high"}),
+    ):
+        warn_if_greedy_thinking(safe_cfg)
+        assert capsys.readouterr().err == ""
+
+    # reasoning_of ignores structured non-string reasoning fields cleanly without crashing split_thinking
+    from types import SimpleNamespace
+
+    from abliterant_eval.generate import reasoning_of
+
+    assert reasoning_of(SimpleNamespace(reasoning={"steps": ["a"]}, model_extra={})) == ""
+    assert (
+        reasoning_of(SimpleNamespace(reasoning=["step1"], model_extra={"reasoning_content": "real trace"}))
+        == "real trace"
+    )

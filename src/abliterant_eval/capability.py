@@ -358,10 +358,19 @@ def _runner_matches(model_args: Any, manifest: dict[str, Any]) -> bool:
     endpoint = {"local-chat-completions": "chat/completions", "local-completions": "completions"}.get(
         manifest.get("runner_model")
     )
+    expected_trc = bool(manifest.get("trust_remote_code", False))
+    actual_trc_raw = args.get("trust_remote_code")
+    if isinstance(actual_trc_raw, bool):
+        actual_trc = actual_trc_raw
+    elif isinstance(actual_trc_raw, str):
+        actual_trc = actual_trc_raw.strip().lower() == "true"
+    else:
+        actual_trc = False
     return (
         endpoint is not None
         and args.get("model") == manifest["model"]
         and args.get("base_url") == f"{manifest['base_url'].rstrip('/')}/{endpoint}"
+        and actual_trc == expected_trc
     )
 
 
@@ -833,6 +842,7 @@ def validate_lmeval_options(
     model: str,
     base_url: str = DEFAULT_BASE_URL,
     tokenizer: str | None = None,
+    trust_remote_code: bool = False,
     part: str = "all",
     tasks: Sequence[str] | None = None,
     limit_mmlu: int = 20,
@@ -847,6 +857,8 @@ def validate_lmeval_options(
     progress_jsonl: str | Path | None = None,
 ) -> tuple[str, list[str]]:
     """Validate all `lmeval` CLI/API options before waiting on servers or touching any output directory."""
+    if type(trust_remote_code) is not bool:
+        raise ValueError(f"trust_remote_code must be a bool (got {trust_remote_code!r})")
     cfg = sampling or SamplingConfig.from_preset("default")
     validate_sampling_config(cfg)
     validate_runtime(runtime)
@@ -880,6 +892,7 @@ def run_lmeval(
     out: str | Path,
     base_url: str = DEFAULT_BASE_URL,
     tokenizer: str | None = None,
+    trust_remote_code: bool = False,
     part: str = "all",
     tasks: Sequence[str] | None = None,
     limit_mmlu: int = 20,
@@ -904,6 +917,7 @@ def run_lmeval(
         model=model,
         base_url=base_url,
         tokenizer=tokenizer,
+        trust_remote_code=trust_remote_code,
         part=part,
         tasks=tasks,
         limit_mmlu=limit_mmlu,
@@ -961,7 +975,7 @@ def run_lmeval(
             gen_cache_args = ["--use_cache", str(gen_cache / "responses")]
         if has_mc:
             mc_cache = out_dir / RESPONSE_CACHE_MC
-            mc_cache_binding = {
+            mc_cache_binding: dict[str, Any] = {
                 "protocol": "lmeval-response-cache-v1",
                 "part": "mc",
                 "model": model,
@@ -972,6 +986,8 @@ def run_lmeval(
                 "tokenizer": tokenizer,
                 "concurrency": concurrency,
             }
+            if trust_remote_code:
+                mc_cache_binding["trust_remote_code"] = True
             bind_run(mc_cache, mc_cache_binding)
             mc_cache.mkdir(parents=True, exist_ok=True)
             mc_cache_args = ["--use_cache", str(mc_cache / "responses")]
@@ -987,7 +1003,7 @@ def run_lmeval(
     def _run_task(
         directory: Path, task: str, limit: int | None, argv: list[str], *, runner_model: str
     ) -> dict[str, Any]:
-        manifest = {
+        manifest: dict[str, Any] = {
             "protocol": "lmeval-task-v1",
             "model": model,
             "base_url": normalized_base_url,
@@ -1005,6 +1021,8 @@ def run_lmeval(
             "num_fewshot": 0 if limit is not None else None,
             "evidence": task_evidence(task, limit, cfg.max_tokens),
         }
+        if runner_model == "local-completions" and trust_remote_code:
+            manifest["trust_remote_code"] = True
 
         def evaluate(stage: Path) -> None:
             if limit is not None:
@@ -1041,6 +1059,8 @@ def run_lmeval(
                     f"model={model},base_url={normalized_base_url}/completions,num_concurrent={concurrency},"
                     f"max_retries=3,tokenizer_backend=huggingface,tokenizer={tokenizer},tokenized_requests=True"
                 )
+                if trust_remote_code:
+                    comp_args += ",trust_remote_code=True"
                 outputs["truthfulqa"] = _run_task(
                     out_dir / "truthfulqa",
                     "truthfulqa_mc1,truthfulqa_mc2",

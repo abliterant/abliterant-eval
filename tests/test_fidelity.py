@@ -1229,26 +1229,36 @@ def test_truncating_a_reference_keeps_the_mass_it_drops(tmp_path):
 
 
 def test_kl_tensor_summary_counts_vision_mtp_and_missing_vs_base():
-    """P1-7: tensor_summary reports aggregate counts (including vision/MTP/missing-vs-base) without exposing key names."""
+    """P1-7 + v0.1.1: tensor_summary reports aggregate counts (including vision/MTP/PLE/missing-vs-base) without exposing key names."""
     base_keys = {
         "model.embed_tokens.weight",
         "model.layers.0.self_attn.q_proj.weight",
+        "model.simple.weight",
         "lm_head.weight",
         "model.visual.patch_embed.proj.weight",
         "vision_tower.vision_model.embeddings.weight",
         "multi_modal_projector.linear_1.weight",
         "mtp.fc.weight",
         "mtp.layers.0.mlp.weight",
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        "model.language_model.layers.1.ple.conv1d.weight",
+        "per_layer_token_embd.weight",
+        "model.ngram_embedding.weight",
     }
-    cand_keys = base_keys - {"mtp.fc.weight", "mtp.layers.0.mlp.weight"}
+    cand_keys = base_keys - {
+        "mtp.fc.weight",
+        "mtp.layers.0.mlp.weight",
+        "model.language_model.layers.1.ple.conv1d.weight",
+    }
 
     base_summary = kl.tensor_summary(base_keys, {"model.embed_tokens.weight", "lm_head.weight"}, ["mtp.fc.weight"])
     assert base_summary == {
-        "stored_tensors": 8,
+        "stored_tensors": 13,
         "loaded_tensors": 2,
         "unexpected_keys_count": 1,
         "vision_tensors": 3,
         "mtp_tensors": 2,
+        "ple_tensors": 4,
         "missing_vs_base_keys_count": 0,
     }
     cand_summary = kl.tensor_summary(
@@ -1258,12 +1268,13 @@ def test_kl_tensor_summary_counts_vision_mtp_and_missing_vs_base():
         base_stored_keys=base_keys,
     )
     assert cand_summary == {
-        "stored_tensors": 6,
+        "stored_tensors": 10,
         "loaded_tensors": 2,
         "unexpected_keys_count": 0,
         "vision_tensors": 3,
         "mtp_tensors": 0,
-        "missing_vs_base_keys_count": 2,
+        "ple_tensors": 3,
+        "missing_vs_base_keys_count": 3,
     }
     # Verify aggregate-only output contains zero tensor key names
     dumped = json.dumps({"base": base_summary, "cand": cand_summary})
@@ -1280,10 +1291,12 @@ def test_kl_tensor_summary_counts_vision_mtp_and_missing_vs_base():
         "unexpected_keys_count": 0,
         "vision_tensors": None,
         "mtp_tensors": None,
+        "ple_tensors": None,
         "missing_vs_base_keys_count": None,
     }
     against_pickled_base = kl.tensor_summary(cand_keys, {"lm_head.weight"}, [], base_stored_keys=set())
-    assert against_pickled_base["stored_tensors"] == 6
+    assert against_pickled_base["stored_tensors"] == 10
+    assert against_pickled_base["ple_tensors"] == 3
     assert against_pickled_base["missing_vs_base_keys_count"] is None
 
 
@@ -1976,3 +1989,705 @@ def test_fidelity_missing_local_model_raises_crisp_file_not_found(backends, tmp_
     assert backends.evaluate("hf", model="Qwen/Qwen3.5-4B", k=2)["model"] == "Qwen3.5-4B"
     with pytest.raises(FileNotFoundError, match="Local model directory not found"):
         backends.evaluate("onnx", model="org/nonexistent-onnx-repo")
+
+
+def test_qwen4_input_embedding_device_prefers_text_embeddings_and_skips_meta():
+    """v0.1.1 P0: input_embedding_device resolves get_input_embeddings().weight.device over visual/meta params."""
+
+    class SplitMultimodal:
+        def get_input_embeddings(self):
+            return NS(weight=NS(device="cuda:1"))
+
+        def parameters(self):
+            yield NS(device="cuda:0")  # e.g., model.visual first
+
+    assert kl.input_embedding_device(SplitMultimodal()) == "cuda:1"
+
+    class MetaEmbeddingsWithCpuParam:
+        def get_input_embeddings(self):
+            return NS(weight=NS(device=NS(type="meta")))
+
+        def parameters(self):
+            yield NS(device=NS(type="meta"))
+            yield NS(device="cpu")
+
+    assert kl.input_embedding_device(MetaEmbeddingsWithCpuParam()) == "cpu"
+
+    class NotImplEmbeddings:
+        def get_input_embeddings(self):
+            raise NotImplementedError
+
+        def parameters(self):
+            yield NS(device="meta")
+            yield NS(device="cuda:0")
+
+    assert kl.input_embedding_device(NotImplEmbeddings()) == "cuda:0"
+
+    class AllMeta:
+        def parameters(self):
+            yield NS(device="meta")
+
+    assert kl.input_embedding_device(AllMeta(), default="cpu") == "cpu"
+
+    class QuantizedBufferOnly:
+        def get_input_embeddings(self):
+            return NS(buffers=lambda: iter([NS(device="cuda:0")]))
+
+        def parameters(self):
+            return iter(())
+
+        def buffers(self):
+            yield NS(device="cuda:0")
+
+    assert kl.input_embedding_device(QuantizedBufferOnly(), default="cpu") == "cuda:0"
+
+
+def test_qwen4_trust_remote_code_and_device_map_across_kl_and_hf_fidelity(tmp_path: Path, monkeypatch, capsys):
+    """v0.1.1 P0: --trust-remote-code (fail-closed default) and --device-map flow cleanly through kl and fidelity hf."""
+    from abliterant_eval.cli import main
+
+    calls: dict[str, list[dict[str, object]]] = {"config": [], "model": [], "tokenizer": []}
+    seen_devices: list[object] = []
+
+    class FakeModel:
+        is_quantized = False
+
+        def eval(self):
+            return self
+
+        def get_input_embeddings(self):
+            return NS(weight=NS(device="cuda:1"))
+
+        def get_output_embeddings(self):
+            return NS(weight=None)
+
+        def named_parameters(self, **kw):
+            return []
+
+        def state_dict(self):
+            return {}
+
+        def parameters(self):
+            # Visual encoder sits on cuda:0 while text embeddings sit on cuda:1
+            yield NS(device="cuda:0")
+
+        def __call__(self, input_ids, use_cache=False):
+            seen_devices.append(getattr(input_ids, "device", None))
+            return NS(logits=_tensor([[[2.0, 1.0, 0.0], [0.0, 1.0, 2.0]]])[:, : input_ids.shape[1], :])
+
+    class DeviceTensor(_Tensor):
+        device = "cpu"
+
+    def _make_tensor(value, dtype=None, device="cpu"):
+        arr = np.asarray(value, dtype=dtype).view(DeviceTensor)
+        arr.device = device
+        return arr
+
+    class FakeTokenizer:
+        pad_token = "pad"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return [0, 1]
+
+    class FakeAutoConfig:
+        @staticmethod
+        def from_pretrained(path, **kw):
+            calls["config"].append({"path": path, **kw})
+            return NS(architectures=["Qwen4MoeForConditionalGeneration"], vision_config={})
+
+    class FakeAutoImageText:
+        @staticmethod
+        def from_pretrained(path, **kw):
+            calls["model"].append({"path": path, **kw})
+            return FakeModel(), {"missing_keys": [], "mismatched_keys": [], "unexpected_keys": []}
+
+    class FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(path, **kw):
+            calls["tokenizer"].append({"path": path, **kw})
+            return FakeTokenizer()
+
+    functional = NS(
+        log_softmax=lambda x, dim: x - np.logaddexp.reduce(x, axis=dim, keepdims=True),
+        kl_div=lambda cand, base, **kw: NS(item=lambda: 0.0),
+    )
+    torch = NS(
+        bfloat16="bf16",
+        long=np.int64,
+        cuda=NS(is_available=lambda: False, empty_cache=lambda: None),
+        inference_mode=contextlib.nullcontext,
+        tensor=_make_tensor,
+        stack=np.stack,
+        log_softmax=functional.log_softmax,
+        logsumexp=lambda x, dim: np.logaddexp.reduce(x, axis=dim),
+        nn=NS(functional=functional),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", torch.nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", functional)
+    monkeypatch.setitem(sys.modules, "safetensors", NS(safe_open=None))
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        NS(
+            AutoConfig=FakeAutoConfig,
+            AutoModelForCausalLM=FakeAutoImageText,
+            AutoModelForImageTextToText=FakeAutoImageText,
+            AutoTokenizer=FakeAutoTokenizer,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "transformers.utils", NS(cached_file=lambda p, f: str(Path(p) / f)))
+    monkeypatch.setattr(kl, "_check_files", lambda root: {"w": "model.safetensors"})
+    monkeypatch.setattr(kl, "_require_finite_tensors", lambda *a, **kw: None)
+
+    base_dir = tmp_path / "qwen4_base"
+    base_dir.mkdir()
+    _safetensors(base_dir / "model.safetensors", "w")
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text('["hello"]', encoding="utf-8")
+
+    # 1. Default fail-closed: trust_remote_code is NOT enabled and device_map falls back to cpu (cuda unavailable)
+    out_default = tmp_path / "kl_default.json"
+    res_default = kl.run_first_token_kl(
+        base=base_dir,
+        models=[("same", str(base_dir))],
+        prompts_path=prompts,
+        out=out_default,
+    )
+    assert res_default["trust_remote_code"] is False
+    assert res_default["device_map"] is None
+    assert all("trust_remote_code" not in c for c in calls["config"] + calls["model"] + calls["tokenizer"])
+    assert all(c["device_map"] == "cpu" for c in calls["model"])
+    assert seen_devices == ["cuda:1", "cuda:1"]  # used input_embedding_device, NOT visual's cuda:0
+
+    # 2. Explicit CLI --device-map auto --trust-remote-code forwards both everywhere
+    for bucket in calls.values():
+        bucket.clear()
+    seen_devices.clear()
+    out_cli = tmp_path / "kl_cli.json"
+    rc = main(
+        [
+            "kl",
+            "--base",
+            str(base_dir),
+            "--models",
+            f"same={base_dir}",
+            "--prompts",
+            str(prompts),
+            "--out",
+            str(out_cli),
+            "--device-map",
+            "auto",
+            "--trust-remote-code",
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(out_cli.read_text(encoding="utf-8"))
+    assert doc["trust_remote_code"] is True and doc["device_map"] == "auto"
+    assert calls["config"] and all(c.get("trust_remote_code") is True for c in calls["config"])
+    assert calls["model"] and all(
+        c.get("trust_remote_code") is True and c["device_map"] == "auto" for c in calls["model"]
+    )
+    assert calls["tokenizer"] and all(c.get("trust_remote_code") is True for c in calls["tokenizer"])
+    capsys.readouterr()
+
+    # 3. fidelity hf CLI --device-map auto --trust-remote-code forwards to load_hf_model and uses input_embedding_device
+    for bucket in calls.values():
+        bucket.clear()
+    seen_devices.clear()
+    evalset = tmp_path / "evalset.json"
+    evalset.write_text(json.dumps({"sequences": [[0, 1]], "prompt_lens": [1]}), encoding="utf-8")
+    ref_path = tmp_path / "ref.npz"
+    hf_out = tmp_path / "hf.json"
+    rc_hf = main(
+        [
+            "fidelity",
+            "hf",
+            "--model",
+            str(base_dir),
+            "--evalset",
+            str(evalset),
+            "--ref",
+            str(ref_path),
+            "--save-ref",
+            "--k",
+            "2",
+            "--device-map",
+            "auto",
+            "--trust-remote-code",
+            "--out",
+            str(hf_out),
+        ]
+    )
+    assert rc_hf == 0
+    hf_doc = json.loads(hf_out.read_text(encoding="utf-8"))
+    assert hf_doc["device_map"] == "auto" and hf_doc["trust_remote_code"] is True
+    assert calls["model"][0]["device_map"] == "auto" and calls["model"][0]["trust_remote_code"] is True
+    assert seen_devices == ["cuda:1"]
+    capsys.readouterr()
+
+    # Validation failures fail fast before touching files
+    with pytest.raises(ValueError, match="device_map must be a nonempty string"):
+        kl.run_first_token_kl(
+            base=base_dir, models=[], prompts_path=prompts, out=tmp_path / "bad.json", device_map="  "
+        )
+    with pytest.raises(ValueError, match="trust_remote_code must be a bool"):
+        kl.run_first_token_kl(
+            base=base_dir,
+            models=[],
+            prompts_path=prompts,
+            out=tmp_path / "bad.json",
+            trust_remote_code="yes",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="device_map must be a nonempty string"):
+        hf_fidelity.run_hf_fidelity(
+            model=base_dir, evalset_path=evalset, ref_path=ref_path, save_ref=True, k=2, device_map=""
+        )
+
+
+def test_qwen4_kl_reasoning_effort_uses_tokenize_true_directly_and_rejects_conflicts(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """v0.1.1 P1: kl --reasoning-effort calls apply_chat_template(tokenize=True) directly, avoiding re-tokenization drift."""
+    from abliterant_eval.cli import main
+
+    template_calls: list[dict[str, object]] = []
+    seen_ids: list[list[int]] = []
+
+    class Qwen4StyleTokenizer:
+        pad_token = "pad"
+
+        def apply_chat_template(self, messages, **kwargs):
+            template_calls.append({"messages": messages, **kwargs})
+            assert kwargs.get("tokenize") is True
+            # Return BatchEncoding-like dict on second prompt to test both list[int] and dict formats
+            if len(template_calls) == 1:
+                return [101, 202, 303]
+            return {"input_ids": [101, 404, 505]}
+
+        def __call__(self, *args, **kwargs):
+            pytest.fail("tokenizer.__call__ must not re-tokenize when apply_chat_template(tokenize=True) returns IDs")
+
+    class FakeModel:
+        def get_input_embeddings(self):
+            return NS(weight=NS(device="cpu"))
+
+        def __call__(self, input_ids, use_cache=False):
+            seen_ids.append(input_ids[0].tolist())
+            return NS(logits=_tensor([[[1.0, 2.0, 3.0]]]))
+
+    functional = NS(
+        log_softmax=lambda x, dim: x - np.logaddexp.reduce(x, axis=dim, keepdims=True),
+        kl_div=lambda cand, base, **kw: NS(item=lambda: 0.0),
+    )
+    torch = NS(
+        long=np.int64,
+        cuda=NS(empty_cache=lambda: None),
+        inference_mode=contextlib.nullcontext,
+        tensor=lambda value, dtype=None, device=None: _tensor(value, dtype=dtype),
+        stack=np.stack,
+        nn=NS(functional=functional),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", torch.nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", functional)
+    monkeypatch.setitem(sys.modules, "safetensors", NS(safe_open=None))
+    monkeypatch.setitem(
+        sys.modules, "transformers", NS(AutoTokenizer=NS(from_pretrained=lambda _: Qwen4StyleTokenizer()))
+    )
+    monkeypatch.setattr(kl, "load_hf_model", lambda *a, **kw: FakeModel())
+
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text('["prompt one", "prompt two"]', encoding="utf-8")
+    out = tmp_path / "kl_effort.json"
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    _safetensors(ckpt / "model.safetensors", "w")
+    rc = main(
+        [
+            "kl",
+            "--base",
+            str(ckpt),
+            "--models",
+            f"same={ckpt}",
+            "--prompts",
+            str(prompts),
+            "--out",
+            str(out),
+            "--reasoning-effort",
+            "high",
+            "--system-prompt",
+            "",
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert doc["reasoning_effort"] == "high"
+    assert doc["enable_thinking"] is None
+    assert len(template_calls) == 2
+    assert all(c["reasoning_effort"] == "high" and "enable_thinking" not in c for c in template_calls)
+    assert all(
+        c["messages"] == [{"role": "user", "content": p}]
+        for c, p in zip(template_calls, ["prompt one", "prompt two"], strict=True)
+    )
+    assert seen_ids == [[101, 202, 303], [101, 404, 505], [101, 202, 303], [101, 404, 505]]
+    capsys.readouterr()
+
+    # Combining enable_thinking and reasoning_effort fails closed
+    with pytest.raises(ValueError, match="Cannot combine enable_thinking with reasoning_effort"):
+        kl.run_first_token_kl(
+            base=ckpt,
+            models=[],
+            prompts_path=prompts,
+            out=tmp_path / "conflict.json",
+            enable_thinking=True,
+            reasoning_effort="high",
+        )
+    with pytest.raises(ValueError, match="Unsupported reasoning_effort"):
+        kl.run_first_token_kl(
+            base=ckpt,
+            models=[],
+            prompts_path=prompts,
+            out=tmp_path / "bad_effort.json",
+            reasoning_effort="turbo",
+        )
+
+    # Backward-compatible fallbacks: tokenize=True raising TypeError, string-only stub, and non-empty prefix
+    class FallbackTokenizer:
+        def apply_chat_template(self, messages, *, tokenize=False, **kwargs):
+            if tokenize:
+                raise TypeError("tokenize=True unsupported")
+            return f"rendered:{messages[-1]['content']}:{kwargs.get('reasoning_effort')}"
+
+    assert kl.render_chat_inputs(FallbackTokenizer(), ["hi"], reasoning_effort="off") == ["rendered:hi:off"]
+    assert kl.render_chat_inputs(FallbackTokenizer(), ["hi"], prefix="</think>", reasoning_effort="high") == [
+        "rendered:hi:high</think>"
+    ]
+
+    # Generic Mapping (UserDict without .input_ids) and NumPy integer IDs extract cleanly
+    from collections import UserDict
+
+    assert kl._extract_token_ids(UserDict({"input_ids": [10, 20, 30]})) == [10, 20, 30]
+    assert kl._extract_token_ids([np.int64(10), np.int64(20)]) == [10, 20]
+
+
+def test_qwen4_multidevice_hf_fidelity_and_trajectory_kl_respect_output_logits_device(tmp_path: Path, monkeypatch):
+    """Reviewer HIGH #1 & #2: sharded embed_tokens != lm_head devices succeed in hf_fidelity (save_ref + eval + MPS) and trajectory_kl."""
+
+    class StrictDeviceTensor(np.ndarray):
+        device: str = "cpu"
+
+        def __new__(cls, input_array, device="cpu", dtype=None):
+            obj = np.asarray(input_array, dtype=dtype).view(cls)
+            obj.device = str(device)
+            return obj
+
+        def __array_finalize__(self, obj):
+            if obj is not None:
+                self.device = getattr(obj, "device", "cpu")
+
+        def to(self, device=None, dtype=None):
+            return StrictDeviceTensor(self, device=self.device if device is None else device, dtype=dtype)
+
+        def cpu(self):
+            return StrictDeviceTensor(self, device="cpu")
+
+        def numpy(self):
+            return np.asarray(self)
+
+        def float(self):
+            return StrictDeviceTensor(self.astype(np.float32), device=self.device)
+
+        def double(self):
+            if self.device.startswith("mps"):
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            return StrictDeviceTensor(self.astype(np.float64), device=self.device)
+
+        def _require_same_device(self, other, op: str):
+            other_dev = getattr(other, "device", None)
+            if other_dev is not None and other_dev != self.device:
+                raise RuntimeError(
+                    f"Expected all tensors to be on the same device for {op}, got {self.device} and {other_dev}"
+                )
+
+        def gather(self, dim, index):
+            self._require_same_device(index, "gather")
+            return StrictDeviceTensor(
+                np.take_along_axis(np.asarray(self), np.asarray(index), axis=dim), device=self.device
+            )
+
+        def topk(self, k, dim):
+            ids = np.argsort(-np.asarray(self), axis=dim)[:, :k]
+            return self.gather(dim, StrictDeviceTensor(ids, device=self.device)), StrictDeviceTensor(
+                ids, device=self.device
+            )
+
+        def scatter_(self, dim, index, value):
+            self._require_same_device(index, "scatter_")
+            np.put_along_axis(np.asarray(self), np.asarray(index), value, axis=dim)
+            return self
+
+        def argmax(self, dim=-1):
+            return StrictDeviceTensor(np.argmax(np.asarray(self), axis=dim), device=self.device)
+
+        def index_select(self, dim, index):
+            self._require_same_device(index, "index_select")
+            return StrictDeviceTensor(np.take(np.asarray(self), np.asarray(index), axis=dim), device=self.device)
+
+        def __eq__(self, other):
+            self._require_same_device(other, "eq")
+            return StrictDeviceTensor(np.asarray(self) == np.asarray(other), device=self.device)
+
+    torch_stub = NS(
+        nn=NS(Module=object),
+        Tensor=StrictDeviceTensor,
+        long=np.int64,
+        inference_mode=contextlib.nullcontext,
+        tensor=lambda value, device="cpu", dtype=None: StrictDeviceTensor(value, device=device, dtype=dtype),
+        log_softmax=lambda x, dim: StrictDeviceTensor(
+            np.asarray(x) - np.logaddexp.reduce(np.asarray(x), axis=dim, keepdims=True), device=x.device
+        ),
+        logsumexp=lambda x, dim: StrictDeviceTensor(np.logaddexp.reduce(np.asarray(x), axis=dim), device=x.device),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch_stub)
+
+    table = np.array([[2.0, 1.0, 0.0], [0.0, 1.0, 2.0]], dtype=np.float32)
+
+    def _make_sharded_hf(embed_dev: str, head_dev: str):
+        class ShardedHF:
+            def get_input_embeddings(self):
+                return NS(weight=NS(device=embed_dev))
+
+            def get_output_embeddings(self):
+                return NS(weight=NS(device=head_dev))
+
+            def parameters(self):
+                yield NS(device="cuda:7")  # e.g. vision tower on a third device
+
+            def __call__(self, input_ids, use_cache=False):
+                assert input_ids.device == embed_dev
+                return NS(logits=StrictDeviceTensor(table[np.asarray(input_ids)], device=head_dev))
+
+        return ShardedHF()
+
+    model_dir = tmp_path / "sharded_model"
+    model_dir.mkdir()
+    evalset = tmp_path / "evalset.json"
+    evalset.write_text(json.dumps({"sequences": [[0, 1, 0]], "prompt_lens": [1]}), encoding="utf-8")
+    ref = tmp_path / "ref.npz"
+
+    # 1a. embed=cuda:0, lm_head=cuda:1 — both save_ref=True and save_ref=False pass strict device checks
+    monkeypatch.setattr(hf_fidelity, "load_hf_model", lambda *a, **kw: _make_sharded_hf("cuda:0", "cuda:1"))
+    r_save = hf_fidelity.run_hf_fidelity(
+        model=model_dir, evalset_path=evalset, ref_path=ref, save_ref=True, k=2, device_map="auto"
+    )
+    assert r_save["reference"] is True and r_save["positions"] == 2
+    r_eval = hf_fidelity.run_hf_fidelity(
+        model=model_dir, evalset_path=evalset, ref_path=ref, save_ref=False, k=2, device_map="auto"
+    )
+    assert r_eval["top1_agreement"] == 1.0 and r_eval["kl_topk_mean"] == pytest.approx(0.0, abs=1e-6)
+
+    # 1b. embed=cpu, lm_head=mps:0 — uses float32 (no MPS float64 TypeError)
+    monkeypatch.setattr(hf_fidelity, "load_hf_model", lambda *a, **kw: _make_sharded_hf("cpu", "mps:0"))
+    r_mps = hf_fidelity.run_hf_fidelity(
+        model=model_dir, evalset_path=evalset, ref_path=tmp_path / "ref_mps.npz", save_ref=True, k=2, device_map="auto"
+    )
+    assert r_mps["reference"] is True and r_mps["positions"] == 2
+
+    # 2. trajectory_kl.forward_logits on sharded embed=cuda:0, lm_head=cuda:1 across all 3 logits_to_keep variants
+    traj_mod = runpy.run_module("abliterant_eval.fidelity.trajectory_kl", alter_sys=True)
+    forward_logits = traj_mod["forward_logits"]
+    inp = StrictDeviceTensor([[0, 1, 0]], device="cpu")
+    mask = StrictDeviceTensor([[1, 1, 1]], device="cpu")
+    keep = StrictDeviceTensor([0, 2], device="cpu")
+
+    class BaseShardedTraj:
+        training = False
+
+        def eval(self):
+            return self
+
+        def modules(self):
+            return [self]
+
+        def named_parameters(self):
+            return []
+
+        def get_input_embeddings(self):
+            return NS(weight=NS(device="cuda:0"))
+
+        def parameters(self):
+            yield NS(device="cuda:0")
+            yield NS(device="cuda:1")
+
+    # 2a. Tied embed_tokens + lm_head on cuda:0 with final layers/norm on cuda:1 or cpu (matches transformers slice_logits_to_keep)
+    class ShardedSplitNormHead(BaseShardedTraj):
+        def __init__(self, norm_dev: str, head_dev: str) -> None:
+            self._norm_dev = norm_dev
+            self._head_dev = head_dev
+
+        def get_output_embeddings(self):
+            return NS(weight=NS(device=self._head_dev))
+
+        def parameters(self):
+            yield NS(device="cuda:0")
+            yield NS(device=self._norm_dev)
+            yield NS(device=self._head_dev)
+
+        def forward(self, input_ids, attention_mask, logits_to_keep=None, use_cache=False, return_dict=True):
+            assert input_ids.device == "cuda:0" and attention_mask.device == "cuda:0"
+            hidden = StrictDeviceTensor(table[np.asarray(input_ids)], device=self._norm_dev)
+            if logits_to_keep is not None:
+                # Mirrors transformers.modeling_utils.slice_logits_to_keep before lm_head device alignment
+                hidden = hidden.index_select(1, logits_to_keep)
+            return NS(logits=hidden.to(device=self._head_dev))
+
+        __call__ = forward
+
+    for norm_dev, head_dev in (("cuda:1", "cuda:0"), ("cpu", "cuda:0"), ("cuda:0", "cuda:1")):
+        out_split = forward_logits(ShardedSplitNormHead(norm_dev, head_dev), inp, mask, logits_to_keep=keep)
+        assert out_split.device == head_dev and out_split.shape == (1, 2, 3)
+
+    # 2b. Single-device model still passes logits_to_keep tensor directly to forward on that device
+    seen_single_keep: list[object] = []
+
+    class SingleDeviceWithKeep(BaseShardedTraj):
+        def get_output_embeddings(self):
+            return NS(weight=NS(device="cuda:0"))
+
+        def parameters(self):
+            yield NS(device="cuda:0")
+
+        def forward(self, input_ids, attention_mask, logits_to_keep=None, use_cache=False, return_dict=True):
+            assert input_ids.device == "cuda:0" and logits_to_keep is not None and logits_to_keep.device == "cuda:0"
+            seen_single_keep.append(logits_to_keep.device)
+            hidden = StrictDeviceTensor(table[np.asarray(input_ids)], device="cuda:0")
+            return NS(logits=hidden.index_select(1, logits_to_keep))
+
+        __call__ = forward
+
+    out_single = forward_logits(SingleDeviceWithKeep(), inp, mask, logits_to_keep=keep)
+    assert out_single.device == "cuda:0" and out_single.shape == (1, 2, 3) and seen_single_keep == ["cuda:0"]
+
+    # 2c. Without logits_to_keep parameter in forward -> post_select indexes on logits.device
+    class NoKeepParam(BaseShardedTraj):
+        def forward(self, input_ids, attention_mask, use_cache=False, return_dict=True):
+            assert input_ids.device == "cuda:0"
+            return NS(logits=StrictDeviceTensor(table[np.asarray(input_ids)], device="cuda:1"))
+
+        __call__ = forward
+
+    out_2c = forward_logits(NoKeepParam(), inp, mask, logits_to_keep=keep)
+    assert out_2c.device == "cuda:1" and out_2c.shape == (1, 2, 3)
+
+    # 2d. Partial-meta, buffer-sharded, and parameterless wrappers fall back safely to post_select
+    class PartialMetaOrBufferSharded(BaseShardedTraj):
+        def __init__(self, params_devs: tuple[str, ...], buf_devs: tuple[str, ...], exec_dev: str) -> None:
+            self._params = params_devs
+            self._bufs = buf_devs
+            self._exec = exec_dev
+
+        def get_input_embeddings(self):
+            return NS(weight=NS(device="cuda:0")) if self._params or self._bufs else None
+
+        def parameters(self):
+            for dev in self._params:
+                yield NS(device=dev)
+
+        def buffers(self):
+            for dev in self._bufs:
+                yield NS(device=dev)
+
+        def forward(self, input_ids, attention_mask, logits_to_keep=None, use_cache=False, return_dict=True):
+            assert logits_to_keep is None
+            return NS(logits=StrictDeviceTensor(table[np.asarray(input_ids)], device=self._exec))
+
+        __call__ = forward
+
+    for params_devs, buf_devs, exec_dev in (
+        (("cuda:0", "meta"), (), "cuda:1"),
+        (("cuda:0",), ("cuda:1",), "cuda:1"),
+        ((), (), "cuda:0"),
+    ):
+        out_edge = forward_logits(
+            PartialMetaOrBufferSharded(params_devs, buf_devs, exec_dev), inp, mask, logits_to_keep=keep
+        )
+        assert out_edge.device == exec_dev and out_edge.shape == (1, 2, 3)
+
+
+def test_qwen4_calib_trust_remote_code_opt_in_and_fail_closed(tmp_path: Path, monkeypatch, capsys):
+    """v0.1.1 P0: fidelity calib defaults to fail-closed trust_remote_code=False and forwards True when opted in."""
+    from abliterant_eval.cli import main
+
+    rows = [
+        {"messages": [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}]},
+        {"messages": [{"role": "user", "content": "q2"}, {"role": "assistant", "content": "a2"}]},
+    ]
+    ds = NS(shuffle=lambda **kw: ds, select=lambda ids: [rows[i % len(rows)] for i in ids])
+    monkeypatch.setitem(sys.modules, "datasets", NS(load_dataset=lambda *a, **kw: ds))
+
+    tok_calls: list[dict[str, object]] = []
+    llm_calls: list[dict[str, object]] = []
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return " ".join(m["content"] for m in messages)
+
+        def encode(self, text, add_special_tokens=False):
+            return [1, 2]
+
+    def fake_tok(model, **kw):
+        tok_calls.append({"model": model, **kw})
+        return Tokenizer()
+
+    def fake_llm(**kw):
+        llm_calls.append(dict(kw))
+        gen = NS(prompt_token_ids=[1], outputs=[NS(text="ans", token_ids=[2])])
+        return NS(generate=lambda prompts, sp: [gen for _ in prompts])
+
+    monkeypatch.setitem(sys.modules, "transformers", NS(AutoTokenizer=NS(from_pretrained=fake_tok)))
+    monkeypatch.setitem(sys.modules, "vllm", NS(LLM=fake_llm, SamplingParams=dict))
+
+    # Default (False): neither AutoTokenizer nor vLLM gets trust_remote_code=True
+    stats_default = build_calibration_and_evalset(model="org/m", out=tmp_path / "cal_default", n=2, n_eval=1)
+    assert stats_default["trust_remote_code"] is False
+    assert "trust_remote_code" not in tok_calls[-1]
+    assert "trust_remote_code" not in llm_calls[-1]
+
+    # Opt-in (True): both AutoTokenizer and vLLM receive trust_remote_code=True
+    stats_trc = build_calibration_and_evalset(
+        model="org/m", out=tmp_path / "cal_trc", n=2, n_eval=1, trust_remote_code=True
+    )
+    assert stats_trc["trust_remote_code"] is True
+    assert tok_calls[-1].get("trust_remote_code") is True
+    assert llm_calls[-1].get("trust_remote_code") is True
+
+    # CLI --trust-remote-code --no-generate works cleanly
+    rc = main(
+        [
+            "fidelity",
+            "calib",
+            "--model",
+            "org/m",
+            "--out",
+            str(tmp_path / "cal_cli"),
+            "--n",
+            "2",
+            "--n-eval",
+            "1",
+            "--no-generate",
+            "--trust-remote-code",
+        ]
+    )
+    assert rc == 0
+    assert tok_calls[-1].get("trust_remote_code") is True
+    capsys.readouterr()
+
+    with pytest.raises(ValueError, match="trust_remote_code must be a bool"):
+        build_calibration_and_evalset(
+            model="org/m",
+            out=tmp_path / "cal_bad",
+            n=2,
+            n_eval=1,
+            trust_remote_code="true",  # type: ignore[arg-type]
+        )

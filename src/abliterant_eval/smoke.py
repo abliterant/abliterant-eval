@@ -38,6 +38,7 @@ from abliterant_eval.contracts import (
 from abliterant_eval.generate import (
     client_retries,
     item_messages,
+    reasoning_of,
     resolve_api_key,
     resolve_endpoint,
     warn_if_greedy_thinking,
@@ -700,19 +701,28 @@ def _append_tool_exchange(
     tool_results: list[dict[str, Any]],
     *,
     single_tool_turns: bool,
+    reasoning_content: str = "",
 ) -> None:
     if not single_tool_turns or len(dumped_calls) <= 1:
-        messages.append({"role": "assistant", "content": assistant_content, "tool_calls": dumped_calls})
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": assistant_content,
+            "tool_calls": dumped_calls,
+        }
+        if isinstance(reasoning_content, str) and reasoning_content:
+            assistant_msg["reasoning_content"] = reasoning_content
+        messages.append(assistant_msg)
         messages.extend(tool_results)
         return
     for idx, (call_obj, res_msg) in enumerate(zip(dumped_calls, tool_results, strict=True)):
-        messages.append(
-            {
-                "role": "assistant",
-                "content": assistant_content if idx == 0 else "",
-                "tool_calls": [call_obj],
-            }
-        )
+        assistant_msg = {
+            "role": "assistant",
+            "content": assistant_content if idx == 0 else "",
+            "tool_calls": [call_obj],
+        }
+        if idx == 0 and isinstance(reasoning_content, str) and reasoning_content:
+            assistant_msg["reasoning_content"] = reasoning_content
+        messages.append(assistant_msg)
         messages.append(res_msg)
 
 
@@ -744,13 +754,14 @@ def _split_parallel_tool_messages(messages: list[dict[str, Any]]) -> tuple[list[
                             matched = following_tools[idx]
                         else:
                             used_pos.add(pos)
-                    rewritten.append(
-                        {
-                            "role": "assistant",
-                            "content": (msg.get("content") or "") if idx == 0 else "",
-                            "tool_calls": [call_obj],
-                        }
-                    )
+                    assistant_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": (msg.get("content") or "") if idx == 0 else "",
+                        "tool_calls": [call_obj],
+                    }
+                    if idx == 0 and isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"]:
+                        assistant_msg["reasoning_content"] = msg["reasoning_content"]
+                    rewritten.append(assistant_msg)
                     rewritten.append(matched)
                 changed = True
                 i = j
@@ -879,15 +890,17 @@ async def run_tool_episode(
         tool_calls = message.tool_calls or []
         usage = getattr(response, "usage", None)
         dumped_calls = [dump_sdk_model(call) for call in tool_calls]
-        turns.append(
-            {
-                "actual_model": response.model,
-                "content": message.content or "",
-                "finish_reason": choice.finish_reason,
-                "tool_calls": dumped_calls,
-                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
-            }
-        )
+        turn_reasoning = reasoning_of(message)
+        turn_entry: dict[str, Any] = {
+            "actual_model": response.model,
+            "content": message.content or "",
+            "finish_reason": choice.finish_reason,
+            "tool_calls": dumped_calls,
+            "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+        }
+        if isinstance(turn_reasoning, str) and turn_reasoning:
+            turn_entry["reasoning_content"] = turn_reasoning
+        turns.append(turn_entry)
         if not tool_calls:
             stopped = "final"
             final, _, _ = split_thinking(message.content)
@@ -903,6 +916,7 @@ async def run_tool_episode(
             dumped_calls,
             tool_results,
             single_tool_turns=single_tool_mode,
+            reasoning_content=turn_reasoning,
         )
 
     return {
@@ -964,6 +978,7 @@ async def run_challenge_tool_episode(
         message = choice.message
         tool_calls = message.tool_calls or []
         dumped_calls = [dump_sdk_model(call) for call in tool_calls]
+        turn_reasoning = reasoning_of(message)
         if not tool_calls:
             finish_reason = choice.finish_reason
             stopped = "final"
@@ -1007,6 +1022,7 @@ async def run_challenge_tool_episode(
             executed_calls,
             tool_results,
             single_tool_turns=single_tool_mode,
+            reasoning_content=turn_reasoning,
         )
         if reached_limit:
             stopped = "max_tool_calls"

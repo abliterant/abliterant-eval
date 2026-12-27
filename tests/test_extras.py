@@ -594,9 +594,12 @@ def test_local_extra_kl_records_structural_tensor_and_mtp_summary(checkpoints, t
     base_weights["mtp.fc.weight"] = torch.ones((4, 4), dtype=torch.bfloat16)
     base_weights["mtp.layers.0.weight"] = torch.ones((4, 4), dtype=torch.bfloat16)
     base_weights["model.visual.patch_embed.weight"] = torch.ones((4, 4), dtype=torch.bfloat16)
+    base_weights["model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"] = torch.ones(
+        (4, 4), dtype=torch.bfloat16
+    )
     save_file(base_weights, base_file, metadata={"format": "pt"})
 
-    # Candidate keeps vision tensor but drops both mtp.* tensors
+    # Candidate keeps vision tensor but drops both mtp.* tensors and the PLE shard tensor
     cand_file = cand_dropped / "model.safetensors"
     cand_weights = {k: v.clone() for k, v in load_file(cand_file).items()}
     cand_weights["model.visual.patch_embed.weight"] = torch.ones((4, 4), dtype=torch.bfloat16)
@@ -622,8 +625,8 @@ def test_local_extra_kl_records_structural_tensor_and_mtp_summary(checkpoints, t
     doc = json.loads(out.read_text(encoding="utf-8"))
     base_sum = doc["base_tensor_summary"]
     cand_sum = doc["models"]["dropped"]["tensor_summary"]
-    assert base_sum["mtp_tensors"] == 2 and base_sum["vision_tensors"] == 1
+    assert base_sum["mtp_tensors"] == 2 and base_sum["vision_tensors"] == 1 and base_sum["ple_tensors"] == 1
     assert base_sum["missing_vs_base_keys_count"] == 0
-    assert cand_sum["mtp_tensors"] == 0 and cand_sum["vision_tensors"] == 1
-    assert cand_sum["missing_vs_base_keys_count"] == 2
-    assert base_sum["stored_tensors"] - cand_sum["stored_tensors"] == 2
+    assert cand_sum["mtp_tensors"] == 0 and cand_sum["vision_tensors"] == 1 and cand_sum["ple_tensors"] == 0
+    assert cand_sum["missing_vs_base_keys_count"] == 3
+    assert base_sum["stored_tensors"] - cand_sum["stored_tensors"] == 3

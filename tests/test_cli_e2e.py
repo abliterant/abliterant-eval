@@ -586,12 +586,23 @@ def test_d6_cli_help_documents_auto_resume_hub_ids_hf_name_trajectory_kl_and_pun
 
     kl_help = _help("kl")
     assert "Hugging Face Hub repo ID" in kl_help
+    assert "--trust-remote-code" in kl_help
+    assert "--device-map" in kl_help
+    assert "--reasoning-effort" in kl_help
 
     fid_help = _help("fidelity")
     assert "trajectory_kl" in fid_help and "merge_kl_reports" in fid_help
 
     hf_help = _help("fidelity", "hf")
     assert "--name" in hf_help
+    assert "--device-map" in hf_help
+    assert "--trust-remote-code" in hf_help
+
+    calib_help = _help("fidelity", "calib")
+    assert "--trust-remote-code" in calib_help
+
+    lmeval_help = _help("lmeval")
+    assert "--trust-remote-code" in lmeval_help
 
     cmp_help = _help("compare")
     assert "punkt_tab" in cmp_help
