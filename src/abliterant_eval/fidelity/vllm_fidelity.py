@@ -25,7 +25,7 @@ from abliterant_eval.fidelity.reference import (
     save_reference,
     validate_topk,
 )
-from abliterant_eval.fidelity.weights import check_config_files
+from abliterant_eval.fidelity.weights import check_config_files, optional_weights_sha256
 from abliterant_eval.stats import floor_float64
 
 TAIL_PROB_FLOOR = 1e-30
@@ -331,6 +331,9 @@ def run_vllm_fidelity(
         res = {"name": resolved_name, **compare_topk_fidelity(ref, ids, lps, actual, logprob_eps=VLLM_LOGPROB_EPS)}
     res["k"] = k
     res["seconds"] = round(time.monotonic() - t0, 2)
+    weights_sha = optional_weights_sha256(model)
+    if weights_sha is not None:
+        res["weights_sha256"] = weights_sha
     if ref is None:
         save_reference(ref_path, seqs, plens, ids, lps, actual, report=res, out=out)
     elif out:

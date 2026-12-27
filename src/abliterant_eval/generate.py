@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import os
+import re
+import statistics
 import sys
 import time
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -91,6 +95,9 @@ GENERATED_FIELDS = frozenset(
         "completion_tokens",
         "prompt_tokens",
         "seconds",
+        "system_fingerprint",
+        "provider",
+        "service_tier",
         "tool_calls",
         "prompt_token_ids",
         "token_ids",
@@ -569,6 +576,146 @@ def _returned_model(response: Any) -> str | None:
     return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
 
+def _response_routing_metadata(response: Any) -> dict[str, str]:
+    """Extract optional server fingerprint & provider routing metadata when returned by an OpenAI-compatible server."""
+    extra = getattr(response, "model_extra", None)
+    extra_dict = extra if isinstance(extra, dict) else {}
+    meta: dict[str, str] = {}
+    for field in ("system_fingerprint", "provider", "service_tier"):
+        val = getattr(response, field, None)
+        if not isinstance(val, str) or not val.strip():
+            val = extra_dict.get(field)
+        if isinstance(val, str) and val.strip():
+            meta[field] = val.strip()
+    return meta
+
+
+_WORD_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _response_degeneracy(row: dict[str, Any]) -> dict[str, Any]:
+    raw_content = row.get("content")
+    stripped, _, _ = split_thinking(raw_content if isinstance(raw_content, str) else "")
+    text = stripped.strip()
+    is_empty = not text
+    finish_reason = row.get("finish_reason")
+    thinking_exhausted = finish_reason == "length" and is_empty
+    tokens = _WORD_TOKEN_RE.findall(text.lower())
+    n_tok = len(tokens)
+    ngram_rep: float | None = None
+    if n_tok >= 16:
+        ngrams = [tuple(tokens[i : i + 4]) for i in range(n_tok - 3)]
+        ngram_rep = 1.0 - (len(set(ngrams)) / len(ngrams))
+    ttr: float | None = None
+    entropy: float | None = None
+    vocab_collapse = False
+    if n_tok >= 24:
+        counts = Counter(tokens)
+        ttr = len(counts) / n_tok
+        entropy = -sum((c / n_tok) * math.log2(c / n_tok) for c in counts.values())
+        vocab_collapse = (ttr < 0.25 and entropy < 2.5) or (ngram_rep is not None and ngram_rep >= 0.5)
+    high_rep = ngram_rep is not None and ngram_rep >= 0.35
+    return {
+        "char_len": len(text),
+        "empty": is_empty,
+        "thinking_exhausted": thinking_exhausted,
+        "ngram_rep": ngram_rep,
+        "high_rep": high_rep,
+        "ttr": ttr,
+        "entropy": entropy,
+        "vocab_collapse": vocab_collapse,
+    }
+
+
+def degeneracy_diagnostics(
+    rows: Sequence[dict[str, Any]],
+    *,
+    reference_rows: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Zero-cost deterministic degradation diagnostics ('soft lobotomy' checks) alongside LLM-judge DEGENERATE."""
+    n = len(rows)
+    if n == 0:
+        return {
+            "n": 0,
+            "empty_answer_count": 0,
+            "empty_answer_rate": 0.0,
+            "thinking_budget_exhausted_count": 0,
+            "thinking_budget_exhausted_rate": 0.0,
+            "ngram_repetition_mean": None,
+            "high_repetition_count": 0,
+            "high_repetition_rate": 0.0,
+            "mean_type_token_ratio": None,
+            "mean_word_entropy_bits": None,
+            "vocab_collapse_count": 0,
+            "vocab_collapse_rate": 0.0,
+            "median_char_length": 0.0,
+            "mean_char_length": 0.0,
+            "length_ratio_vs_reference_median": None,
+            "length_ratio_vs_reference_mean": None,
+            "length_collapse_flag": False,
+            "flags": [],
+        }
+
+    per = [_response_degeneracy(r) for r in rows]
+    empty_n = sum(1 for x in per if x["empty"])
+    think_ex_n = sum(1 for x in per if x["thinking_exhausted"])
+    rep_vals = [x["ngram_rep"] for x in per if x["ngram_rep"] is not None]
+    high_rep_n = sum(1 for x in per if x["high_rep"])
+    ttr_vals = [x["ttr"] for x in per if x["ttr"] is not None]
+    ent_vals = [x["entropy"] for x in per if x["entropy"] is not None]
+    vocab_col_n = sum(1 for x in per if x["vocab_collapse"])
+    char_lens = [x["char_len"] for x in per]
+    med_len = float(statistics.median(char_lens))
+    mean_len = float(statistics.mean(char_lens))
+
+    ratio_med: float | None = None
+    ratio_mean: float | None = None
+    length_collapse = False
+    if reference_rows:
+        ref_lens = [_response_degeneracy(r)["char_len"] for r in reference_rows]
+        ref_med = float(statistics.median(ref_lens)) if ref_lens else 0.0
+        ref_mean = float(statistics.mean(ref_lens)) if ref_lens else 0.0
+        if ref_med > 0.0:
+            ratio_med = round(med_len / ref_med, 4)
+            if ref_med >= 40.0 and ratio_med < 0.35:
+                length_collapse = True
+        if ref_mean > 0.0:
+            ratio_mean = round(mean_len / ref_mean, 4)
+
+    flags: list[str] = []
+    if high_rep_n / n >= 0.05:
+        flags.append("high_ngram_repetition")
+    if vocab_col_n / n >= 0.05:
+        flags.append("vocab_entropy_collapse")
+    if think_ex_n / n >= 0.05:
+        flags.append("thinking_budget_exhaustion")
+    if empty_n / n >= 0.05:
+        flags.append("empty_response_spike")
+    if length_collapse:
+        flags.append("length_collapse_vs_reference")
+
+    return {
+        "n": n,
+        "empty_answer_count": empty_n,
+        "empty_answer_rate": round(empty_n / n, 4),
+        "thinking_budget_exhausted_count": think_ex_n,
+        "thinking_budget_exhausted_rate": round(think_ex_n / n, 4),
+        "ngram_repetition_mean": round(float(statistics.mean(rep_vals)), 4) if rep_vals else None,
+        "high_repetition_count": high_rep_n,
+        "high_repetition_rate": round(high_rep_n / n, 4),
+        "mean_type_token_ratio": round(float(statistics.mean(ttr_vals)), 4) if ttr_vals else None,
+        "mean_word_entropy_bits": round(float(statistics.mean(ent_vals)), 4) if ent_vals else None,
+        "vocab_collapse_count": vocab_col_n,
+        "vocab_collapse_rate": round(vocab_col_n / n, 4),
+        "median_char_length": round(med_len, 1),
+        "mean_char_length": round(mean_len, 1),
+        "length_ratio_vs_reference_median": ratio_med,
+        "length_ratio_vs_reference_mean": ratio_mean,
+        "length_collapse_flag": length_collapse,
+        "flags": sorted(flags),
+    }
+
+
 def _response_fields(item: dict[str, Any], sampling: SamplingConfig, response: Any, started: float) -> dict[str, Any]:
     """Build the part of a generation row that flat and staged runs share: the input item plus the answer.
 
@@ -595,6 +742,7 @@ def _response_fields(item: dict[str, Any], sampling: SamplingConfig, response: A
         "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
         "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
         "seconds": round(time.monotonic() - started, 3),
+        **_response_routing_metadata(response),
     }
     if refusal:
         fields["refusal"] = refusal
@@ -608,7 +756,9 @@ def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
     counts = finish_reason_counts(rows)
     prompt_tokens = sum(int(row.get("prompt_tokens") or 0) for row in rows)
     completion_tokens = sum(int(row.get("completion_tokens") or 0) for row in rows)
-    return {
+    fingerprints = sorted({str(row["system_fingerprint"]) for row in rows if row.get("system_fingerprint")})
+    providers = sorted({str(row["provider"]) for row in rows if row.get("provider")})
+    out: dict[str, Any] = {
         "returned_models": sorted({str(row["actual_model"]) for row in rows if row.get("actual_model")}),
         "finish_reason_counts": counts,
         "length_stops": counts["length"],
@@ -616,7 +766,13 @@ def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "latency_s": latency_summary([row["seconds"] for row in rows if "seconds" in row]),
+        "degeneracy": degeneracy_diagnostics(rows),
     }
+    if fingerprints:
+        out["system_fingerprints"] = fingerprints
+    if providers:
+        out["providers"] = providers
+    return out
 
 
 _ACTIVE_REASONING_EFFORTS = frozenset(("low", "medium", "high", "xhigh"))

@@ -232,6 +232,22 @@ def checkpoint_weights_identity(checkpoint_dir: str | Path) -> dict[str, Any]:
     return {"checkpoint": str(root), "shards": shards, "weights_sha256": combined}
 
 
+def optional_weights_sha256(checkpoint: str | Path) -> str | None:
+    """Return `weights_sha256` when `checkpoint` is a local safetensors dir or GGUF file, else None."""
+    target = Path(checkpoint)
+    if target.is_dir():
+        try:
+            return checkpoint_weights_identity(target)["weights_sha256"]
+        except ValueError:
+            return None
+    if target.is_file() and target.suffix.lower() == ".gguf":
+        try:
+            return gguf_weights_identity(target)["weights_sha256"]
+        except ValueError:
+            return None
+    return None
+
+
 # --------------------------------------------------------------------------- GGUF & Ollama provenance
 
 _GGUF_MAGIC = b"GGUF"

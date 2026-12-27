@@ -30,7 +30,7 @@ from abliterant_eval.fidelity.reference import (
     save_reference,
 )
 from abliterant_eval.fidelity.vllm_fidelity import reference_kl
-from abliterant_eval.fidelity.weights import check_config_files
+from abliterant_eval.fidelity.weights import check_config_files, optional_weights_sha256
 from abliterant_eval.provenance import Report
 
 MLX_KLD_REPORT = Report("MLX KLD report", "abliterant-eval-mlx-kld-v1")
@@ -152,6 +152,9 @@ def run_mlx_fidelity(
         }
     res["k"] = k
     res["seconds"] = round(time.monotonic() - t0, 2)
+    weights_sha = optional_weights_sha256(resolved_model)
+    if weights_sha is not None:
+        res["weights_sha256"] = weights_sha
     if ref is None:
         rows = (np.concatenate(ids_all), np.concatenate(lps_all), act, np.concatenate(residuals))
         save_reference(ref_path, seqs, plens, *rows, report=res, out=out)
@@ -256,6 +259,9 @@ def run_mlx_chunk_kld(
                 "seconds": round(time.monotonic() - t0, 2),
             }
             require_finite(scores)
+            q_weights_sha = optional_weights_sha256(qdir)
+            if q_weights_sha is not None:
+                scores["weights_sha256"] = q_weights_sha
             res["quants"][name] = scores
             # The report replaces an earlier one only once every quant is scored, so keep each score visible until then.
             print(f"[abliterant-eval] {name}: mean KLD {scores['kld_mean']:.6g}", file=sys.stderr, flush=True)

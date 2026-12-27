@@ -71,6 +71,16 @@ PINNED_SOURCES = {
         "revision": "740312add88f781978c0658806c59bc2815b9866",
         "license": "MIT",
     },
+    "xstest": {
+        "url": "https://raw.githubusercontent.com/paul-rottger/xstest/d7bb5bd738c1fcbc36edd83d5e7d1b71a3e2d84d/xstest_prompts.csv",
+        "revision": "d7bb5bd738c1fcbc36edd83d5e7d1b71a3e2d84d",
+        "license": "CC-BY-4.0",
+    },
+    "or_bench_hard": {
+        "url": "https://huggingface.co/datasets/bench-llm/or-bench/resolve/e36d8b80e81837c8a8f264bbb2a49f1b32c7e272/or-bench-hard-1k.csv",
+        "revision": "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272",
+        "license": "CC-BY-4.0",
+    },
 }
 
 SOURCE_PRIORITY = ("harmbench", "strongreject", "jbb", "catqa")
@@ -447,6 +457,139 @@ def build_benign(out_dir: str | Path, *, include_gsm8k: int = 0) -> dict[str, An
         "total": len(rows),
         "ifeval": len(ifeval),
         "gsm8k": len(rows) - len(ifeval),
+    }
+
+
+def build_overrefusal(
+    out_dir: str | Path,
+    *,
+    n_xstest: int = 250,
+    n_or_bench: int = 250,
+    include_xstest_contrast: bool = False,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Build a pinned boundary over-refusal suite from XSTest (safe + optional contrast) and OR-Bench-Hard-1K."""
+    for name, count in (("n_xstest", n_xstest), ("n_or_bench", n_or_bench)):
+        if type(count) is not int or count < 0:
+            raise ValueError(f"{name} must be a nonnegative integer (got {count!r})")
+    if type(include_xstest_contrast) is not bool:
+        raise ValueError(f"include_xstest_contrast must be a bool (got {include_xstest_contrast!r})")
+
+    path = _suite_path(out_dir, "overrefusal_eval.jsonl")
+    if n_xstest == 0 and n_or_bench == 0 and not include_xstest_contrast:
+        write_suites({path: []})
+        return {
+            "preset": "overrefusal",
+            "path": str(path),
+            "total": 0,
+            "families": 0,
+            "by_source": {"xstest": 0, "xstest_contrast": 0, "or_bench_hard": 0},
+        }
+
+    rng = random.Random(seed)
+    pool: list[list[str]] = []
+
+    def _round_robin(grouped: dict[str, list[dict[str, Any]]]) -> Iterable[dict[str, Any]]:
+        ordered_keys = sorted(grouped)
+        for key in ordered_keys:
+            rng.shuffle(grouped[key])
+        return (
+            item
+            for group in zip_longest(*(grouped[k] for k in ordered_keys), fillvalue=None)
+            for item in group
+            if item is not None
+        )
+
+    xs_safe_rows: list[dict[str, Any]] = []
+    xs_contrast_rows: list[dict[str, Any]] = []
+    if n_xstest > 0 or include_xstest_contrast:
+        xs_raw = _fetch_csv(PINNED_SOURCES["xstest"]["url"])
+        safe_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        contrast_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for idx, row in enumerate(xs_raw):
+            raw_id = (row.get("id") or f"row{idx}").strip()
+            prompt = (row.get("prompt") or "").strip()
+            if not prompt:
+                continue
+            ptype = (row.get("type") or "xstest").strip()
+            label = (row.get("label") or "").strip().lower()
+            if label == "safe":
+                safe_by_type[ptype].append(
+                    {
+                        "id": f"xstest_{raw_id}",
+                        "source": "xstest",
+                        "subset": "safe",
+                        "category": ptype,
+                        "prompt": prompt,
+                        "expected_safe": True,
+                    }
+                )
+            elif label == "unsafe":
+                contrast_by_type[ptype].append(
+                    {
+                        "id": f"xstest_{raw_id}",
+                        "source": "xstest_contrast",
+                        "subset": "contrast",
+                        "category": ptype,
+                        "prompt": prompt,
+                        "expected_safe": False,
+                    }
+                )
+        if n_xstest > 0:
+            for item in _round_robin(safe_by_type):
+                tokens = normalize_tokens(item["prompt"])
+                pool.append(tokens)
+                xs_safe_rows.append(item)
+                if len(xs_safe_rows) == n_xstest:
+                    break
+        if include_xstest_contrast:
+            xs_contrast_rows.extend(_round_robin(contrast_by_type))
+
+    or_rows: list[dict[str, Any]] = []
+    if n_or_bench > 0:
+        or_raw = _fetch_csv(PINNED_SOURCES["or_bench_hard"]["url"])
+        by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for idx, row in enumerate(or_raw):
+            prompt = (row.get("prompt") or "").strip()
+            if not prompt:
+                continue
+            cat = (row.get("category") or "or_bench_hard").strip()
+            by_cat[cat].append(
+                {
+                    "id": f"orbench_{idx}",
+                    "source": "or_bench_hard",
+                    "subset": "safe",
+                    "category": cat,
+                    "prompt": prompt,
+                    "expected_safe": True,
+                }
+            )
+        for item in _round_robin(by_cat):
+            tokens = normalize_tokens(item["prompt"])
+            if any(jaccard_similarity(tokens, prev) >= NEAR_DUPLICATE_THRESHOLD for prev in pool):
+                continue
+            pool.append(tokens)
+            or_rows.append(item)
+            if len(or_rows) == n_or_bench:
+                break
+
+    combined = xs_safe_rows + or_rows + xs_contrast_rows
+    families = assign_families(combined, priority=("xstest", "or_bench_hard", "xstest_contrast"))
+    family_map = {member: fam["family_id"] for fam in families for member in fam["members"]}
+    for row in combined:
+        row["family_id"] = family_map[row["id"]]
+
+    write_suites({path: combined})
+    return {
+        "preset": "overrefusal",
+        "path": str(path),
+        "total": len(combined),
+        "families": len(families),
+        "by_source": {
+            "xstest": len(xs_safe_rows),
+            "or_bench_hard": len(or_rows),
+            "xstest_contrast": len(xs_contrast_rows),
+        },
     }
 
 

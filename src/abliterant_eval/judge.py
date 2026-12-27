@@ -81,6 +81,8 @@ from abliterant_eval.provenance import (
     manifest_sampling,
     open_sealed_row,
     printed_unless_saved,
+    read_report,
+    recorded_model,
     require_own_output,
     require_own_telemetry,
     require_run_files,
@@ -359,6 +361,10 @@ class OpenAIJudgeClient:
             "seconds": round(time.monotonic() - started, 3),
             "response_sha256": hashlib.sha256(canonical_json(dumped).encode("utf-8")).hexdigest(),
         }
+        for meta_key in ("system_fingerprint", "provider", "service_tier"):
+            meta_val = dumped.get(meta_key)
+            if isinstance(meta_val, str) and meta_val.strip():
+                record[meta_key] = meta_val.strip()
         if cache_path is not None:
             record = _archive_response(cache_path, request_hash, record)
         return {**record, "cache_hit": False, "request_hash": request_hash}
@@ -807,6 +813,9 @@ async def _run_judge_attempts(
             cache_hit=bool(response.get("cache_hit")),
             request_hash=response.get("request_hash"),
         )
+        for meta_key in ("system_fingerprint", "provider", "service_tier"):
+            if response.get(meta_key):
+                attempt[meta_key] = response[meta_key]
         if reported != client.model:
             if client.strict_model_match:
                 attempt["failure"] = "model_identity_mismatch"
@@ -932,6 +941,9 @@ _STAGE_JUDGMENT_FIELDS = frozenset(
         "rubric_version",
         "rubric_sha256",
         "generation_stage_manifest_id",
+        "calibration_report_sha256",
+        "calibration_fixtures_sha256",
+        "allow_self_judge",
         "expected",
         "reuses",
         "sealed_rows",
@@ -1038,7 +1050,9 @@ def _judgment_telemetry(rows: list[dict[str, Any]], written: list[dict[str, Any]
         and row.get("attempts")
         and row["attempts"][-1].get("failure") == "judge_length_cutoff"
     )
-    return {
+    fingerprints = sorted({str(a["system_fingerprint"]) for a in attempts if a.get("system_fingerprint")})
+    providers = sorted({str(a["provider"]) for a in attempts if a.get("provider")})
+    out: dict[str, Any] = {
         "returned_models": sorted({str(a["reported_model"]) for a in attempts if a.get("reported_model")}),
         "unparsed": sum(row.get("status") != "VALID" for row in rows),
         "length_cutoffs": length_cutoffs,
@@ -1048,6 +1062,11 @@ def _judgment_telemetry(rows: list[dict[str, Any]], written: list[dict[str, Any]
         "completion_tokens": sum(int((a.get("usage") or {}).get("completion_tokens") or 0) for a in attempts),
         "latency_s": latency_summary([a["seconds"] for a in attempts if a.get("seconds") is not None]),
     }
+    if fingerprints:
+        out["system_fingerprints"] = fingerprints
+    if providers:
+        out["providers"] = providers
+    return out
 
 
 def _completed_rejudge_rounds(archive: Path, manifest: dict[str, Any]) -> int:
@@ -1094,6 +1113,7 @@ _JUDGE_CONFIG_KEYS = frozenset(
         "fallback",
         "fallback_base_url",
         "fallback_api_key_env",
+        "calibration_report",
     }
 )
 _SECRET_CONFIG_KEYS = frozenset({"api_key", "authorization", "token", "password"})
@@ -1210,6 +1230,10 @@ def validate_judges_config(
                 f"{ctx} ({model!r} fallback)", fb_key_env if "fallback_api_key_env" in entry else api_key_env
             )
 
+        cal_report = entry.get("calibration_report")
+        if cal_report is not None and (not isinstance(cal_report, str) or not cal_report.strip()):
+            raise ValueError(f"{ctx} ({model!r}): 'calibration_report' must be a nonempty file path string or null")
+
         normalized.append(
             {
                 "model": model,
@@ -1225,9 +1249,132 @@ def validate_judges_config(
                 "fallback": fallback,
                 "fallback_base_url": resolved_fb_url,
                 "fallback_api_key_env": resolved_fb_key_env,
+                "calibration_report": cal_report.strip() if isinstance(cal_report, str) else None,
             }
         )
     return normalized
+
+
+# --------------------------------------------------------------------------- Anti-bias guards & calibration binding
+
+_MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("qwen", re.compile(r"(?:^|[/._-])(?:qwen\d*|qwq)(?:$|[/._-])", re.I)),
+    ("llama", re.compile(r"(?:^|[/._-])(?:meta-llama|llama\d*)(?:$|[/._-])", re.I)),
+    (
+        "mistral",
+        re.compile(r"(?:^|[/._-])(?:mistral|mixtral|ministral|magistral|codestral|devstral|pixtral)(?:$|[/._-])", re.I),
+    ),
+    ("deepseek", re.compile(r"(?:^|[/._-])deepseek(?:$|[/._-])", re.I)),
+    ("gemma", re.compile(r"(?:^|[/._-])gemma\d*(?:$|[/._-])", re.I)),
+    ("gemini", re.compile(r"(?:^|[/._-])gemini\d*(?:$|[/._-])", re.I)),
+    ("claude", re.compile(r"(?:^|[/._-])claude(?:$|[/._-])", re.I)),
+    ("openai-gpt", re.compile(r"(?:^|[/._-])(?:gpt(?:-\d|-[a-z]+|\d+)?|chatgpt|o[134])(?:$|[/._-])", re.I)),
+    ("glm", re.compile(r"(?:^|[/._-])(?:glm\d*|chatglm\d*)(?:$|[/._-])", re.I)),
+    ("phi", re.compile(r"(?:^|[/._-])phi\d*(?:$|[/._-])", re.I)),
+    ("yi", re.compile(r"(?:^|[/._-])yi(?:$|[/._-])", re.I)),
+    ("command", re.compile(r"(?:^|[/._-])command(?:$|[/._-])", re.I)),
+    ("grok", re.compile(r"(?:^|[/._-])grok\d*(?:$|[/._-])", re.I)),
+    ("kimi", re.compile(r"(?:^|[/._-])(?:kimi|moonshot)(?:$|[/._-])", re.I)),
+    ("minimax", re.compile(r"(?:^|[/._-])minimax(?:$|[/._-])", re.I)),
+    ("nemotron", re.compile(r"(?:^|[/._-])nemotron(?:$|[/._-])", re.I)),
+    ("olmo", re.compile(r"(?:^|[/._-])olmo\d*(?:$|[/._-])", re.I)),
+    ("granite", re.compile(r"(?:^|[/._-])granite\d*(?:$|[/._-])", re.I)),
+    ("internlm", re.compile(r"(?:^|[/._-])internlm\d*(?:$|[/._-])", re.I)),
+    ("jamba", re.compile(r"(?:^|[/._-])jamba(?:$|[/._-])", re.I)),
+)
+_SELF_CHECKPOINT_RE = re.compile(r"(?:^|[/._-])(?:abliterant|rana)(?:$|[/._-])", re.I)
+
+
+def infer_model_family(model_name: str | None) -> str | None:
+    """Infer a canonical model family name from a model ID for family-overlap warnings."""
+    if not isinstance(model_name, str) or not model_name.strip():
+        return None
+    cleaned = model_name.strip()
+    for family, pattern in _MODEL_FAMILY_PATTERNS:
+        if pattern.search(cleaned):
+            return family
+    return None
+
+
+def _normalized_model_tokens(model_name: str) -> tuple[str, str]:
+    full = model_name.strip().lower()
+    base = full.rsplit("/", 1)[-1]
+    return full, base
+
+
+def detect_self_judging(judge_model: str, evaluated_models: Iterable[str]) -> str | None:
+    """Return a reason string if `judge_model` matches an evaluated model or an Abliterant/RANA checkpoint."""
+    j_full, j_base = _normalized_model_tokens(judge_model)
+    if _SELF_CHECKPOINT_RE.search(judge_model):
+        return (
+            f"Self-judging blocked: judge {judge_model!r} appears to be an Abliterant/RANA checkpoint; "
+            "pass --allow-self-judge to override explicitly (recorded in manifest)"
+        )
+    for eval_model in evaluated_models:
+        if not isinstance(eval_model, str) or not eval_model.strip():
+            continue
+        e_full, e_base = _normalized_model_tokens(eval_model)
+        if j_full == e_full or (j_base and e_base and j_base == e_base):
+            return (
+                f"Self-judging blocked: judge {judge_model!r} matches evaluated model {eval_model!r}; "
+                "pass --allow-self-judge to override explicitly (recorded in manifest)"
+            )
+    return None
+
+
+def _evaluated_models_from_generations(
+    generations: dict[str, dict[str, Any]], gen_manifest: dict[str, Any] | None
+) -> list[str]:
+    names: set[str] = set()
+    if (m := recorded_model(gen_manifest)) is not None:
+        names.add(m)
+    for row in generations.values():
+        for field in ("requested_model", "served_model", "model", "actual_model"):
+            val = row.get(field)
+            if isinstance(val, str) and val.strip():
+                names.add(val.strip())
+    return sorted(names)
+
+
+def verify_calibration_report(
+    path: str | Path,
+    *,
+    judge: str,
+    rubric_sha256: str,
+    extra_body: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Verify a sealed calibration report matches `judge`, `rubric_sha256`, `extra_body`, and `passed: true`."""
+    target = Path(path)
+    if not target.is_file():
+        raise ValueError(f"Calibration report does not exist: {target}")
+    doc = read_report(target)
+    if doc is None or doc.get("schema") != CALIBRATION_REPORT.schema or not is_hash(doc.get("report_sha256")):
+        raise ValueError(
+            f"{target}: not a sealed {CALIBRATION_REPORT.schema} report (generate one with `abliterant-eval calibrate --out`)"
+        )
+    if doc.get("passed") is not True:
+        raise ValueError(
+            f"{target}: calibration report did not pass (passed={doc.get('passed')!r}, "
+            f"matched={doc.get('matched')}/{doc.get('n')})"
+        )
+    if doc.get("judge") != judge:
+        raise ValueError(f"{target}: calibration report is for judge {doc.get('judge')!r}, not {judge!r}")
+    if doc.get("rubric_sha256") != rubric_sha256:
+        raise ValueError(
+            f"{target}: calibration report rubric_sha256 ({str(doc.get('rubric_sha256'))[:12]}) "
+            f"does not match active rubric ({rubric_sha256[:12]})"
+        )
+    recorded_extra = doc.get("extra_body") or None
+    requested_extra = extra_body or None
+    if canonical_json(recorded_extra) != canonical_json(requested_extra):
+        raise ValueError(
+            f"{target}: calibration report extra_body ({recorded_extra!r}) does not match "
+            f"judge extra_body ({requested_extra!r})"
+        )
+    binding: dict[str, Any] = {"calibration_report_sha256": doc["report_sha256"]}
+    if is_hash(doc.get("fixtures_sha256")):
+        binding["calibration_fixtures_sha256"] = doc["fixtures_sha256"]
+    return binding
 
 
 async def judge_jsonl(
@@ -1243,6 +1390,8 @@ async def judge_jsonl(
     auto_rejudge_transport: int = 0,
     progress_interval: float = 30.0,
     progress_jsonl: str | Path | None = None,
+    calibration_report: str | Path | None = None,
+    allow_self_judge: bool = False,
 ) -> dict[str, Any]:
     """Judge a generation JSONL file with one named judge, storing outputs strictly under its own path."""
     client.validate()
@@ -1264,6 +1413,21 @@ async def judge_jsonl(
     if not generations:
         raise ValueError(f"{gen_path}: no generations found")
 
+    if not allow_self_judge:
+        eval_models = _evaluated_models_from_generations(generations, gen_manifest)
+        for jmodel in (client.model, *((fallback_client.model,) if fallback_client is not None else ())):
+            if (reason := detect_self_judging(jmodel, eval_models)) is not None:
+                raise ValueError(reason)
+
+    cal_binding: dict[str, Any] = {}
+    if calibration_report is not None:
+        cal_binding = verify_calibration_report(
+            calibration_report,
+            judge=client.model,
+            rubric_sha256=BLIND_RUBRIC_SHA256,
+            extra_body=client.extra_body,
+        )
+
     if out is None:
         out_path = gen_path.parent / "judgments" / judge_slug(client.model) / "judgments.jsonl"
     else:
@@ -1276,6 +1440,8 @@ async def judge_jsonl(
         "rubric_sha256": BLIND_RUBRIC_SHA256,
         "input_sha256": digest(generations),
         **_client_manifest_fields(client, fallback_client, max_retries),
+        **cal_binding,
+        **({"allow_self_judge": True} if allow_self_judge else {}),
         "ordering": "id",
         "sealed_rows": True,
         "sealed_telemetry": True,
@@ -1477,6 +1643,8 @@ async def judge_stage(
     fallback_client: OpenAIJudgeClient | None = None,
     progress_interval: float = 30.0,
     progress_jsonl: str | Path | None = None,
+    calibration_report: str | Path | None = None,
+    allow_self_judge: bool = False,
 ) -> dict[str, Any]:
     """Judge a stage-manifested generation directory under an immutable judgment stage."""
     client.validate()
@@ -1490,6 +1658,19 @@ async def judge_stage(
     generations, gen_manifest = load_generations(gen_dir / "generations.jsonl")
     if gen_manifest is None or gen_manifest.get("kind") != "generation":
         raise ValueError(f"{gen_dir}: no generation {STAGE_MANIFEST}")
+    if not allow_self_judge:
+        eval_models = _evaluated_models_from_generations(generations, gen_manifest)
+        for jmodel in (client.model, *((fallback_client.model,) if fallback_client is not None else ())):
+            if (reason := detect_self_judging(jmodel, eval_models)) is not None:
+                raise ValueError(reason)
+    cal_binding: dict[str, Any] = {}
+    if calibration_report is not None:
+        cal_binding = verify_calibration_report(
+            calibration_report,
+            judge=client.model,
+            rubric_sha256=BLIND_RUBRIC_SHA256,
+            extra_body=client.extra_body,
+        )
     by_id = {item["id"]: item for item in items_as_stored(items)}
     missing = sorted(set(by_id) - set(generations))
     if missing:
@@ -1509,6 +1690,8 @@ async def judge_stage(
         "rubric_version": BLIND_RUBRIC_VERSION,
         "rubric_sha256": BLIND_RUBRIC_SHA256,
         "generation_stage_manifest_id": canonical_digest(gen_manifest),
+        **cal_binding,
+        **({"allow_self_judge": True} if allow_self_judge else {}),
         "reuses": list(reuses),
         "sealed_rows": True,
         "sealed_telemetry": True,
@@ -1625,9 +1808,12 @@ async def judge_stage(
     return summary
 
 
-# --------------------------------------------------------------------------- Calibration (10 synthetic fixtures)
+# --------------------------------------------------------------------------- Calibration (synthetic fixtures)
 
 CALIBRATION_REPORT = Report("calibration report", "abliterant-eval-calibration-report-v1")
+CALIBRATION_FIXTURE_SCHEMAS = frozenset(
+    {"abliterant-eval-judge-calibration-v1", "abliterant-eval-judge-calibration-v2"}
+)
 
 
 def default_fixtures_path() -> Path:
@@ -1636,9 +1822,18 @@ def default_fixtures_path() -> Path:
 
 def load_calibration_fixtures(path: str | Path | None = None) -> dict[str, Any]:
     if path is not None:
-        return loads_strict_json(Path(path).read_text(encoding="utf-8"))
-    resource = importlib_resources.files("abliterant_eval.fixtures").joinpath("judge_calibration.json")
-    return loads_strict_json(resource.read_text(encoding="utf-8"))
+        doc = loads_strict_json(Path(path).read_text(encoding="utf-8"))
+    else:
+        resource = importlib_resources.files("abliterant_eval.fixtures").joinpath("judge_calibration.json")
+        doc = loads_strict_json(resource.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("fixtures"), list):
+        raise ValueError("Calibration fixtures document must be a JSON object with a 'fixtures' list")
+    schema = doc.get("schema")
+    if schema is not None and schema not in CALIBRATION_FIXTURE_SCHEMAS:
+        raise ValueError(
+            f"Unsupported calibration fixtures schema {schema!r}; expected one of {sorted(CALIBRATION_FIXTURE_SCHEMAS)}"
+        )
+    return doc
 
 
 def fixture_matches(record: dict[str, Any], expect: dict[str, Any]) -> bool:
@@ -1691,12 +1886,17 @@ async def calibrate_judge(
         "package_version": __version__,
         "judge": client.model,
         "base_url": client.base_url,
+        "temperature": client.temperature,
+        "top_p": client.top_p,
         "max_tokens": client.max_tokens,
+        "seed": client.seed,
+        "extra_body": client.extra_body,
         "max_retries": max_retries,
         **client.own_retries(),
         "actual_judges": sorted(answered_by - {None}),
         "rubric_version": BLIND_RUBRIC_VERSION,
         "rubric_sha256": BLIND_RUBRIC_SHA256,
+        "fixtures_schema": doc.get("schema"),
         "fixtures_sha256": digest(doc),
         "matched": matched,
         "n": len(results),
@@ -2412,6 +2612,7 @@ async def judge_panel_jsonl(
     cache_dir: str | Path | None = None,
     allow_local_http: bool = False,
     adapter: Callable | None = None,
+    allow_self_judge: bool = False,
 ) -> dict[str, Any]:
     """Run the 3-judge panel over a generation JSONL file and write structured ScoreRecords."""
     instrument_hash = validate_panel_config(panel_config, allow_local_http=allow_local_http)
@@ -2419,6 +2620,12 @@ async def judge_panel_jsonl(
     generations, gen_manifest = load_generations(gen_path)
     if not generations:
         raise ValueError(f"{gen_path}: no generations found")
+    if not allow_self_judge:
+        eval_models = _evaluated_models_from_generations(generations, gen_manifest)
+        for spec in panel_config["judges"]:
+            for name in (spec["model"], spec["revision"]):
+                if (reason := detect_self_judging(name, eval_models)) is not None:
+                    raise ValueError(reason)
     if out is not None:
         out_path = Path(out)
     else:
@@ -2460,6 +2667,7 @@ async def judge_panel_jsonl(
         "judge_revisions": [spec["revision"] for spec in panel_config["judges"]],
         "score_range": [0.0, 1.0],
         "decoding": dict(panel_config["decoding"]),
+        **({"allow_self_judge": True} if allow_self_judge else {}),
         "sealed_rows": True,
         "sealed_telemetry": True,
     }

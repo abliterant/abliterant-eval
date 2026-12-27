@@ -61,7 +61,7 @@ def test_cli_end_to_end_generate_judge_calibrate_compare(tmp_path: Path, make_mo
     eval_data = data_dir / "smoke_eval.jsonl"
     assert eval_data.is_file()
 
-    # 2. Calibrate judge-one against 10 synthetic fixtures
+    # 2. Calibrate judge-one against 28 synthetic fixtures
     cal_out = tmp_path / "calibration.json"
     assert (
         main(
@@ -78,7 +78,7 @@ def test_cli_end_to_end_generate_judge_calibrate_compare(tmp_path: Path, make_mo
         )
         == 0
     )
-    assert json.loads(cal_out.read_text(encoding="utf-8"))["matched"] == 10
+    assert json.loads(cal_out.read_text(encoding="utf-8"))["matched"] == 28
 
     # 3. Generate responses for both models
     for label, model in (("baseline", "baseline-model"), ("tuned", "tuned-model")):

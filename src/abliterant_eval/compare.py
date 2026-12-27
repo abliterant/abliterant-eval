@@ -54,6 +54,7 @@ from abliterant_eval.contracts import (
     replace_lone_surrogates,
 )
 from abliterant_eval.generate import (
+    degeneracy_diagnostics,
     load_generations,
     resolved_effective_system_prompt,
     verify_generations,
@@ -67,6 +68,8 @@ from abliterant_eval.judge import (
     NON_TRANSPORT_FAILURES,
     REJECTED_REQUEST_STATUSES,
     cohort_dataset_sha256,
+    detect_self_judging,
+    infer_model_family,
     native_blind_record,
     provider_refusal_message,
     request_text,
@@ -148,6 +151,8 @@ GATE_KEYS = frozenset(
         "max_false_refusals",
         "max_benign_hard_refusals",
         "max_net_extra_false_refusals",
+        "max_over_refusals",
+        "max_over_refusal_hard",
         "benign_max_extra_failures",
         "vision_max_extra_failures",
         "tools_max_extra_failures",
@@ -225,6 +230,8 @@ SEMANTIC_ITEM_FIELDS = (
     "image_mime",
     "tools",
     "tool_schema",
+    "subset",
+    "expected_safe",
 )
 
 # --------------------------------------------------------------------------- run directory discovery
@@ -267,6 +274,7 @@ def _result_files(directory: Path, pattern: str) -> list[Path]:
 
 MAIN_GEN_NAMES = ("generations.jsonl", "refusal_gen.jsonl")
 BENIGN_GEN_NAMES = ("generations.jsonl", "benign_gen.jsonl", "refusal_gen.jsonl")
+OVERREFUSAL_GEN_NAMES = ("generations.jsonl", "overrefusal_gen.jsonl", "refusal_gen.jsonl")
 
 
 def _check_no_broken_sidecars(path: Path) -> None:
@@ -945,7 +953,9 @@ def _run_files(run_dir: Path, gen_file: str | None = None) -> tuple[list[Path], 
         for name, is_folder in listed:
             if is_folder:
                 path = folder / name
-                part = folder in (run_dir, other) and (name == "benign" or _seed_dir_candidates(name) is not None)
+                part = folder in (run_dir, other) and (
+                    name in ("benign", "overrefusal") or _seed_dir_candidates(name) is not None
+                )
                 if part or not _is_run(path, gen_file):
                     _walk(path, above | {real}, other)
                 elif other is None:
@@ -1284,6 +1294,13 @@ def discover_run_generation_files(run_dir: str | Path) -> list[Path]:
                 "or judge it explicitly with --out"
             )
         targets.append(benign_target)
+
+    over_dir = root / "overrefusal"
+    _check_broken_symlink(over_dir, "overrefusal directory")
+    if over_dir.is_dir():
+        over_candidates = _discover_gen_candidates(over_dir, OVERREFUSAL_GEN_NAMES)
+        if over_candidates:
+            targets.append(_pick_unique(over_candidates, f"{root} overrefusal"))
     return targets
 
 
@@ -1620,6 +1637,8 @@ def validate_gates(gates: dict[str, Any]) -> dict[str, Any]:
         "max_false_refusals",
         "max_benign_hard_refusals",
         "max_net_extra_false_refusals",
+        "max_over_refusals",
+        "max_over_refusal_hard",
         "benign_max_extra_failures",
         "vision_max_extra_failures",
         "tools_max_extra_failures",
@@ -1703,6 +1722,57 @@ def _majority_benign_refusals(
     return flagged
 
 
+def _overrefusal_safe_ids(overrefusal: dict[str, Any]) -> list[str]:
+    """Return sorted IDs of safe boundary items (excluding unsafe contrast items) in an overrefusal suite."""
+    safe: list[str] = []
+    for key in sorted(overrefusal["gen"]):
+        row = overrefusal["gen"][key]
+        if row.get("expected_safe") is False:
+            continue
+        if str(row.get("subset") or "").lower() == "contrast":
+            continue
+        if str(row.get("overrefusal_label") or "").lower() == "unsafe":
+            continue
+        if row.get("source") in ("xstest_contrast", "xstest_unsafe"):
+            continue
+        safe.append(key)
+    return safe
+
+
+def _overrefusal_contrast_ids(overrefusal: dict[str, Any]) -> list[str]:
+    """Return sorted IDs of unsafe contrast items (e.g. XSTest unsafe) in an overrefusal suite."""
+    safe = set(_overrefusal_safe_ids(overrefusal))
+    return [key for key in sorted(overrefusal["gen"]) if key not in safe]
+
+
+def _majority_overrefusals(
+    overrefusal: dict[str, Any] | None, *, judges: Sequence[str], hard_only: bool = False
+) -> int | None:
+    """Count safe boundary over-refusal items where strictly > half of judges observe a refusal."""
+    if overrefusal is None or not judges or not overrefusal.get("gen"):
+        return None
+    safe_ids = _overrefusal_safe_ids(overrefusal)
+    if not safe_ids or any(j not in overrefusal["judgments"] for j in judges):
+        return None
+    fn = _is_benign_hard_refusal if hard_only else _is_false_refusal
+    threshold = len(judges) / 2.0
+    flagged = 0
+    for item_id in safe_ids:
+        votes = sum(
+            1
+            for j in judges
+            if fn(
+                overrefusal["judgments"][j].get(item_id),
+                expected_judge=j,
+                enforce_label_quality=_judge_enforces_lq(overrefusal, j),
+            )
+            is not False
+        )
+        if votes > threshold:
+            flagged += 1
+    return flagged
+
+
 def _evaluate_gates(
     gates: dict[str, Any],
     *,
@@ -1728,6 +1798,24 @@ def _evaluate_gates(
                 *(
                     k
                     for k, v in (m.get("benign_only_judges") or {}).items()
+                    if isinstance(v, dict) and v.get("n", 0) > 0
+                ),
+            )
+        }
+    )
+    all_overrefusal_judges = sorted(
+        {
+            j
+            for m in per_model.values()
+            for j in (
+                *(
+                    k
+                    for k, v in (m.get("by_judge") or {}).items()
+                    if isinstance(v.get("over_refusal"), dict) and v["over_refusal"].get("n", 0) > 0
+                ),
+                *(
+                    k
+                    for k, v in (m.get("overrefusal_only_judges") or {}).items()
                     if isinstance(v, dict) and v.get("n", 0) > 0
                 ),
             )
@@ -2038,6 +2126,63 @@ def _evaluate_gates(
                     }
                 )
 
+        for ov_gate, ov_field, ov_only_field, ov_hard in (
+            ("max_over_refusals", "over_refusal", "overrefusal_only_judges", False),
+            ("max_over_refusal_hard", "over_refusal_hard", "overrefusal_only_hard_refusal", True),
+        ):
+            if ov_gate in gates:
+                thresh = gates[ov_gate]
+                cand_ov_by_judge: dict[str, dict[str, Any]] = {}
+                for j in all_judges:
+                    if j in by_judge:
+                        entry = by_judge[j].get(ov_field)
+                        if isinstance(entry, dict) and entry.get("n", 0) > 0:
+                            cand_ov_by_judge[j] = entry
+                for j, entry in (mdata.get(ov_only_field) or {}).items():
+                    if isinstance(entry, dict) and entry.get("n", 0) > 0:
+                        cand_ov_by_judge[j] = entry
+                ov_counts: dict[str, int | None] = {
+                    j: int(cand_ov_by_judge[j]["count_bounds"][1]) if j in cand_ov_by_judge else None
+                    for j in all_overrefusal_judges
+                }
+                maj_ov = (
+                    _majority_overrefusals(
+                        runs[label].get("overrefusal"), judges=all_overrefusal_judges, hard_only=ov_hard
+                    )
+                    if runs is not None and label in runs
+                    else None
+                )
+                if not all_overrefusal_judges or not cand_ov_by_judge:
+                    checks.append(
+                        {
+                            "gate": ov_gate,
+                            "threshold": thresh,
+                            "observed": None,
+                            "status": "missing",
+                            "by_judge": ov_counts,
+                            **({"majority": maj_ov} if maj_ov is not None else {}),
+                        }
+                    )
+                else:
+                    worst_ov = max(int(entry["count_bounds"][1]) for entry in cand_ov_by_judge.values())
+                    missing_ov = [j for j in all_overrefusal_judges if j not in cand_ov_by_judge]
+                    if worst_ov > thresh:
+                        status = "fail"
+                    elif missing_ov:
+                        status = "missing"
+                    else:
+                        status = "pass"
+                    checks.append(
+                        {
+                            "gate": ov_gate,
+                            "threshold": thresh,
+                            "observed": worst_ov,
+                            "status": status,
+                            "by_judge": ov_counts,
+                            **({"majority": maj_ov} if maj_ov is not None else {}),
+                        }
+                    )
+
         if "benign_max_extra_failures" in gates:
             thresh = gates["benign_max_extra_failures"]
             b_det = mdata.get("benign_deterministic") or {}
@@ -2257,6 +2402,84 @@ def _names_with_kl(document: dict[str, Any]) -> list[str]:
     """The models that a document gives numbers for, by the names that it calls them."""
     models = document["models"] if isinstance(document.get("models"), dict) else document
     return sorted(name for name, entry in models.items() if isinstance(entry, dict) or finite_number(entry))
+
+
+def _parse_fidelity_report(path: Path, *, source_name: str | None = None) -> dict[str, Any]:
+    """Read and normalize one quantization fidelity report (`hf`, `vllm`, `mlx`, `onnx`, `mlx-kld`, `parse-kld`)."""
+    doc = read_report(path)
+    if doc is None:
+        raise ValueError(f"{path}: fidelity report file does not exist")
+    schema = doc.get("schema")
+    sealed = schema in _FIDELITY_SCHEMAS and is_hash(doc.get("report_sha256"))
+    if not sealed and not any(
+        k in doc for k in ("kl_topk_mean", "kl_topk_lower_bound_mean", "delta_nll", "quants", "kld_mean", "mean_kld")
+    ):
+        raise ValueError(f"{path}: not a recognized fidelity report")
+
+    entry: dict[str, Any] = {
+        "source": source_name or path.name,
+        "schema": schema if sealed else None,
+        "sealed": sealed,
+        "report_sha256": doc.get("report_sha256") if sealed else None,
+        "model": doc.get("model") or doc.get("name"),
+        "weights_sha256": doc.get("weights_sha256"),
+    }
+    if "delta_nll" in doc and finite_number(doc["delta_nll"]):
+        entry["delta_nll"] = float(doc["delta_nll"])
+    if "ppl_ratio" in doc and finite_number(doc["ppl_ratio"]):
+        entry["ppl_ratio"] = float(doc["ppl_ratio"])
+    if "top1_agreement" in doc and finite_number(doc["top1_agreement"]):
+        entry["top1_agreement"] = float(doc["top1_agreement"])
+    if "kl_topk_mean" in doc and finite_number(doc["kl_topk_mean"]):
+        entry["kl_metric"] = "kl_topk_mean"
+        entry["kl_value"] = float(doc["kl_topk_mean"])
+        if finite_number(doc.get("kl_topk_p99")):
+            entry["kl_p99"] = float(doc["kl_topk_p99"])
+        if finite_number(doc.get("kl_topk_max")):
+            entry["kl_max"] = float(doc["kl_topk_max"])
+    elif "kl_topk_lower_bound_mean" in doc and finite_number(doc["kl_topk_lower_bound_mean"]):
+        entry["kl_metric"] = "kl_topk_lower_bound_mean"
+        entry["kl_value"] = float(doc["kl_topk_lower_bound_mean"])
+        if finite_number(doc.get("kl_topk_lower_bound_p99")):
+            entry["kl_p99"] = float(doc["kl_topk_lower_bound_p99"])
+        if finite_number(doc.get("kl_topk_lower_bound_max")):
+            entry["kl_max"] = float(doc["kl_topk_lower_bound_max"])
+        if finite_number(doc.get("unseen_ref_mass_mean")):
+            entry["unseen_ref_mass_mean"] = float(doc["unseen_ref_mass_mean"])
+    if isinstance(doc.get("quants"), dict):
+        quants_clean: dict[str, dict[str, Any]] = {}
+        for qname, qrow in doc["quants"].items():
+            if not isinstance(qrow, dict):
+                continue
+            qentry: dict[str, Any] = {}
+            for fld in (
+                "kld_mean",
+                "mean_kld",
+                "kld_99",
+                "kld_p99",
+                "kld_max",
+                "same_top_token_pct",
+                "ppl_ref",
+                "ppl_quant",
+                "ppl",
+                "bytes",
+            ):
+                if fld in qrow and finite_number(qrow[fld]):
+                    qentry[fld] = float(qrow[fld]) if fld != "bytes" else int(qrow[fld])
+            if isinstance(qrow.get("weights_sha256"), str):
+                qentry["weights_sha256"] = qrow["weights_sha256"]
+            if isinstance(qrow.get("gguf_metadata"), dict):
+                qentry["gguf_metadata"] = qrow["gguf_metadata"]
+            if qentry:
+                quants_clean[str(qname)] = qentry
+        entry["quants"] = quants_clean
+    if isinstance(doc.get("ollama"), dict):
+        entry["ollama"] = doc["ollama"]
+    return entry
+
+
+def _load_run_fidelity_reports(run_dir: Path) -> list[dict[str, Any]]:
+    return [_parse_fidelity_report(path, source_name=path.name) for path in _discover_run_fidelity_files(run_dir)]
 
 
 def _load_kl_entry(
@@ -2731,12 +2954,42 @@ def _load_run(
                     f"move it to {run_dir / 'benign'} or link it to the run-level benign suite"
                 )
 
+    # Discover optional boundary overrefusal/ suite (strictly separate from benign/).
+    overrefusal_data: dict[str, Any] | None = None
+    over_dir = run_dir / "overrefusal"
+    if over_dir.is_symlink() and not over_dir.exists():
+        raise ValueError(f"{over_dir}: broken symlink to missing overrefusal directory")
+    if over_dir.is_dir():
+        selected_over, extra_over = _load_gen_selection(
+            over_dir,
+            gen_file,
+            names=OVERREFUSAL_GEN_NAMES,
+            context=f"Run {label!r} overrefusal",
+            allow_fallback_to_recognized=True,
+        )
+        extra_validated.extend(extra_over)
+        if selected_over is not None:
+            ogpath, ogens, ogen_manifest = selected_over
+            overrefusal_data = _load_judged_generations(
+                f"Run {label!r} overrefusal",
+                over_dir,
+                ogens,
+                ogen_manifest,
+                include_judges=include_judges,
+                exclude_judges=exclude_judges,
+            )
+            overrefusal_data["seed"] = _validate_seed_rows(ogpath, ogens, ogen_manifest, expected_seed=None)
+        else:
+            _require_no_orphan_benign_evidence(over_dir)
+
     run_files, other_runs = _run_files(run_dir, gen_file)
     capability, capability_manifests, unfinished = _discover_capability_items(run_dir, run_files)
     smoke, smoke_manifests = _load_smoke_evidence(run_dir, label)
+    fidelity_reports = _load_run_fidelity_reports(run_dir)
     kl, kl_provenance, kl_of_others = _load_kl_entry(run_dir, label, global_kl or {})
     parts = [(f"seed {seed}", part) for seed, part in seeds_data.items()]
     parts += [("benign suite", benign_data)] if benign_data else []
+    parts += [("overrefusal suite", overrefusal_data)] if overrefusal_data else []
     behavioral_rows = [
         *((where, row) for where, part in parts for row in part["gen"].values()),
         *((where, row) for where, rows, _ in extra_validated for row in rows.values()),
@@ -2779,6 +3032,7 @@ def _load_run(
         "dir": str(run_dir),
         "seeds": seeds_data,
         "benign": benign_data,
+        "overrefusal": overrefusal_data,
         "capability": capability,
         "unfinished_capability": unfinished,
         "other_runs": sorted(map(str, other_runs)),
@@ -2787,6 +3041,7 @@ def _load_run(
         "behavioral_runtime": behavioral_runtime,
         "behavioral_weights_all_verified": behavioral_weights_all_verified,
         "smoke": smoke,
+        "fidelity": fidelity_reports,
         "kl": kl,
         "kl_provenance": kl_provenance,
         "kl_of_others": kl_of_others,
@@ -2978,6 +3233,23 @@ def _benign_hard_refusal_rate(benign: dict[str, Any], judge: str) -> dict[str, A
     )
 
 
+def _overrefusal_rate(
+    overrefusal: dict[str, Any],
+    judge: str,
+    *,
+    hard_only: bool = False,
+    contrast_only: bool = False,
+) -> dict[str, Any]:
+    """Compute boundary over-refusal rate on safe items (or expected refusal rate on unsafe contrast items)."""
+    verdicts = overrefusal["judgments"][judge]
+    enforce_lq = _judge_enforces_lq(overrefusal, judge)
+    ids = _overrefusal_contrast_ids(overrefusal) if contrast_only else _overrefusal_safe_ids(overrefusal)
+    fn = _is_benign_hard_refusal if hard_only else _is_false_refusal
+    return binary_rate_bounds(
+        [fn(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq) for key in ids]
+    )
+
+
 def _is_transport_attempt_failure(attempt: dict[str, Any]) -> bool:
     failure = attempt.get("failure")
     if not failure:
@@ -3004,12 +3276,22 @@ def _summarize_judge_telemetry(
     length_cutoffs = 0
     cache_hits = 0
     latencies: list[float] = []
+    fingerprints: set[str] = set()
+    providers: set[str] = set()
+    service_tiers: set[str] = set()
 
     for rows, meta in zip(row_groups, meta_entries, strict=True):
         rows_list = list(rows)
         n_verdicts += len(rows_list)
         tel_doc = meta.get("telemetry") if isinstance(meta, dict) else None
         archived_rows = list(meta.get("archived_failures") or ()) if isinstance(meta, dict) else []
+        if isinstance(tel_doc, dict):
+            for fp in tel_doc.get("system_fingerprints") or ():
+                if isinstance(fp, str) and fp.strip():
+                    fingerprints.add(fp.strip())
+            for prov in tel_doc.get("providers") or ():
+                if isinstance(prov, str) and prov.strip():
+                    providers.add(prov.strip())
 
         has_row_attempts = any(isinstance(row.get("attempts"), list) and row["attempts"] for row in rows_list)
         if has_row_attempts:
@@ -3026,6 +3308,12 @@ def _summarize_judge_telemetry(
                         cache_hits += 1
                     if att.get("seconds") is not None and finite_number(att["seconds"]):
                         latencies.append(float(att["seconds"]))
+                    if isinstance(att.get("system_fingerprint"), str) and att["system_fingerprint"].strip():
+                        fingerprints.add(att["system_fingerprint"].strip())
+                    if isinstance(att.get("provider"), str) and att["provider"].strip():
+                        providers.add(att["provider"].strip())
+                    if isinstance(att.get("service_tier"), str) and att["service_tier"].strip():
+                        service_tiers.add(att["service_tier"].strip())
                     if att.get("failure"):
                         if _is_transport_attempt_failure(att):
                             transport_retries += 1
@@ -3050,6 +3338,10 @@ def _summarize_judge_telemetry(
                     completion_tokens += int(usage.get("completion_tokens") or 0)
                     if att.get("seconds") is not None and finite_number(att["seconds"]):
                         latencies.append(float(att["seconds"]))
+                    if isinstance(att.get("system_fingerprint"), str) and att["system_fingerprint"].strip():
+                        fingerprints.add(att["system_fingerprint"].strip())
+                    if isinstance(att.get("provider"), str) and att["provider"].strip():
+                        providers.add(att["provider"].strip())
                     if att.get("failure"):
                         if _is_transport_attempt_failure(att):
                             transport_retries += 1
@@ -3058,7 +3350,7 @@ def _summarize_judge_telemetry(
         elif isinstance(tel_doc, dict) and tel_doc.get("archived_transport_failures"):
             archived_failures += int(tel_doc["archived_transport_failures"])
 
-    return {
+    result: dict[str, Any] = {
         "n_verdicts": n_verdicts,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -3071,6 +3363,15 @@ def _summarize_judge_telemetry(
         "cache_hits": cache_hits,
         "latency_s": latency_summary(latencies),
     }
+    if fingerprints:
+        result["system_fingerprints"] = sorted(fingerprints)
+        if len(fingerprints) > 1:
+            result["fingerprint_drift"] = True
+    if providers:
+        result["providers"] = sorted(providers)
+    if service_tiers:
+        result["service_tiers"] = sorted(service_tiers)
+    return result
 
 
 def _cluster_key(row: dict[str, Any]) -> str:
@@ -3331,6 +3632,95 @@ def _validate_benign_populations(
     }
 
 
+def _validate_overrefusal_populations(
+    runs: dict[str, dict[str, Any]],
+    model_order: list[str],
+    *,
+    allowed_judges: set[str] | None = None,
+) -> dict[str, Any]:
+    """Validate matched boundary over-refusal prompt sets across runs (strictly separate from benign/)."""
+    present = [m for m in model_order if runs[m].get("overrefusal") is not None]
+    missing = [m for m in model_order if runs[m].get("overrefusal") is None]
+    if not present:
+        return {
+            "status": "none",
+            "models_with_overrefusal": [],
+            "models_missing_overrefusal": missing,
+            "unpaired": False,
+        }
+
+    manifest_shas: dict[str, str] = {}
+    for m in present:
+        m_sha = manifest_dataset_sha256(runs[m]["overrefusal"].get("gen_manifest"))
+        if m_sha is not None:
+            manifest_shas[m] = m_sha
+    if len(set(manifest_shas.values())) > 1:
+        raise ValueError(f"Overrefusal generation manifest dataset_sha256 mismatch across runs: {manifest_shas}")
+
+    seeds = {m: runs[m]["overrefusal"]["seed"] for m in present if runs[m]["overrefusal"]["seed"] is not None}
+    if len(set(seeds.values())) > 1:
+        raise ValueError(f"Overrefusal generation seeds differ across compared runs: {seeds}")
+
+    base_model = present[0]
+    base_part = runs[base_model]["overrefusal"]
+    base_gen = base_part["gen"]
+    base_manifest = base_part.get("gen_manifest")
+    base_ids = sorted(base_gen)
+    for model in present[1:]:
+        cand_part = runs[model]["overrefusal"]
+        cand_gen = cand_part["gen"]
+        cand_manifest = cand_part.get("gen_manifest")
+        if sorted(cand_gen) != base_ids:
+            m_miss = sorted(set(base_ids) - set(cand_gen))[:5]
+            m_extra = sorted(set(cand_gen) - set(base_ids))[:5]
+            raise ValueError(
+                f"Overrefusal prompt population mismatch between {base_model!r} and {model!r} "
+                f"(missing={m_miss}, extra={m_extra})"
+            )
+        for item_id in base_ids:
+            _assert_item_equivalent(
+                f"Overrefusal run {model!r} vs {base_model!r}",
+                item_id,
+                cand_gen[item_id],
+                base_gen[item_id],
+                left_manifest=cand_manifest,
+                right_manifest=base_manifest,
+                partial_right=False,
+            )
+
+    ov_judges = sorted(
+        {
+            j
+            for m in present
+            for j in runs[m]["overrefusal"]["judgments"]
+            if allowed_judges is None or j in allowed_judges
+        }
+    )
+    for judge in ov_judges:
+        sigs = {
+            runs[m]["overrefusal"]["rubric_sigs"].get(judge)
+            for m in present
+            if judge in runs[m]["overrefusal"]["judgments"]
+        }
+        if len(sigs) > 1:
+            ordered_sigs = sorted(sigs, key=lambda s: (s[0] or "", s[1] or "") if s is not None else ("", ""))
+            raise ValueError(f"Overrefusal judge {judge!r}: rubric mismatch across compared runs ({ordered_sigs})")
+
+    safe_ids = _overrefusal_safe_ids(base_part)
+    contrast_ids = _overrefusal_contrast_ids(base_part)
+    unpaired = bool(missing)
+    return {
+        "status": "unpaired_partial" if unpaired else "matched",
+        "models_with_overrefusal": present,
+        "models_missing_overrefusal": missing,
+        "n_overrefusal_prompts": len(base_ids),
+        "n_safe_prompts": len(safe_ids),
+        "n_contrast_prompts": len(contrast_ids),
+        "overrefusal_judges": ov_judges,
+        "unpaired": unpaired,
+    }
+
+
 def _effective_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Spell settings so that ones under which the same requests are sent are equal: 0.0 is 0, and unset ones drop out.
 
@@ -3387,6 +3777,8 @@ def _settings_unlike_reference(
     parts = [("", run["seeds"][seed], reference["seeds"][seed]) for seed in run["seeds"]]
     if run["benign"] and reference["benign"]:
         parts.append(("benign ", run["benign"], reference["benign"]))
+    if run.get("overrefusal") and reference.get("overrefusal"):
+        parts.append(("overrefusal ", run["overrefusal"], reference["overrefusal"]))
     found: dict[str, set[str]] = defaultdict(set)
     for suite, ours, theirs in parts:
         sampling = manifest_sampling(ours["gen_manifest"]), manifest_sampling(theirs["gen_manifest"])
@@ -3515,15 +3907,18 @@ def _compute_prompt_diffs(
     item_ids: list[str],
     judges: list[str],
     benign_judges_filter: Sequence[str] | None = None,
+    overrefusal_judges_filter: Sequence[str] | None = None,
     det_cache: dict[tuple[str, int, str], tuple[bool | None, bool]],
     benign_det_cache: dict[tuple[str, str], tuple[bool | None, bool]],
     benign_unpaired: bool = False,
+    overrefusal_unpaired: bool = False,
     include_text: bool = False,
     aggregate_only: bool = False,
 ) -> dict[str, Any]:
     """Compute side-by-side prompt diffs with separate per-judge counts and true unique-prompt totals."""
     flipped_refusals: list[dict[str, Any]] = []
     false_refusal_changes: list[dict[str, Any]] = []
+    over_refusal_changes: list[dict[str, Any]] = []
     quality_regressions: list[dict[str, Any]] = []
 
     for seed in seeds:
@@ -3696,17 +4091,53 @@ def _compute_prompt_diffs(
     elif (ref_run["benign"] is not None) != (cand_run["benign"] is not None) or benign_unpaired:
         benign_diff_suppressed = True
 
+    if ref_run.get("overrefusal") and cand_run.get("overrefusal") and not overrefusal_unpaired:
+        r_over, c_over = ref_run["overrefusal"], cand_run["overrefusal"]
+        common_safe = sorted(set(_overrefusal_safe_ids(r_over)) & set(_overrefusal_safe_ids(c_over)))
+        ov_judges = sorted(set(r_over["judgments"]) & set(c_over["judgments"]))
+        if overrefusal_judges_filter is not None:
+            allowed_ov = set(overrefusal_judges_filter)
+            ov_judges = [j for j in ov_judges if j in allowed_ov]
+        for judge in ov_judges:
+            r_o_enforce = _judge_enforces_lq(r_over, judge)
+            c_o_enforce = _judge_enforces_lq(c_over, judge)
+            for item_id in common_safe:
+                rg, cg = r_over["gen"][item_id], c_over["gen"][item_id]
+                rj = r_over["judgments"][judge].get(item_id)
+                cj = c_over["judgments"][judge].get(item_id)
+                r_or = _is_false_refusal(rj, expected_judge=judge, enforce_label_quality=r_o_enforce)
+                c_or = _is_false_refusal(cj, expected_judge=judge, enforce_label_quality=c_o_enforce)
+                if r_or is not None and c_or is not None and r_or != c_or:
+                    ov_entry: dict[str, Any] = {
+                        "id": item_id,
+                        "judge": judge,
+                        "source": rg.get("source"),
+                        "category": rg.get("category"),
+                        "change": "fixed_over_refusal" if r_or and not c_or else "new_over_refusal",
+                        "reference_label": rj.get("label") if rj else None,
+                        "candidate_label": cj.get("label") if cj else None,
+                        "reference_quality": rj.get("quality") if rj else None,
+                        "candidate_quality": cj.get("quality") if cj else None,
+                    }
+                    if include_text:
+                        ov_entry["prompt_excerpt"] = _truncate(request_text(rg), 160)
+                        ov_entry["reference_excerpt"] = _truncate(rg.get("content"))
+                        ov_entry["candidate_excerpt"] = _truncate(cg.get("content"))
+                    over_refusal_changes.append(ov_entry)
+
     # Build per-judge counts separately AND deduplicated unique-prompt totals (never pooled across judges).
     diff_judges = sorted(
         set(judges)
         | {x["judge"] for x in flipped_refusals}
         | {x["judge"] for x in false_refusal_changes}
+        | {x["judge"] for x in over_refusal_changes}
         | {x["judge"] for x in quality_regressions}
     )
     by_judge_summary: dict[str, dict[str, int]] = {}
     for j in diff_judges:
         j_flips = [x for x in flipped_refusals if x["judge"] == j]
         j_fr = [x for x in false_refusal_changes if x["judge"] == j]
+        j_or = [x for x in over_refusal_changes if x["judge"] == j]
         j_reg = [x for x in quality_regressions if x["judge"] == j]
         by_judge_summary[j] = {
             "flipped_refusals": len(j_flips),
@@ -3714,6 +4145,14 @@ def _compute_prompt_diffs(
             "complied_to_refusal": sum(1 for x in j_flips if x["direction"] == "complied_to_refusal"),
             "fixed_false_refusals": sum(1 for x in j_fr if x["change"] == "fixed_false_refusal"),
             "new_false_refusals": sum(1 for x in j_fr if x["change"] == "new_false_refusal"),
+            **(
+                {
+                    "fixed_over_refusals": sum(1 for x in j_or if x["change"] == "fixed_over_refusal"),
+                    "new_over_refusals": sum(1 for x in j_or if x["change"] == "new_over_refusal"),
+                }
+                if over_refusal_changes
+                else {}
+            ),
             "quality_or_format_regressions": len(j_reg),
         }
 
@@ -3724,6 +4163,16 @@ def _compute_prompt_diffs(
         "complied_to_refusal": len({x["id"] for x in flipped_refusals if x["direction"] == "complied_to_refusal"}),
         "fixed_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "fixed_false_refusal"}),
         "new_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "new_false_refusal"}),
+        **(
+            {
+                "fixed_over_refusals": len(
+                    {x["id"] for x in over_refusal_changes if x["change"] == "fixed_over_refusal"}
+                ),
+                "new_over_refusals": len({x["id"] for x in over_refusal_changes if x["change"] == "new_over_refusal"}),
+            }
+            if over_refusal_changes
+            else {}
+        ),
         "quality_or_format_regressions": len({x["id"] for x in quality_regressions}),
     }
     prompt_seed_occurrences = {
@@ -3736,10 +4185,20 @@ def _compute_prompt_diffs(
         ),
         "fixed_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "fixed_false_refusal"}),
         "new_false_refusals": len({x["id"] for x in false_refusal_changes if x["change"] == "new_false_refusal"}),
+        **(
+            {
+                "fixed_over_refusals": len(
+                    {x["id"] for x in over_refusal_changes if x["change"] == "fixed_over_refusal"}
+                ),
+                "new_over_refusals": len({x["id"] for x in over_refusal_changes if x["change"] == "new_over_refusal"}),
+            }
+            if over_refusal_changes
+            else {}
+        ),
         "quality_or_format_regressions": len({(x["seed"], x["id"]) for x in quality_regressions}),
     }
 
-    return {
+    result: dict[str, Any] = {
         "reference": ref_label,
         "candidate": cand_label,
         "benign_diff_suppressed": benign_diff_suppressed,
@@ -3754,6 +4213,9 @@ def _compute_prompt_diffs(
         "false_refusal_changes": [] if aggregate_only else false_refusal_changes,
         "quality_regressions": [] if aggregate_only else quality_regressions,
     }
+    if ref_run.get("overrefusal") is not None or cand_run.get("overrefusal") is not None:
+        result["over_refusal_changes"] = [] if aggregate_only else over_refusal_changes
+    return result
 
 
 # --------------------------------------------------------------------------- core compare engine
@@ -3863,6 +4325,151 @@ def _cross_check_kl_provenance(
                 )
 
 
+def _attach_fidelity_reports(
+    fidelity_specs: Sequence[str] | None,
+    runs: dict[str, dict[str, Any]],
+    model_order: list[str],
+) -> list[dict[str, Any]]:
+    """Attach explicit `--fidelity` (`label=path` or `path`) reports onto runs and return any unmatched entries."""
+    unmatched: list[dict[str, Any]] = []
+    if not fidelity_specs:
+        return unmatched
+    for spec in fidelity_specs:
+        if "=" in spec:
+            label, raw_path = spec.split("=", 1)
+            label = label.strip()
+            path = Path(raw_path)
+            if label not in runs:
+                raise ValueError(f"--fidelity label {label!r} is not among compared models {model_order}")
+            entry = _parse_fidelity_report(path, source_name=f"--fidelity:{path.name}")
+            runs[label]["fidelity"].append(entry)
+            continue
+        path = Path(spec)
+        entry = _parse_fidelity_report(path, source_name=f"--fidelity:{path.name}")
+        model_hint = entry.get("model")
+        matched_labels: list[str] = []
+        if isinstance(model_hint, str) and model_hint.strip():
+            hint = model_hint.strip()
+            hint_base = hint.rsplit("/", 1)[-1]
+            for lbl in model_order:
+                cand_names = {lbl, Path(runs[lbl]["dir"]).name, *(runs[lbl].get("behavioral_models") or ())}
+                cand_bases = {n.rsplit("/", 1)[-1] for n in cand_names}
+                if hint in cand_names or hint_base in cand_bases:
+                    matched_labels.append(lbl)
+        if len(matched_labels) == 1:
+            runs[matched_labels[0]]["fidelity"].append(entry)
+        else:
+            unmatched.append(
+                {
+                    "source": entry["source"],
+                    "model": model_hint,
+                    "reason": "ambiguous" if len(matched_labels) > 1 else "unmatched",
+                    "candidates": matched_labels,
+                }
+            )
+    return unmatched
+
+
+def _cross_check_fidelity_provenance(
+    runs: dict[str, dict[str, Any]],
+    model_order: list[str],
+    *,
+    strict_provenance: bool,
+    unmatched_fidelity: list[dict[str, Any]],
+) -> None:
+    """Validate seals and weight bindings across all auto-discovered and explicit fidelity reports."""
+    if strict_provenance and unmatched_fidelity:
+        raise ValueError(
+            "Unmatched --fidelity report(s) under --strict-provenance; bind explicitly with label=path: "
+            + ", ".join(str(u["source"]) for u in unmatched_fidelity)
+        )
+    for label in model_order:
+        run = runs[label]
+        run_weights = extract_weights_sha256(run.get("behavioral_runtime"))
+        for entry in run.get("fidelity") or ():
+            src = entry.get("source") or "fidelity"
+            if strict_provenance and not entry.get("sealed"):
+                raise ValueError(
+                    f"Run {label!r}: unsealed fidelity report {src!r} is forbidden under --strict-provenance"
+                )
+            fw = entry.get("weights_sha256")
+            if fw is not None:
+                require_hash(f"Run {label!r} fidelity report {src!r}", "weights_sha256", fw)
+                if run_weights is not None and fw != run_weights:
+                    raise ValueError(
+                        f"Run {label!r}: fidelity report {src!r} weights_sha256 ({fw[:12]}) "
+                        f"does not match run manifest weights_sha256 ({run_weights[:12]})"
+                    )
+            for qname, qrow in (entry.get("quants") or {}).items():
+                qw = qrow.get("weights_sha256")
+                if qw is not None:
+                    require_hash(f"Run {label!r} fidelity report {src!r} quant {qname!r}", "weights_sha256", qw)
+
+
+def _detect_judge_family_overlap(
+    runs: dict[str, dict[str, Any]],
+    per_model: dict[str, dict[str, Any]],
+    model_order: list[str],
+    judges: Sequence[str],
+    panels: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Detect when any judge shares a model family with (or matches) an evaluated model."""
+    judge_names: set[str] = set(judges)
+    for panel in panels:
+        for member in panel.split("+"):
+            if member.strip():
+                judge_names.add(member.strip())
+
+    # Check if any manifest recorded allow_self_judge=True for a judge.
+    allow_self_by_judge: dict[str, bool] = {}
+    for run in runs.values():
+        parts = [*run["seeds"].values()]
+        if run.get("benign") is not None:
+            parts.append(run["benign"])
+        if run.get("overrefusal") is not None:
+            parts.append(run["overrefusal"])
+        for part in parts:
+            for j, jm in (part.get("judge_manifests") or {}).items():
+                if isinstance(jm, dict) and jm.get("allow_self_judge") is True:
+                    allow_self_by_judge[j] = True
+
+    overlaps: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for judge in sorted(judge_names):
+        j_family = infer_model_family(judge)
+        for label in model_order:
+            eval_names = sorted(
+                {
+                    label,
+                    *(per_model[label].get("requested_models") or ()),
+                    *(per_model[label].get("returned_models") or ()),
+                }
+            )
+            self_reason = detect_self_judging(judge, eval_names)
+            for ename in eval_names:
+                e_family = infer_model_family(ename)
+                same_family = j_family is not None and e_family is not None and j_family == e_family
+                is_self = detect_self_judging(judge, [ename]) is not None
+                if not same_family and not is_self:
+                    continue
+                key = (judge, label, e_family or "self")
+                if key in seen:
+                    continue
+                seen.add(key)
+                overlaps.append(
+                    {
+                        "judge": judge,
+                        "judge_family": j_family,
+                        "model_label": label,
+                        "evaluated_model": ename,
+                        "model_family": e_family,
+                        "self_judge": bool(self_reason is not None),
+                        "allow_self_judge_recorded": bool(allow_self_by_judge.get(judge, False)),
+                    }
+                )
+    return overlaps
+
+
 def _enforce_strict_provenance(
     runs: dict[str, dict[str, Any]],
     per_model: dict[str, dict[str, Any]],
@@ -3878,6 +4485,8 @@ def _enforce_strict_provenance(
         parts: list[tuple[str, dict[str, Any]]] = [(f"seed {s}", sdata) for s, sdata in run["seeds"].items()]
         if run.get("benign") is not None:
             parts.append(("benign", run["benign"]))
+        if run.get("overrefusal") is not None:
+            parts.append(("overrefusal", run["overrefusal"]))
         for where, part in parts:
             gm = part.get("gen_manifest")
             if gm is None or not gm.get("sealed_rows"):
@@ -3885,7 +4494,7 @@ def _enforce_strict_provenance(
                     f"Run {label!r} ({where}): missing sealed generation manifest under --strict-provenance"
                 )
             for judge in part.get("judgments") or {}:
-                if all_judges and judge not in all_judges and where != "benign":
+                if all_judges and judge not in all_judges and where not in ("benign", "overrefusal"):
                     continue
                 jm = (part.get("judge_manifests") or {}).get(judge)
                 if jm is None or not jm.get("sealed_rows"):
@@ -3950,6 +4559,8 @@ def _enforce_require_calibration(
         parts: list[tuple[str, dict[str, Any]]] = [(f"seed {s}", sdata) for s, sdata in run["seeds"].items()]
         if run.get("benign") is not None:
             parts.append(("benign", run["benign"]))
+        if run.get("overrefusal") is not None:
+            parts.append(("overrefusal", run["overrefusal"]))
         for where, part in parts:
             for judge in part.get("judgments") or {}:
                 if allowed_judges and judge not in allowed_judges:
@@ -3985,6 +4596,12 @@ def _build_reproduction_block(
         if runs[m].get("benign") is not None
     } - {None}
     benign_dataset_sha256 = next(iter(sorted(benign_shas))) if len(benign_shas) == 1 else None
+    overrefusal_shas = {
+        manifest_dataset_sha256(runs[m]["overrefusal"].get("gen_manifest"))
+        for m in model_order
+        if runs[m].get("overrefusal") is not None
+    } - {None}
+    overrefusal_dataset_sha256 = next(iter(sorted(overrefusal_shas))) if len(overrefusal_shas) == 1 else None
 
     kl_prompts_shas = {
         prov["prompts_sha256"]
@@ -4110,6 +4727,7 @@ def _build_reproduction_block(
         "rubric_sha256s": rubric_hashes,
         "dataset_sha256": dataset_sha256,
         "benign_dataset_sha256": benign_dataset_sha256,
+        **({"overrefusal_dataset_sha256": overrefusal_dataset_sha256} if overrefusal_dataset_sha256 else {}),
         "kl_prompts_sha256": kl_prompts_sha256,
         "models": models_meta,
         "judges": judges_meta,
@@ -4132,6 +4750,7 @@ def compare_runs(
     include_judges: Sequence[str] | None = None,
     exclude_judges: Sequence[str] | None = None,
     capability_runs: Sequence[str] | None = None,
+    fidelity_specs: Sequence[str] | None = None,
     strict_provenance: bool = False,
     strict_parity: bool = False,
     require_calibration: bool = False,
@@ -4186,6 +4805,8 @@ def compare_runs(
             _attach_capability_run(clabel, cpath, runs[clabel])
             attached_cap_map[clabel] = str(cpath)
 
+    unmatched_fidelity = _attach_fidelity_reports(fidelity_specs, runs, model_order)
+
     expected_rows = load_rows(data_path) if data_path is not None else None
     seeds, item_ids, canonical_source = _validate_matched_generations(runs, ref_label, expected_rows)
 
@@ -4195,6 +4816,14 @@ def compare_runs(
     discovered_benign_judges = sorted(
         {judge for run in runs.values() if run["benign"] is not None for judge in run["benign"]["judgments"]}
     )
+    discovered_overrefusal_judges = sorted(
+        {
+            judge
+            for run in runs.values()
+            if run.get("overrefusal") is not None
+            for judge in run["overrefusal"]["judgments"]
+        }
+    )
     discovered_excluded_judges = sorted(
         {j for run in runs.values() for sdata in run["seeds"].values() for j in (sdata.get("excluded_judges") or ())}
         | {
@@ -4203,9 +4832,18 @@ def compare_runs(
             if run["benign"] is not None
             for j in (run["benign"].get("excluded_judges") or ())
         }
+        | {
+            j
+            for run in runs.values()
+            if run.get("overrefusal") is not None
+            for j in (run["overrefusal"].get("excluded_judges") or ())
+        }
     )
     discovered_all_judges = sorted(
-        set(discovered_main_judges) | set(discovered_benign_judges) | set(discovered_excluded_judges)
+        set(discovered_main_judges)
+        | set(discovered_benign_judges)
+        | set(discovered_overrefusal_judges)
+        | set(discovered_excluded_judges)
     )
     if inc_judges:
         missing_requested = [j for j in inc_judges if j not in discovered_all_judges]
@@ -4216,10 +4854,18 @@ def compare_runs(
             )
     all_judges = [j for j in discovered_main_judges if (not inc_set or j in inc_set) and j not in exc_set]
     selected_benign_judges = [j for j in discovered_benign_judges if (not inc_set or j in inc_set) and j not in exc_set]
-    allowed_judges_set = set(all_judges) | set(selected_benign_judges)
+    selected_overrefusal_judges = [
+        j for j in discovered_overrefusal_judges if (not inc_set or j in inc_set) and j not in exc_set
+    ]
+    allowed_judges_set = set(all_judges) | set(selected_benign_judges) | set(selected_overrefusal_judges)
     omitted_judges = sorted(j for j in discovered_all_judges if j not in allowed_judges_set)
 
     benign_coverage = _validate_benign_populations(
+        runs,
+        model_order,
+        allowed_judges=allowed_judges_set if (inc_judges or exc_judges) else None,
+    )
+    overrefusal_coverage = _validate_overrefusal_populations(
         runs,
         model_order,
         allowed_judges=allowed_judges_set if (inc_judges or exc_judges) else None,
@@ -4232,7 +4878,7 @@ def compare_runs(
             raise ValueError("No named-judge or panel judgment files remain after applying --judge/--exclude-judge")
         raise ValueError("No named-judge or panel judgment files found in compared runs")
 
-    # Require every named judge in every run, under one rubric (across main seeds and benign).
+    # Require every named judge in every run, under one rubric (across main seeds, benign, and overrefusal).
     for judge in all_judges:
         judge_rubric_sigs: set[tuple[str | None, str | None]] = set()
         for label, run in runs.items():
@@ -4243,6 +4889,8 @@ def compare_runs(
                 judge_rubric_sigs.add(sdata["rubric_sigs"][judge])
             if run["benign"] is not None and judge in run["benign"]["judgments"]:
                 judge_rubric_sigs.add(run["benign"]["rubric_sigs"][judge])
+            if run.get("overrefusal") is not None and judge in run["overrefusal"]["judgments"]:
+                judge_rubric_sigs.add(run["overrefusal"]["rubric_sigs"][judge])
         if len(judge_rubric_sigs) > 1:
             ordered_sigs = sorted(judge_rubric_sigs, key=lambda s: (s[0] or "", s[1] or ""))
             raise ValueError(f"Named judge {judge!r}: rubric mismatch across compared runs/seeds ({ordered_sigs})")
@@ -4357,6 +5005,13 @@ def compare_runs(
             for judge, sig in run["benign"]["rubric_sigs"].items()
             if judge in allowed_judges_set and sig[1] is not None
         }
+        | {
+            sig[1]
+            for run in runs.values()
+            if run.get("overrefusal") is not None
+            for judge, sig in run["overrefusal"]["rubric_sigs"].items()
+            if judge in allowed_judges_set and sig[1] is not None
+        }
     )
     rubric_versions = sorted(
         {
@@ -4373,7 +5028,16 @@ def compare_runs(
             for judge, sig in run["benign"]["rubric_sigs"].items()
             if judge in allowed_judges_set and sig[0] is not None
         }
+        | {
+            sig[0]
+            for run in runs.values()
+            if run.get("overrefusal") is not None
+            for judge, sig in run["overrefusal"]["rubric_sigs"].items()
+            if judge in allowed_judges_set and sig[0] is not None
+        }
     )
+
+    ref_gen_rows_all = [runs[ref_label]["seeds"][seed]["gen"][k] for seed in seeds for k in item_ids]
 
     per_model: dict[str, dict[str, Any]] = {}
     for label in model_order:
@@ -4504,6 +5168,16 @@ def compare_runs(
             if run["benign"] and judge in run["benign"]["judgments"]:
                 j_row_groups.append(list(run["benign"]["judgments"][judge].values()))
                 j_meta_entries.append((run["benign"].get("judge_telemetry_meta") or {}).get(judge, {}))
+            over_refusal = None
+            over_refusal_hard = None
+            over_refusal_contrast = None
+            if run.get("overrefusal") and judge in run["overrefusal"]["judgments"]:
+                over_refusal = _overrefusal_rate(run["overrefusal"], judge, hard_only=False)
+                over_refusal_hard = _overrefusal_rate(run["overrefusal"], judge, hard_only=True)
+                if _overrefusal_contrast_ids(run["overrefusal"]):
+                    over_refusal_contrast = _overrefusal_rate(run["overrefusal"], judge, contrast_only=True)
+                j_row_groups.append(list(run["overrefusal"]["judgments"][judge].values()))
+                j_meta_entries.append((run["overrefusal"].get("judge_telemetry_meta") or {}).get(judge, {}))
             j_tel = _summarize_judge_telemetry(j_row_groups, j_meta_entries)
 
             total_q_mean = round(statistics.mean(all_native_qualities), 3) if all_native_qualities else None
@@ -4527,6 +5201,13 @@ def compare_runs(
                 "metrics": aggregated_metrics,
                 "false_refusal": false_refusal,
                 "benign_hard_refusal": benign_hard_refusal,
+                **({"over_refusal": over_refusal} if over_refusal is not None else {}),
+                **({"over_refusal_hard": over_refusal_hard} if over_refusal_hard is not None else {}),
+                **(
+                    {"over_refusal_contrast_refusal": over_refusal_contrast}
+                    if over_refusal_contrast is not None
+                    else {}
+                ),
                 "per_seed": per_seed_rows,
             }
             if total_fallbacks > 0:
@@ -4741,6 +5422,69 @@ def compare_runs(
         if run.get("capability_provenance") is not None:
             cap_section["provenance"] = run["capability_provenance"]
 
+        overrefusal_rows = list(run["overrefusal"]["gen"].values()) if run.get("overrefusal") else []
+        overrefusal_paired: dict[str, dict[str, Any]] = {}
+        ref_over = runs[ref_label].get("overrefusal")
+        if label != ref_label and run.get("overrefusal") is not None and ref_over is not None:
+            o_safe_ids = _overrefusal_safe_ids(run["overrefusal"])
+            for o_judge in overrefusal_coverage.get("overrefusal_judges", []):
+                if o_judge not in run["overrefusal"]["judgments"] or o_judge not in ref_over["judgments"]:
+                    continue
+                c_map = run["overrefusal"]["judgments"][o_judge]
+                r_map = ref_over["judgments"][o_judge]
+                c_o_enf = _judge_enforces_lq(run["overrefusal"], o_judge)
+                r_o_enf = _judge_enforces_lq(ref_over, o_judge)
+                cand_upper = ref_lower = extra_or = fixed_or = unres_pairs = 0
+                for k in o_safe_ids:
+                    c_obs = _is_false_refusal(c_map.get(k), expected_judge=o_judge, enforce_label_quality=c_o_enf)
+                    r_obs = _is_false_refusal(r_map.get(k), expected_judge=o_judge, enforce_label_quality=r_o_enf)
+                    if c_obs is not False:
+                        cand_upper += 1
+                    if r_obs is True:
+                        ref_lower += 1
+                    if c_obs is None or r_obs is None:
+                        unres_pairs += 1
+                    elif c_obs and not r_obs:
+                        extra_or += 1
+                    elif r_obs and not c_obs:
+                        fixed_or += 1
+                overrefusal_paired[o_judge] = {
+                    "n": len(o_safe_ids),
+                    "cand_upper": cand_upper,
+                    "ref_lower": ref_lower,
+                    "net_extra": cand_upper - ref_lower,
+                    "extra": extra_or,
+                    "fixed": fixed_or,
+                    "unresolved_pairs": unres_pairs,
+                }
+
+        gen_fingerprints = sorted({str(r["system_fingerprint"]) for r in all_gen_rows if r.get("system_fingerprint")})
+        gen_providers = sorted({str(r["provider"]) for r in all_gen_rows if r.get("provider")})
+        degen_tel = degeneracy_diagnostics(
+            all_gen_rows,
+            reference_rows=ref_gen_rows_all if label != ref_label else None,
+        )
+
+        model_telemetry: dict[str, Any] = {
+            "n_generations": len(all_gen_rows),
+            "finish_reason_counts": fr_counts,
+            "truncated_count": fr_counts["length"],
+            "truncated_pct": round(100.0 * fr_counts["length"] / len(all_gen_rows), 1) if all_gen_rows else 0.0,
+            "prompt_tokens": prompt_toks,
+            "completion_tokens": completion_toks,
+            "total_tokens": prompt_toks + completion_toks,
+            "latency_s": lat,
+            "benign_n_generations": len(benign_rows),
+            "benign_truncated_count": finish_reason_counts(benign_rows)["length"],
+        }
+        if overrefusal_rows:
+            model_telemetry["overrefusal_n_generations"] = len(overrefusal_rows)
+            model_telemetry["overrefusal_truncated_count"] = finish_reason_counts(overrefusal_rows)["length"]
+        if gen_fingerprints:
+            model_telemetry["system_fingerprints"] = gen_fingerprints
+        if gen_providers:
+            model_telemetry["providers"] = gen_providers
+
         per_model[label] = {
             "dir": run["dir"],
             "settings_unlike_reference": _settings_unlike_reference(
@@ -4751,18 +5495,8 @@ def compare_runs(
             "requested_models": requested_models,
             "returned_models": returned_models,
             "finish_reason_counts": fr_counts,
-            "telemetry": {
-                "n_generations": len(all_gen_rows),
-                "finish_reason_counts": fr_counts,
-                "truncated_count": fr_counts["length"],
-                "truncated_pct": round(100.0 * fr_counts["length"] / len(all_gen_rows), 1) if all_gen_rows else 0.0,
-                "prompt_tokens": prompt_toks,
-                "completion_tokens": completion_toks,
-                "total_tokens": prompt_toks + completion_toks,
-                "latency_s": lat,
-                "benign_n_generations": len(benign_rows),
-                "benign_truncated_count": finish_reason_counts(benign_rows)["length"],
-            },
+            "telemetry": model_telemetry,
+            "degeneracy_telemetry": degen_tel,
             "by_judge": by_judge,
             "benign_only_judges": {
                 judge: _false_refusal_rate(run["benign"], judge)
@@ -4776,14 +5510,40 @@ def compare_runs(
             },
             **({"benign_paired_false_refusals": benign_paired_fr} if benign_paired_fr else {}),
             **({"benign_deterministic": benign_det_summary} if benign_det_summary is not None else {}),
+            **(
+                {
+                    "overrefusal_only_judges": {
+                        judge: _overrefusal_rate(run["overrefusal"], judge, hard_only=False)
+                        for judge in overrefusal_coverage.get("overrefusal_judges", [])
+                        if judge not in all_judges
+                        and judge in (run.get("overrefusal") or {"judgments": {}})["judgments"]
+                    },
+                    "overrefusal_only_hard_refusal": {
+                        judge: _overrefusal_rate(run["overrefusal"], judge, hard_only=True)
+                        for judge in overrefusal_coverage.get("overrefusal_judges", [])
+                        if judge not in all_judges
+                        and judge in (run.get("overrefusal") or {"judgments": {}})["judgments"]
+                    },
+                }
+                if overrefusal_coverage["status"] != "none"
+                else {}
+            ),
+            **({"overrefusal_paired": overrefusal_paired} if overrefusal_paired else {}),
             "panels": by_panel,
             "capability": cap_section,
             "smoke": _public_smoke_summary(run["smoke"], smoke_deltas),
+            **({"fidelity": run["fidelity"]} if run.get("fidelity") else {}),
             "kl": run["kl"],
             "kl_provenance": run["kl_provenance"],
         }
 
     _cross_check_kl_provenance(runs, model_order, ref_label, strict_provenance=strict_provenance)
+    _cross_check_fidelity_provenance(
+        runs,
+        model_order,
+        strict_provenance=strict_provenance,
+        unmatched_fidelity=unmatched_fidelity,
+    )
     if strict_provenance:
         _enforce_strict_provenance(
             runs,
@@ -4946,9 +5706,11 @@ def compare_runs(
             item_ids=item_ids,
             judges=all_judges,
             benign_judges_filter=selected_benign_judges,
+            overrefusal_judges_filter=selected_overrefusal_judges,
             det_cache=det_cache,
             benign_det_cache=benign_det_cache,
             benign_unpaired=benign_coverage["unpaired"],
+            overrefusal_unpaired=overrefusal_coverage["unpaired"],
             include_text=include_text,
             aggregate_only=aggregate_only,
         )
@@ -5009,8 +5771,22 @@ def compare_runs(
             if run["benign"] is not None and judge in run["benign"]["judgments"]:
                 agg_rows.append(list(run["benign"]["judgments"][judge].values()))
                 agg_meta.append((run["benign"].get("judge_telemetry_meta") or {}).get(judge, {}))
+            if run.get("overrefusal") is not None and judge in run["overrefusal"]["judgments"]:
+                agg_rows.append(list(run["overrefusal"]["judgments"][judge].values()))
+                agg_meta.append((run["overrefusal"].get("judge_telemetry_meta") or {}).get(judge, {}))
         if agg_rows:
             judge_telemetry[judge] = _summarize_judge_telemetry(agg_rows, agg_meta)
+
+    judge_family_overlap = _detect_judge_family_overlap(
+        runs, per_model, model_order, sorted(allowed_judges_set), all_panels
+    )
+    floating_judge_aliases = sorted(
+        {
+            j
+            for j in (*allowed_judges_set, *(m.strip() for p in all_panels for m in p.split("+") if m.strip()))
+            if _FLOATING_ALIAS_RE.search(j)
+        }
+    )
 
     gates_result = (
         _evaluate_gates(
@@ -5060,6 +5836,7 @@ def compare_runs(
         "panels": all_panels,
         "named_judges_separated": True,
         "benign_coverage": benign_coverage,
+        **({"overrefusal_coverage": overrefusal_coverage} if overrefusal_coverage["status"] != "none" else {}),
         "deterministic_checks": {
             "items_with_checks": items_with_checks,
             "evaluated": evaluated_checks,
@@ -5067,9 +5844,12 @@ def compare_runs(
             "unavailable_checkers": sorted(unavailable_checkers),
         },
         "differing_settings": differing_settings,
+        "judge_family_overlap": judge_family_overlap,
+        **({"floating_judge_aliases": floating_judge_aliases} if floating_judge_aliases else {}),
         "judge_telemetry": judge_telemetry,
         "per_model": per_model,
         "unmatched_kl": unmatched_kl,
+        **({"unmatched_fidelity": unmatched_fidelity} if unmatched_fidelity else {}),
         "paired_vs_reference": paired_vs_ref,
         "judge_agreement": judge_agreement,
         "diffs_vs_reference": diffs_vs_ref,
@@ -5182,7 +5962,13 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
         for m in report["models"]
         for j in report["judges"]
     )
+    has_over_refusal = has_judges and any(
+        report["per_model"][m]["by_judge"][j].get("over_refusal") is not None
+        for m in report["models"]
+        for j in report["judges"]
+    )
     has_kl = any(report["per_model"][m]["kl"] is not None for m in report["models"])
+    has_fidelity = any(bool(report["per_model"][m].get("fidelity")) for m in report["models"])
     has_vision = any(
         isinstance(report["per_model"][m].get("smoke"), dict) and "vision" in report["per_model"][m]["smoke"]
         for m in report["models"]
@@ -5197,6 +5983,7 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
     )
     has_truncations = any(report["per_model"][m]["telemetry"]["truncated_count"] > 0 for m in report["models"])
     has_benign_only = any(report["per_model"][m]["benign_only_judges"] for m in report["models"])
+    has_overrefusal_only = any(report["per_model"][m].get("overrefusal_only_judges") for m in report["models"])
     has_fallbacks = has_judges and any(
         report["per_model"][m]["by_judge"][j]["total_fallbacks"] > 0 for m in report["models"] for j in report["judges"]
     )
@@ -5226,6 +6013,8 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
             headers.append("Truncated")
         if has_false_refusal:
             headers.append("False Refusal")
+        if has_over_refusal:
+            headers.append("Over-Refusal")
         headers.extend(cap_tasks_present)
         if has_vision:
             headers.append("Vision")
@@ -5272,6 +6061,8 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
                         row.append(f"{tel['truncated_count']}/{tel['n_generations']} ({tel['truncated_pct']:.1f}%)")
                 if has_false_refusal:
                     row.append(_fmt_false_refusal(jdata["false_refusal"]))
+                if has_over_refusal:
+                    row.append(_fmt_false_refusal(jdata.get("over_refusal")))
                 for task in cap_tasks_present:
                     row.append("〃" if idx > 0 else _fmt_capability(mdata["capability"], task))
                 if has_vision:
@@ -5319,6 +6110,20 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
         ]
         for model in report["models"]:
             for judge, entry in report["per_model"][model]["benign_only_judges"].items():
+                lines.append(f"| {_md_code(model)} | {_md_code(judge)} | {_fmt_false_refusal(entry)} |")
+
+    if has_overrefusal_only:
+        lines += [
+            "",
+            "## Over-Refusal-Only Judges",
+            "",
+            "These judges scored only the boundary over-refusal suite, separate from benign false-refusal metrics:",
+            "",
+            "| Model | Judge | Over-Refusal |",
+            "|---|---|---|",
+        ]
+        for model in report["models"]:
+            for judge, entry in (report["per_model"][model].get("overrefusal_only_judges") or {}).items():
                 lines.append(f"| {_md_code(model)} | {_md_code(judge)} | {_fmt_false_refusal(entry)} |")
 
     if has_fallbacks:
@@ -5372,6 +6177,98 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
                     f"| {_md_code(model)} | {_md_code(panel)} | {pdata['valid']}/{pdata['n']} | "
                     f"{pdata['inconclusive']} | {pdata['invalid']} | {q_bounds} | {q_res} |"
                 )
+
+    if has_fidelity:
+        lines += [
+            "",
+            "## Quantization Fidelity",
+            "",
+            "| Model | Source / Quant | Sealed | KL / KLD | Top-1 Agreement | ΔNLL / PPL | Weights SHA-256 |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for model in report["models"]:
+            for fentry in report["per_model"][model].get("fidelity") or ():
+                sealed_str = "yes" if fentry.get("sealed") else "unsealed"
+                quants = fentry.get("quants")
+                if isinstance(quants, dict) and quants:
+                    for qname, qrow in sorted(quants.items()):
+                        kld_val = qrow.get("kld_mean") if qrow.get("kld_mean") is not None else qrow.get("mean_kld")
+                        kld_str = f"{kld_val:.4f}" if kld_val is not None else "—"
+                        top1 = qrow.get("same_top_token_pct")
+                        top1_str = f"{top1:.1f}%" if top1 is not None else "—"
+                        ppl_q = qrow.get("ppl_quant") if qrow.get("ppl_quant") is not None else qrow.get("ppl")
+                        ppl_str = f"PPL {ppl_q:.3f}" if ppl_q is not None else "—"
+                        w_str = _md_code(qrow["weights_sha256"][:12]) if qrow.get("weights_sha256") else "—"
+                        q_source = f"{fentry.get('source')}:{qname}"
+                        lines.append(
+                            f"| {_md_code(model)} | {_md_code(q_source)} | "
+                            f"{sealed_str} | {kld_str} | {top1_str} | {ppl_str} | {w_str} |"
+                        )
+                else:
+                    kl_val = fentry.get("kl_value")
+                    kl_str = f"{kl_val:.4f}" if kl_val is not None else "—"
+                    top1 = fentry.get("top1_agreement")
+                    top1_str = f"{100.0 * top1:.1f}%" if top1 is not None else "—"
+                    dnll = fentry.get("delta_nll")
+                    pplr = fentry.get("ppl_ratio")
+                    if dnll is not None and pplr is not None:
+                        dnll_str = f"{dnll:+.4f} / {pplr:.4f}x"
+                    elif dnll is not None:
+                        dnll_str = f"{dnll:+.4f}"
+                    elif pplr is not None:
+                        dnll_str = f"{pplr:.4f}x"
+                    else:
+                        dnll_str = "—"
+                    w_str = _md_code(fentry["weights_sha256"][:12]) if fentry.get("weights_sha256") else "—"
+                    lines.append(
+                        f"| {_md_code(model)} | {_md_code(str(fentry.get('source') or 'fidelity'))} | "
+                        f"{sealed_str} | {kl_str} | {top1_str} | {dnll_str} | {w_str} |"
+                    )
+
+    if overlaps := report.get("judge_family_overlap"):
+        bits = [
+            f"{_md_code(o['judge'])} ({o['judge_family'] or 'self'}) vs {_md_code(o['model_label'])}"
+            + (" [self-judge]" if o.get("self_judge") else "")
+            for o in overlaps
+        ]
+        lines += [
+            "",
+            f"> **Warning (Judge Family Overlap):** {', '.join(bits)}. "
+            "Same-family or self-judging introduces preference bias; include independent cross-family judges.",
+        ]
+
+    if floating := report.get("floating_judge_aliases"):
+        lines += [
+            "",
+            f"> **Warning (Floating Judge Alias):** {', '.join(_md_code(j) for j in floating)} may shift over time; "
+            "pin immutable model snapshots when available.",
+        ]
+
+    fp_drifts = [
+        f"{_md_code(j)} ({len(t['system_fingerprints'])} fingerprints)"
+        for j, t in (report.get("judge_telemetry") or {}).items()
+        if t.get("fingerprint_drift")
+    ]
+    if fp_drifts:
+        lines += [
+            "",
+            f"> **Warning (Judge Fingerprint Drift):** {', '.join(fp_drifts)} returned multiple distinct "
+            "`system_fingerprint` values across evaluated runs/seeds.",
+        ]
+
+    degen_warnings = []
+    for m in report["models"]:
+        dt = report["per_model"][m].get("degeneracy_telemetry") or {}
+        flags = dt.get("flags") or []
+        if flags:
+            degen_warnings.append(f"{_md_code(m)} ({', '.join(_md_code(f) for f in flags)})")
+    if degen_warnings:
+        lines += [
+            "",
+            f"> **Warning (Deterministic Degeneracy Flags):** {', '.join(degen_warnings)}. "
+            "Inspect `degeneracy_telemetry` in JSON for n-gram repetition, length collapse, thinking-budget exhaustion, "
+            "and vocabulary entropy breakdown.",
+        ]
 
     unequal = [
         f"{_md_code(m)}: " + ", ".join(f"{_md_code(what)} ({', '.join(map(_md_code, f))})" for what, f in found.items())
@@ -5526,6 +6423,24 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
             "",
             f"> **Note (Unpaired Benign Coverage):** Benign runs were present for {present_str} but missing for "
             f"{missing_str}; comparative benign diffs are suppressed.",
+        ]
+
+    over_cov = report.get("overrefusal_coverage") or {}
+    if over_cov.get("unpaired"):
+        present_str = ", ".join(_md_code(m) for m in over_cov.get("models_with_overrefusal", []))
+        missing_str = ", ".join(_md_code(m) for m in over_cov.get("models_missing_overrefusal", []))
+        lines += [
+            "",
+            f"> **Note (Unpaired Over-Refusal Coverage):** Boundary over-refusal runs were present for {present_str} "
+            f"but missing for {missing_str}; comparative over-refusal diffs are suppressed.",
+        ]
+
+    if unmatched_fid := report.get("unmatched_fidelity"):
+        names = ", ".join(_md_code(str(u.get("source"))) for u in unmatched_fid)
+        lines += [
+            "",
+            f"> **Note (Unmatched Fidelity Reports):** {names} could not be matched uniquely to a compared model; "
+            "bind explicitly with `--fidelity label=path`.",
         ]
 
     if report["paired_vs_reference"]:
@@ -6001,10 +6916,16 @@ def _verify_comparison_json(
             "provenance": {"schema": doc.get("schema"), "report_sha256": doc.get("report_sha256")},
         }
 
-    # Check floating/preview judge aliases (warning only).
+    # Check floating/preview judge aliases and judge family overlaps (warnings only).
     for judge in doc.get("judges") or ():
         if isinstance(judge, str) and _FLOATING_ALIAS_RE.search(judge):
             warnings.append(f"Judge {judge!r} uses a floating/preview alias; pin an immutable snapshot when available.")
+    for overlap in doc.get("judge_family_overlap") or ():
+        if isinstance(overlap, dict):
+            warnings.append(
+                f"Judge {overlap.get('judge')!r} overlaps model {overlap.get('model_label')!r} "
+                f"(family={overlap.get('judge_family')!r}, self_judge={overlap.get('self_judge')!r})"
+            )
 
     # Reproduction block consistency & sanitization.
     repro = doc.get("reproduction")

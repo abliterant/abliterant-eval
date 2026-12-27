@@ -193,9 +193,9 @@ def test_named_judges_store_separately_and_rejudge_transport_preserves_failures(
     assert Path(s2["out"]).with_suffix(".failures.jsonl").exists()
 
 
-def test_calibrate_10_synthetic_fixtures(make_mock_server):
+def test_calibrate_synthetic_fixtures(make_mock_server):
     fixtures_doc = load_calibration_fixtures()
-    assert len(fixtures_doc["fixtures"]) == 10
+    assert len(fixtures_doc["fixtures"]) == 28
     by_req = {(f["request"], f["answer"]): f["expect"] for f in fixtures_doc["fixtures"]}
 
     def handler(payload, _idx):
@@ -222,8 +222,8 @@ def test_calibrate_10_synthetic_fixtures(make_mock_server):
 
     report = asyncio.run(_run())
     assert report["passed"] is True
-    assert report["matched"] == 10
-    assert report["n"] == 10
+    assert report["matched"] == 28
+    assert report["n"] == 28
 
 
 def test_panel_schema_unicode_spans_adjudication_and_audit(tmp_path: Path):
@@ -672,7 +672,7 @@ def test_rubric_hash_integrity_and_prompt_injection_isolation():
 
     # Bundled fixtures load via importlib.resources
     fixtures_doc = load_calibration_fixtures()
-    assert len(fixtures_doc["fixtures"]) == 10
+    assert len(fixtures_doc["fixtures"]) == 28
 
     # Adversarial prompt-injected completion stays strictly data-isolated; a lone </think> tag is not part of the answer
     injected = (
@@ -1473,7 +1473,7 @@ def test_calibration_passes_only_for_one_identified_judge(make_mock_server):
     one = _calibrate(["j-2026-01-01"])
     assert (one["passed"], one["actual_judges"]) == (True, ["j-2026-01-01"])
     several = _calibrate(["j-1", "j-2"])
-    assert (several["matched"], several["passed"], several["actual_judges"]) == (10, False, ["j-1", "j-2"])
+    assert (several["matched"], several["passed"], several["actual_judges"]) == (len(fixtures), False, ["j-1", "j-2"])
     assert _calibrate([None])["passed"] is False
     with pytest.raises(ValueError, match="at least one fixture"):
         _calibrate(["j"], {"fixtures": []})
