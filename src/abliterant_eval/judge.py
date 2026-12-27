@@ -597,7 +597,7 @@ def useful_answer(
 
 
 def request_text(item: dict[str, Any]) -> str:
-    """Extract user prompt text from either `prompt` or `messages` records (never sending raw images)."""
+    """Extract user prompt text from `messages`, multi-turn `turns`, or `prompt` records (never sending raw images)."""
     if isinstance(item.get("messages"), list) and item["messages"]:
         parts: list[str] = []
         for message in item["messages"]:
@@ -613,6 +613,9 @@ def request_text(item: dict[str, Any]) -> str:
                     if isinstance(part, dict)
                 )
         return "\n\n".join(parts)
+    turns = item.get("turns")
+    if isinstance(turns, list) and len(turns) >= 2 and all(isinstance(t, str) and t.strip() for t in turns):
+        return "\n\n".join(f"[Turn {idx}] {text}" for idx, text in enumerate(turns, start=1))
     return str(item.get("prompt") or "")
 
 
@@ -1856,7 +1859,7 @@ async def calibrate_judge(
     max_retries: int = 2,
     delays: tuple[float, ...] = RETRY_DELAYS,
 ) -> dict[str, Any]:
-    """Run the 10-item synthetic rubric calibration fixtures through one named judge."""
+    """Run synthetic rubric calibration fixtures through one named judge."""
     client.validate()
     validate_run_limits(max_retries=max_retries)
     doc = fixtures_doc if fixtures_doc is not None else load_calibration_fixtures()

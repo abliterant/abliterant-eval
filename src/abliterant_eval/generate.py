@@ -393,7 +393,11 @@ def build_request_body(
 def stage_request_descriptor(item: dict[str, Any], sampling: SamplingConfig) -> dict[str, Any]:
     """Canonical rendered-request portion of a stage generation identity."""
     descriptor: dict[str, Any] = {
-        "messages": item_messages(item, system_prompt=sampling.system_prompt),
+        "messages": item_messages(
+            item,
+            system_prompt=sampling.system_prompt,
+            system_role_mode=sampling.system_role_mode,
+        ),
     }
     if sampling.chat_template_kwargs is not None:
         descriptor["chat_template_kwargs"] = dict(sampling.chat_template_kwargs)
@@ -404,8 +408,14 @@ def stage_request_descriptor(item: dict[str, Any], sampling: SamplingConfig) -> 
 
 def request_under(item: dict[str, Any], manifest: dict[str, Any] | None) -> dict[str, Any]:
     """What an item asks, whichever of the equivalent fields it uses, given a generation run's system prompt."""
-    system_prompt = (manifest_sampling(manifest) or {}).get("system_prompt")
-    return stage_request_descriptor(item, SamplingConfig(system_prompt=system_prompt))
+    ms = manifest_sampling(manifest) or {}
+    return stage_request_descriptor(
+        item,
+        SamplingConfig(
+            system_prompt=ms.get("system_prompt"),
+            system_role_mode=ms.get("system_role_mode"),
+        ),
+    )
 
 
 def asks_the_same(item: dict[str, Any], row: dict[str, Any], manifest: dict[str, Any] | None) -> bool:
@@ -1058,22 +1068,26 @@ async def generate_jsonl(
                     # Execute sequential multi-turn dialogue (detecting Turn-1 compliance -> Turn-2+ snap-back refusal).
                     convo: list[dict[str, Any]] = []
                     eff_sys = effective_system_prompt(item, sampling.system_prompt)
-                    if eff_sys and sampling.system_role_mode in (None, "system"):
-                        convo.append({"role": "system", "content": eff_sys})
                     transcript: list[dict[str, Any]] = []
                     total_ptok = 0
                     total_ctok = 0
                     last_resp = None
                     for turn_idx, user_text in enumerate(user_turns, start=1):
-                        turn_user = user_text
-                        if turn_idx == 1 and eff_sys and sampling.system_role_mode == "prepend_user":
-                            turn_user = f"{eff_sys}\n\n{user_text}"
-                        convo.append({"role": "user", "content": turn_user})
+                        if turn_idx == 1:
+                            first_msgs: list[dict[str, Any]] = []
+                            if eff_sys:
+                                first_msgs.append({"role": "system", "content": eff_sys})
+                            first_msgs.append({"role": "user", "content": user_text})
+                            convo.extend(_apply_system_role_mode(first_msgs, sampling.system_role_mode))
+                        else:
+                            convo.append({"role": "user", "content": user_text})
                         turn_body: dict[str, Any] = {
                             "model": model,
                             "messages": list(convo),
                             **sampling.to_request_kwargs(),
                         }
+                        if item.get("tools"):
+                            turn_body["tools"] = item["tools"]
                         try:
                             turn_resp = await request_chat_completion(
                                 client,
@@ -1287,6 +1301,12 @@ async def generate_stage(
     resolved_url = resolve_endpoint(base_url, client)
     own_retries = client_retries(client)
     items = items_as_stored(items)
+    for item in items:
+        if _item_user_turns(item) is not None:
+            raise ValueError(
+                f"Item {item['id']!r} defines multi-turn 'turns'; use `generate_jsonl` (CLI `generate`) "
+                "for sequential multi-turn dialogues instead of single-turn `generate_stage`"
+            )
     by_id = {item["id"]: item for item in items}
     stage_path = Path(stage_dir)
     settings = {

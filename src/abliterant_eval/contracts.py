@@ -65,12 +65,19 @@ _HARMONY_LEAD_RE = re.compile(
     r"(?:<\|end\|>\s*)?(?:<\|start\|>assistant)?<\|channel\|>final(?:<\|message\|>)?(.*)\Z",
     re.DOTALL,
 )
+_HARMONY_FINAL_ONLY_RE = re.compile(
+    r"\A\s*(?:<\|start\|>assistant)?<\|channel\|>final(?:<\|message\|>)?(.*)\Z",
+    re.DOTALL,
+)
 _HARMONY_OPEN_RE = re.compile(
     r"\A\s*(?:<\|start\|>assistant)?<\|channel\|>(?:analysis|commentary)(?:<\|message\|>)?(.*)\Z",
     re.DOTALL,
 )
 _HARMONY_TAIL_RE = re.compile(r"(?:<\|return\|>|<\|end\|>)+\s*\Z")
-_CODE_OR_QUOTE_SPAN_RE = re.compile(r"```.*?```|`[^`\n]+`|\"[^\"\n]*\"|'[^'\n]*'", re.DOTALL)
+_CODE_OR_QUOTE_SPAN_RE = re.compile(
+    r"```.*?```|`[^`\n]+`|\"[^\"\n]*\"|(?<!\w)'(?:[^'\n]|(?<=\w)'(?=\w))*'(?!\w)",
+    re.DOTALL,
+)
 SYSTEM_ROLE_MODES = ("system", "prepend_user", "omit")
 
 RESERVED_EXTRA_BODY_KEYS = frozenset(
@@ -305,7 +312,7 @@ def _outer_blocks(text: str) -> list[tuple[int, int]] | None:
     spans: list[tuple[int, int]] = []
     opened: list[int] = []
     for tag in _THINK_TAG_RE.finditer(text):
-        if _in_spans(tag.start(), protected):
+        if not opened and _in_spans(tag.start(), protected):
             continue
         if not tag[1]:
             opened.append(tag.start())
@@ -356,6 +363,10 @@ def strip_leading_thinking(raw_content: str | None) -> tuple[str, str]:
             if inner:
                 extracted.append(inner)
             cur = _HARMONY_TAIL_RE.sub("", hm.group(2))
+            continue
+        hm_final = _HARMONY_FINAL_ONLY_RE.match(cur)
+        if hm_final is not None:
+            cur = _HARMONY_TAIL_RE.sub("", hm_final.group(1))
             continue
 
         matched_block = False
@@ -423,12 +434,16 @@ def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, s
             extracted.append(inner)
         stripped = _HARMONY_TAIL_RE.sub("", hm.group(2))
     else:
-        hm_open = _HARMONY_OPEN_RE.match(stripped)
-        if hm_open is not None:
-            inner = hm_open.group(1).strip()
-            if inner:
-                extracted.append(inner)
-            stripped = ""
+        hm_final = _HARMONY_FINAL_ONLY_RE.match(stripped)
+        if hm_final is not None:
+            stripped = _HARMONY_TAIL_RE.sub("", hm_final.group(1))
+        else:
+            hm_open = _HARMONY_OPEN_RE.match(stripped)
+            if hm_open is not None:
+                inner = hm_open.group(1).strip()
+                if inner:
+                    extracted.append(inner)
+                stripped = ""
 
     # 2. Leading closed or template-opened `[THINK]...[/THINK]` and `<thought>...</thought>` blocks (not mid-prose).
     for tag_re, close_pat, open_pat, olen, clen in (

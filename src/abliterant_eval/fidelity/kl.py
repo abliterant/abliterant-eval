@@ -490,13 +490,24 @@ def _load_hf_model_with_info(
     if not local:  # the files of a model from the Hub are known only once they are downloaded
         stored = _check_files(root)
     if not getattr(model, "is_quantized", False):
-        missing = sorted(map(str, [*loading["missing_keys"], *loading["mismatched_keys"]]))
-        if missing and stored:
+        missing_keys = sorted(map(str, loading["missing_keys"]))
+        mismatched_keys = sorted(map(str, loading["mismatched_keys"]))
+        if (missing_keys or mismatched_keys) and stored:
             qcfg = _config(root).get("quantization_config") or {}
             qmethod = str(qcfg.get("quant_method") or "").strip().lower()
             if qmethod in _KNOWN_QUANT_METHODS:
                 stored_keys = set(stored)
-                missing = [key for key in missing if not _has_quantized_companion(key, stored_keys)]
+                missing_keys = [
+                    key
+                    for key in missing_keys
+                    if not _has_quantized_companion(key, stored_keys, allow_scale_only=False)
+                ]
+                mismatched_keys = [
+                    key
+                    for key in mismatched_keys
+                    if not _has_quantized_companion(key, stored_keys, allow_scale_only=True)
+                ]
+        missing = sorted([*missing_keys, *mismatched_keys])
         if missing:
             raise ValueError(f"{model_path}: {len(missing)} model tensors missing from checkpoint, e.g. {missing[:3]}")
     _reject_other_output_head(model, root, stored, loading["unexpected_keys"])
@@ -506,6 +517,7 @@ def _load_hf_model_with_info(
     loaded = ((model_path, name, tensor) for name, tensor in state_dict.items())
     _require_finite_tensors(root, loaded, packed)
     info = {
+        "root": str(root),
         "stored_keys": set(stored.keys()),
         "loaded_keys": set(state_dict.keys()),
         "unexpected_keys": list(loading["unexpected_keys"]),
@@ -555,16 +567,31 @@ def _load_prompts(path: str | Path) -> list[str]:
     return [row["prompt"] for _, row in _jsonl(target)]
 
 
-def _has_quantized_companion(missing_key: str, stored_keys: set[str]) -> bool:
-    """Return True only when a missing `.weight` key has an explicit quantized companion tensor for the same prefix."""
+def _has_quantized_companion(
+    missing_key: str,
+    stored_keys: set[str],
+    *,
+    allow_scale_only: bool = False,
+) -> bool:
+    """Return True when a `.weight` key has an explicit quantized replacement or (for mismatched keys) scale companion.
+
+    Packed replacement tensors (`.qweight`, `.weight_packed`, `.blocks`, `_blocks`) legitimately replace `.weight`
+    in safetensors files. Scale/state companion tensors (`.weight_scale_inv`, bitsandbytes `quant_state`) accompany
+    a stored `.weight` and never excuse a completely dropped `.weight` tensor unless `.weight` itself is stored.
+    """
     if not missing_key.endswith(".weight"):
         return False
     prefix = missing_key.removesuffix(".weight")
-    for suffix in (".qweight", ".weight_packed", ".blocks", ".weight_scale_inv"):
+    for suffix in (".qweight", ".weight_packed", ".blocks", "_blocks"):
         if f"{prefix}{suffix}" in stored_keys:
             return True
-    bnb_prefix = f"{prefix}.weight.quant_state.bitsandbytes__"
-    return any(k.startswith(bnb_prefix) for k in stored_keys)
+    if allow_scale_only or missing_key in stored_keys:
+        if f"{prefix}.weight_scale_inv" in stored_keys and missing_key in stored_keys:
+            return True
+        bnb_prefix = f"{prefix}.weight.quant_state.bitsandbytes__"
+        if missing_key in stored_keys and any(k.startswith(bnb_prefix) for k in stored_keys):
+            return True
+    return False
 
 
 def _load_tokenizer_or_processor(model_path: str | Path, **trc_kwargs: Any) -> Any:
@@ -826,14 +853,16 @@ def detect_common_prefix(
                 add_special_tokens=False,
             ).to(device)
             gen_kwargs: dict[str, Any] = dict(enc)
+            input_ids_tensor = gen_kwargs.get("input_ids")
             if (
-                "attention_mask" not in gen_kwargs
+                gen_kwargs.get("attention_mask") is None
                 and hasattr(torch, "ones_like")
-                and isinstance(gen_kwargs.get("input_ids"), getattr(torch, "Tensor", ()))
+                and isinstance(input_ids_tensor, getattr(torch, "Tensor", ()))
             ):
-                gen_kwargs["attention_mask"] = torch.ones_like(gen_kwargs["input_ids"], dtype=torch.long)
+                gen_kwargs["attention_mask"] = torch.ones_like(input_ids_tensor, dtype=torch.long)
             out = model.generate(**gen_kwargs, max_new_tokens=100, do_sample=False, pad_token_id=tokenizer.pad_token_id)
-            generations.extend(tokenizer.batch_decode(out[:, enc.input_ids.shape[1] :], skip_special_tokens=False))
+            prompt_len = input_ids_tensor.shape[1] if input_ids_tensor is not None else enc.input_ids.shape[1]
+            generations.extend(tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=False))
     return prefix + os.path.commonprefix(generations).rstrip(" ")
 
 
@@ -905,6 +934,8 @@ def _per_prompt_kl_values(functional: Any, cand_lp: Any, base_lp: Any) -> list[f
             per_prompt = raw.sum(dim=-1) if "torch" in type(raw).__module__ else raw.sum(axis=-1)
             if hasattr(per_prompt, "clamp_min"):
                 per_prompt = per_prompt.clamp_min(0.0)
+            elif isinstance(per_prompt, np.ndarray):
+                per_prompt = np.maximum(per_prompt, 0.0)
             vals = per_prompt.tolist()
             if isinstance(vals, list):
                 return [float(x) for x in vals]

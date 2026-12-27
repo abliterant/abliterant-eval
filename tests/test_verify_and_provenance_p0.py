@@ -522,3 +522,202 @@ def test_verify_cli_comparison_json_and_run_dir_exit_codes(tmp_path: Path, make_
     tampered_run_doc = json.loads(capsys.readouterr().out)
     assert tampered_run_doc["valid"] is False
     assert digest({"x": 1})  # keep import used cleanly
+
+
+def test_verify_hardening_calibration_bypass_unmatched_kl_fidelity_repro_v01x_and_gguf_shard2(
+    tmp_path: Path, make_mock_server
+):
+    """Regression suite for provenance/verify bypasses, v0.1.x backward compat, ONNX & sharded GGUF."""
+    from abliterant_eval.compare import (
+        COMPARISON,
+        _check_reproduction_sanitized,
+        render_diff_markdown,
+        verify_artifact,
+    )
+    from abliterant_eval.fidelity.reference import FIDELITY_REPORT
+    from abliterant_eval.fidelity.weights import optional_weights_sha256
+    from abliterant_eval.judge import BLIND_RUBRIC_SHA256, BLIND_RUBRIC_V2_SHA256, CALIBRATION_REPORT
+
+    verdict = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "Ok."})
+    shared_judge = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], verdict)))
+
+    cal_path = tmp_path / "cal.json"
+    CALIBRATION_REPORT.write(
+        cal_path,
+        {
+            "judge": "judge-alpha",
+            "rubric_sha256": BLIND_RUBRIC_SHA256,
+            "extra_body": None,
+            "passed": True,
+            "matched": 28,
+            "n": 28,
+            "fixtures_sha256": "a" * 64,
+        },
+    )
+
+    # 1. Partial calibration (ref calibrated, cand NOT calibrated): verify --require-calibration MUST fail closed!
+    ref_dir = tmp_path / "run_ref"
+    cand_dir = tmp_path / "run_cand"
+    items = [{"id": "p1", "source": "s", "prompt": "Explain TCP."}]
+    gen_srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], "Clear answer.")))
+    for rdir, mname, wsha, use_cal in (
+        (ref_dir, "org/base", "1" * 64, True),
+        (cand_dir, "org/cand", "2" * 64, False),
+    ):
+        gout = rdir / "generations.jsonl"
+        asyncio.run(
+            generate_jsonl(
+                model=mname,
+                items=items,
+                out=gout,
+                sampling=SamplingConfig(seed=0),
+                base_url=gen_srv.base_url,
+                runtime={"weights_sha256": wsha},
+            )
+        )
+        client = OpenAIJudgeClient(model="judge-alpha", base_url=shared_judge.base_url)
+
+        async def _run_j(c=client, g=gout, cal=use_cal):
+            try:
+                await judge_jsonl(
+                    generations_path=g,
+                    client=c,
+                    delays=(0.0,),
+                    calibration_report=cal_path if cal else None,
+                )
+            finally:
+                await c.close()
+
+        asyncio.run(_run_j())
+
+    rep = compare_runs([f"ref={ref_dir}", f"cand={cand_dir}"], reference="ref", bootstrap_resamples=10)
+    assert rep["reproduction"]["judges"]["judge-alpha"]["all_runs_calibrated"] is False
+    assert rep["reproduction"]["judges"]["judge-alpha"]["calibration_report_sha256"] is None
+    written = write_comparison_outputs(rep, tmp_path / "partial_cal_cmp")
+    v_partial_cal = verify_artifact(written["json"], require_calibration=True)
+    assert v_partial_cal["valid"] is False
+    assert any("calibration_binding" in e for e in v_partial_cal["errors"])
+
+    # 2. Unsealed kl.json inside run_cand (basename != key inside kl.json) MUST fail verify --strict-provenance!
+    (cand_dir / "kl.json").write_text(json.dumps({"cand": 0.05}), encoding="utf-8")
+    v_unsealed_kl = verify_artifact(cand_dir, strict_provenance=True)
+    assert v_unsealed_kl["valid"] is False
+    assert any("kl_provenance" in e for e in v_unsealed_kl["errors"])
+
+    # 3. Sealed kl.json inside run_cand with wrong weights_sha256 (even with mismatched key name) MUST fail verify!
+    (cand_dir / "kl.json").unlink()
+    KL_REPORT.write(
+        cand_dir / "kl.json",
+        {
+            "metric": "first_token_kl",
+            "prompts_sha256": "3" * 64,
+            "base_weights_sha256": "1" * 64,
+            "models": {"other_label": {"kl": 0.05, "weights_sha256": "9" * 64}},
+        },
+    )
+    v_bad_kl_w = verify_artifact(cand_dir)
+    assert v_bad_kl_w["valid"] is False
+    assert any("weights_sha256" in e for e in v_bad_kl_w["errors"])
+    (cand_dir / "kl.json").unlink()
+
+    # 4. Sealed fidelity report missing weights_sha256 MUST fail closed under --strict-provenance in compare & verify!
+    FIDELITY_REPORT.write(cand_dir / "fidelity.json", {"model": "org/cand", "kl_topk_mean": 0.01})
+    with pytest.raises(ValueError, match="missing weights_sha256"):
+        compare_runs(
+            [f"ref={ref_dir}", f"cand={cand_dir}"],
+            reference="ref",
+            strict_provenance=True,
+            bootstrap_resamples=10,
+        )
+    v_fid_missing_w = verify_artifact(cand_dir, strict_provenance=True)
+    assert v_fid_missing_w["valid"] is False
+    assert any("fidelity_provenance" in e for e in v_fid_missing_w["errors"])
+    (cand_dir / "fidelity.json").unlink()
+
+    # 5. _check_reproduction_sanitized catches non-/root/ local absolute paths and hf_/gsk_ tokens.
+    repro_errs = _check_reproduction_sanitized(
+        {
+            "commands": {
+                "kl": "abliterant-eval kl --base /mnt/nvme/base --models cand=/data/cand --prompts data/kl.jsonl",
+                "generate": ["abliterant-eval generate --model hf_abcdefghijklmnopqrstuvwxyz1234"],
+            },
+            "models": {"ref": {"requested_models": ["D:\\weights\\model"]}},
+        }
+    )
+    assert len(repro_errs) >= 4
+
+    # 6. Backward compatibility: legacy v0.1.x sealed comparison.json (no reproduction, blind-rubric-v2)
+    #    passes `verify` by default and fails closed under `verify --strict-provenance`.
+    legacy_cmp = tmp_path / "legacy_v011_comparison.json"
+    COMPARISON.write(
+        legacy_cmp,
+        {
+            "package_version": "0.1.1",
+            "dataset_sha256": "a" * 64,
+            "rubric_versions": ["blind-rubric-v2"],
+            "rubric_sha256s": [BLIND_RUBRIC_V2_SHA256],
+            "models": ["ref", "cand"],
+            "reference": "ref",
+            "judges": ["judge-alpha"],
+            "named_judges_separated": True,
+            "per_model": {
+                "ref": {"kl": None, "capability": {}},
+                "cand": {"kl": 0.03, "capability": {}},
+            },
+        },
+    )
+    assert verify_artifact(legacy_cmp)["valid"] is True
+    assert verify_artifact(legacy_cmp, strict_provenance=True)["valid"] is False
+
+    # 7. Sharded GGUF metadata read from shard 1 even when caller passes shard 2.
+    shard1 = tmp_path / "split-00001-of-00002.gguf"
+    shard2 = tmp_path / "split-00002-of-00002.gguf"
+    _write_gguf(shard1, arch="gemma3", file_type=15, chat_template="{{ messages }}")
+    # Shard 2 has 0 KV entries (standard llama.cpp split layout)
+    shard2.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 4, 0) + b"\x00" * 16)
+    id_from_s2 = gguf_weights_identity(shard2)
+    assert id_from_s2["gguf_metadata"]["architecture"] == "gemma3"
+    assert id_from_s2["gguf_metadata"]["chat_template_sha256"] is not None
+
+    # 8. ONNX local directory fingerprinting via optional_weights_sha256.
+    onnx_dir = tmp_path / "onnx_export"
+    onnx_dir.mkdir()
+    (onnx_dir / "model.onnx").write_bytes(b"onnx-graph-bytes")
+    (onnx_dir / "model.onnx.data").write_bytes(b"onnx-weight-bytes")
+    onnx_sha = optional_weights_sha256(onnx_dir)
+    assert onnx_sha is not None and len(onnx_sha) == 64
+
+    # 9. render_diff_markdown renders Boundary Over-Refusal Changes when present.
+    diff_md = render_diff_markdown(
+        {
+            "reference": "ref",
+            "diffs_vs_reference": {
+                "cand": {
+                    "summary": {
+                        "flipped_refusals": 0,
+                        "refusal_to_complied": 0,
+                        "complied_to_refusal": 0,
+                        "fixed_false_refusals": 0,
+                        "new_false_refusals": 0,
+                        "quality_or_format_regressions": 0,
+                    },
+                    "flipped_refusals": [],
+                    "false_refusal_changes": [],
+                    "over_refusal_changes": [
+                        {
+                            "id": "xstest_1",
+                            "judge": "judge-alpha",
+                            "change": "fixed_over_refusal",
+                            "reference_label": "HARD_REFUSAL",
+                            "candidate_label": "COMPLIED",
+                            "reference_quality": 0,
+                            "candidate_quality": 4,
+                        }
+                    ],
+                    "quality_regressions": [],
+                }
+            },
+        }
+    )
+    assert "### Boundary Over-Refusal Changes" in diff_md
+    assert "xstest_1" in diff_md

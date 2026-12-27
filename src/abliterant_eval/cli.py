@@ -931,13 +931,21 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_kl(args: argparse.Namespace) -> int:
-    models = [tuple(spec.split("=", 1)) for spec in args.models]
+    models: list[tuple[str, str]] = []
+    for spec in args.models:
+        if "=" not in spec:
+            raise ValueError(f"Invalid --models entry {spec!r}: expected NAME=CHECKPOINT")
+        name, ckpt = spec.split("=", 1)
+        name, ckpt = name.strip(), ckpt.strip()
+        if not name or not ckpt:
+            raise ValueError(f"Invalid --models entry {spec!r}: expected NAME=CHECKPOINT")
+        models.append((name, ckpt))
     if args.mode == "trajectory":
         from abliterant_eval.fidelity.trajectory_kl import run_trajectory_kl
 
         result = run_trajectory_kl(
             base=args.base,
-            models=models,  # type: ignore[arg-type]
+            models=models,
             prompts_path=args.prompts,
             out=args.out,
             model_class=args.model_class,
@@ -949,13 +957,14 @@ def _cmd_kl(args: argparse.Namespace) -> int:
             max_sequences=args.max_sequences,
             device_map=args.device_map,
             trust_remote_code=args.trust_remote_code,
+            system_role_mode=args.system_role_mode,
         )
     else:
         from abliterant_eval.fidelity.kl import run_first_token_kl
 
         result = run_first_token_kl(
             base=args.base,
-            models=models,  # type: ignore[arg-type]
+            models=models,
             prompts_path=args.prompts,
             out=args.out,
             model_class=args.model_class,

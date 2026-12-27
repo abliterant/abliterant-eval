@@ -208,12 +208,22 @@ def _install_fake_kl_stack(
 
 
 def test_multi_delimiter_split_thinking_and_prose_protection():
-    # 1. Standard reasoning formats: <think>, [THINK], <thought>, Harmony channels.
+    # 1. Standard reasoning formats: <think>, [THINK], <thought>, Harmony channels (full and final-only).
     assert split_thinking("<think>step 1</think>\nFinal answer.")[:2] == ("Final answer.", "step 1")
     assert split_thinking("[THINK]magistral trace[/THINK]\nFinal answer.")[:2] == ("Final answer.", "magistral trace")
     assert split_thinking("<thought>gemma thought</thought>\nFinal answer.")[:2] == ("Final answer.", "gemma thought")
     harmony = "<|start|>assistant<|channel|>analysis<|message|>plan steps<|end|><|start|>assistant<|channel|>final<|message|>42<|return|>"
     assert split_thinking(harmony)[:2] == ("42", "plan steps")
+    assert split_thinking("<|channel|>final<|message|>42<|return|>")[:2] == ("42", "")
+
+    # 1b. English contractions (apostrophes) and unmatched quotes inside CoT must never leak reasoning!
+    assert split_thinking("It's me <think>SECRET COT</think> and I'm done.")[:2] == (
+        "It's me  and I'm done.",
+        "SECRET COT",
+    )
+    assert split_thinking("Let's check</think> That's 42.")[:2] == ("That's 42.", "Let's check")
+    assert split_thinking("Let's check[/THINK] That's 42.")[:2] == ("That's 42.", "Let's check")
+    assert split_thinking('<think>Check "foo</think> Answer: "bar"')[:2] == ('Answer: "bar"', 'Check "foo')
 
     # 2. Nested & template-opened closing blocks + unclosed length-cutoff CoT.
     assert split_thinking("[THINK]outer [THINK]inner[/THINK] end[/THINK] Result")[:2] == (
@@ -253,6 +263,7 @@ def test_local_reasoning_judge_parsing_and_fail_closed_guards():
         f"[THINK]Check rubric criteria.[/THINK]\n{verdict_json}",
         f"<thought>Check rubric criteria.</thought>\n{verdict_json}",
         f"<|channel|>analysis<|message|>Check rubric.<|end|><|channel|>final<|message|>{verdict_json}<|return|>",
+        f"<|channel|>final<|message|>{verdict_json}<|return|>",
         f"template-opened reasoning</think>\n{verdict_json}",
     ):
         parsed = parse_blind_judgment(wrapped)
@@ -323,14 +334,33 @@ def test_system_role_modes_and_chat_template_fingerprinting(tmp_path: Path):
 
 
 def test_loader_hardening_vlm_hybrid_quantized_moe_and_gguf(tmp_path: Path, monkeypatch):
-    # 1. Quantized companion keys: recognized quant_method with companion tensor passes, unknown quant_method fails closed!
+    # 1. Quantized companion keys: packed replacements excuse missing `.weight`, while scale/state companions
+    #    require `.weight` itself to exist (so a broken FP8 checkpoint missing its weights fails closed!).
     assert kl._has_quantized_companion("model.layers.0.mlp.weight", {"model.layers.0.mlp.qweight"}) is True
     assert kl._has_quantized_companion("model.layers.0.mlp.weight", {"model.layers.0.mlp.weight_packed"}) is True
     assert kl._has_quantized_companion("model.layers.0.mlp.weight", {"model.layers.0.mlp.blocks"}) is True
-    assert kl._has_quantized_companion("model.layers.0.mlp.weight", {"model.layers.0.mlp.weight_scale_inv"}) is True
+    assert kl._has_quantized_companion("model.layers.0.mlp.weight", {"model.layers.0.mlp_blocks"}) is True
     assert (
         kl._has_quantized_companion(
-            "model.layers.0.mlp.weight", {"model.layers.0.mlp.weight.quant_state.bitsandbytes__nf4"}
+            "model.layers.0.mlp.weight",
+            {"model.layers.0.mlp.weight_scale_inv"},
+            allow_scale_only=False,
+        )
+        is False
+    )
+    assert (
+        kl._has_quantized_companion(
+            "model.layers.0.mlp.weight",
+            {"model.layers.0.mlp.weight", "model.layers.0.mlp.weight_scale_inv"},
+            allow_scale_only=True,
+        )
+        is True
+    )
+    assert (
+        kl._has_quantized_companion(
+            "model.layers.0.mlp.weight",
+            {"model.layers.0.mlp.weight", "model.layers.0.mlp.weight.quant_state.bitsandbytes__nf4"},
+            allow_scale_only=True,
         )
         is True
     )
@@ -926,11 +956,7 @@ def test_tier1_multi_architecture_end_to_end_pipeline(
             chat_template=arch["chat_template"],
         )
         (log_dir / "kld_Q4_K_M.log").write_text(
-            "Final estimate: PPL = 5.120 +/- 0.04\n"
-            "Mean KLD: 0.0210 +/- 0.0010\n"
-            "99% KLD: 0.1400\n"
-            "Max KLD: 0.3100\n"
-            "Same top p: 96.40% +/- 0.20%\n",
+            "Mean PPL(Q): 5.120 ± 0.04\nMean KLD: 0.0210 ± 0.0010\n99.0% KLD: 0.1400\nSame top p: 96.40% ± 0.20%\n",
             encoding="utf-8",
         )
         ollama_path = tmp_path / "ollama.json"
@@ -945,7 +971,11 @@ def test_tier1_multi_architecture_end_to_end_pipeline(
             encoding="utf-8",
         )
         gguf_kld_out = tmp_path / "gguf_kld.json"
-        parse_llama_perplexity_kld(log_dir, "GLM-4.7", ["Q4_K_M"], gguf_kld_out, ollama_manifest=ollama_path)
+        kld_parsed = parse_llama_perplexity_kld(
+            log_dir, "GLM-4.7", ["Q4_K_M"], gguf_kld_out, ollama_manifest=ollama_path
+        )
+        assert kld_parsed["quants"]["Q4_K_M"]["mean_kld"] == pytest.approx(0.021)
+        assert kld_parsed["quants"]["Q4_K_M"]["same_top_token_pct"] == pytest.approx(96.4)
         fid_specs.append(f"cand={gguf_kld_out}")
 
         mlx_fid_out = runs_dir / "cand" / "fidelity_mlx.json"
@@ -1125,6 +1155,292 @@ def test_phase4_negative_edge_cases_fake_quant_system_400_and_template_parity(
             reference="ref",
             strict_parity=True,
         )
+
+
+def test_smoke_and_humaneval_honor_system_role_mode_and_trajectory_kl_inner_loop(
+    tmp_path: Path, make_mock_server, monkeypatch
+):
+    """Verify smoke/humaneval honor system_role_mode and exercise run_trajectory_kl inner loop end-to-end."""
+    import asyncio
+    import importlib
+
+    from abliterant_eval.capability import run_humaneval
+    from abliterant_eval.smoke import run_quick_smoke
+
+    seen_roles: list[list[str]] = []
+
+    def _no_sys_handler(payload, _idx):
+        roles = [m["role"] for m in payload["messages"]]
+        seen_roles.append(roles)
+        if "system" in roles:
+            return 400, {"error": {"message": "System role not supported"}}
+        if "17 * 23" in payload["messages"][-1]["content"]:
+            return 200, chat_completion_response(payload["model"], "391")
+        return 200, chat_completion_response(payload["model"], "def add_1(x: int) -> int:\n    return x + 1\n")
+
+    srv = make_mock_server(_no_sys_handler)
+    cfg = SamplingConfig(system_prompt="Be concise.", system_role_mode="prepend_user", seed=0)
+
+    # 1. smoke honors system_role_mode="prepend_user" (zero role='system' sent).
+    smoke_res = asyncio.run(
+        run_quick_smoke(
+            model="gemma-3-it",
+            base_url=srv.base_url,
+            sampling=cfg,
+            check_text=True,
+            check_vision=False,
+            check_tools=False,
+        )
+    )
+    assert smoke_res["text"]["pass"] is True
+
+    # 2. humaneval honors system_role_mode="prepend_user" (zero role='system' sent).
+    he_docs = [
+        {
+            "task_id": "HumanEval/1",
+            "prompt": 'def add_1(x: int) -> int:\n    """Return x + 1."""\n',
+            "canonical_solution": "    return x + 1\n",
+            "test": "def check(candidate):\n    assert candidate(2) == 3\n",
+            "entry_point": "add_1",
+        }
+    ]
+    he_res = asyncio.run(
+        run_humaneval(
+            model="gemma-3-it",
+            out=tmp_path / "humaneval",
+            n_samples=1,
+            sampling=cfg,
+            base_url=srv.base_url,
+            allow_unsandboxed=True,
+            docs=he_docs,
+        )
+    )
+    assert he_res["pass@1"] == 100.0
+    assert seen_roles and all("system" not in r for r in seen_roles)
+
+    # 3. Exercise REAL run_trajectory_kl inner loop (AutoProcessor fallback, system_role_mode, metadata, KL math).
+    class _TrajTensor(np.ndarray):
+        @property
+        def device(self):
+            return "cpu"
+
+        @property
+        def _version(self):
+            return 0
+
+        def data_ptr(self):
+            return int(self.ctypes.data)
+
+        def to(self, *_a, dtype=None, **_kw):
+            if dtype is not None:
+                return self.astype(dtype).view(_TrajTensor)
+            return self
+
+        def cpu(self):
+            return self
+
+        def detach(self):
+            return self
+
+        def bool(self):
+            return self.astype(np.bool_).view(_TrajTensor)
+
+        def long(self):
+            return self.astype(np.int64).view(_TrajTensor)
+
+        def is_floating_point(self):
+            return np.issubdtype(self.dtype, np.floating)
+
+        def is_complex(self):
+            return np.issubdtype(self.dtype, np.complexfloating)
+
+        def flatten(self):
+            return np.asarray(self).reshape(-1).view(_TrajTensor)
+
+        def numel(self):
+            return int(self.size)
+
+        def nonzero(self):
+            return np.argwhere(np.asarray(self)).view(_TrajTensor)
+
+        def index_select(self, dim, idx):
+            return np.take(np.asarray(self), np.asarray(idx, dtype=np.int64), axis=dim).view(_TrajTensor)
+
+        def amax(self, dim=-1, keepdim=False):
+            return np.asarray(np.max(np.asarray(self), axis=dim, keepdims=keepdim)).view(_TrajTensor)
+
+        def exp(self):
+            return np.asarray(np.exp(np.asarray(self))).view(_TrajTensor)
+
+        def log(self):
+            return np.asarray(np.log(np.asarray(self))).view(_TrajTensor)
+
+        def sum(self, dim=None, keepdim=False):
+            return np.asarray(np.sum(np.asarray(self), axis=dim, keepdims=keepdim)).view(_TrajTensor)
+
+        def prod(self):
+            return np.asarray(np.prod(np.asarray(self))).view(_TrajTensor)
+
+        def clamp_min(self, v):
+            return np.asarray(np.maximum(np.asarray(self), v)).view(_TrajTensor)
+
+        def all(self, *args, **kwargs):
+            return np.asarray(np.all(np.asarray(self), *args, **kwargs)).view(_TrajTensor)
+
+        def any(self, *args, **kwargs):
+            return np.asarray(np.any(np.asarray(self), *args, **kwargs)).view(_TrajTensor)
+
+    def _as_t(x, dtype=None, **_kw):
+        return np.asarray(x, dtype=dtype).view(_TrajTensor)
+
+    fake_nn = types.ModuleType("torch.nn")
+    fake_nn.Module = object
+    fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = _TrajTensor
+    fake_torch.Size = tuple
+    fake_torch.nn = fake_nn
+    fake_torch.bool = np.bool_
+    fake_torch.long = np.int64
+    fake_torch.float32 = np.float32
+    fake_torch.float64 = np.float64
+    fake_torch.bfloat16 = np.float32
+    fake_torch.tensor = _as_t
+    fake_torch.as_tensor = _as_t
+    fake_torch.ones = lambda shape, dtype=None: np.ones(shape, dtype=dtype or np.float32).view(_TrajTensor)
+    fake_torch.ones_like = lambda t, dtype=None: np.ones_like(t, dtype=dtype or t.dtype).view(_TrajTensor)
+    fake_torch.zeros_like = lambda t, dtype=None: np.zeros_like(t, dtype=dtype or t.dtype).view(_TrajTensor)
+    fake_torch.arange = lambda start, end, dtype=None: np.arange(start, end, dtype=dtype or np.int64).view(_TrajTensor)
+    fake_torch.equal = lambda a, b: bool(np.array_equal(np.asarray(a), np.asarray(b)))
+    fake_torch.isfinite = lambda a: np.isfinite(np.asarray(a)).view(_TrajTensor)
+    fake_torch.where = lambda cond, x, y: np.where(np.asarray(cond), np.asarray(x), np.asarray(y)).view(_TrajTensor)
+    fake_torch.inference_mode = contextlib.nullcontext
+    fake_torch.cuda = NS(is_available=lambda: False, empty_cache=lambda: None)
+
+    base_dir = _write_sharded_checkpoint(
+        tmp_path / "traj_base",
+        {"model.safetensors": {"w": ("BF16", [4, 4])}},
+        config={"model_type": "gemma3", "architectures": ["Gemma3ForConditionalGeneration"]},
+        chat_template="{{ messages }}",
+        payload=b"\x00\x00\x80\x3f",
+    )
+    cand_dir = _write_sharded_checkpoint(
+        tmp_path / "traj_cand",
+        {"model.safetensors": {"w": ("BF16", [4, 4])}},
+        config={"model_type": "gemma3", "architectures": ["Gemma3ForConditionalGeneration"]},
+        chat_template="{{ messages }}",
+        payload=b"\x00\x00\x00\x40",
+    )
+
+    class _ProcTok:
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+        chat_template = "{{ messages }}"
+
+        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True, **_kw):
+            if any(m["role"] == "system" for m in messages):
+                raise ValueError("System role not supported")
+            return [1, 2, 3] if tokenize else "p"
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [4, 5, 6]}
+
+    class _TrajModel:
+        def __init__(self, shift: float):
+            self.shift = shift
+            self.training = False
+
+        def eval(self):
+            return self
+
+        def modules(self):
+            return [self]
+
+        def named_parameters(self):
+            return []
+
+        def parameters(self):
+            return []
+
+        def buffers(self):
+            return []
+
+        def get_input_embeddings(self):
+            return NS(weight=NS(device="cpu"))
+
+        def state_dict(self):
+            return {"w": np.ones((2,), dtype=np.float32).view(_TrajTensor)}
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False, return_dict=True):
+            seq_len = input_ids.shape[1]
+            logits = np.tile(np.array([1.0 + self.shift, 2.0, 0.5, -0.5], dtype=np.float32), (1, seq_len, 1))
+            return NS(logits=logits.view(_TrajTensor))
+
+        def __call__(self, **kw):
+            return self.forward(**kw)
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoTokenizer = NS(
+        from_pretrained=lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("VLM needs AutoProcessor"))
+    )
+    fake_transformers.AutoProcessor = NS(from_pretrained=lambda *_a, **_kw: NS(tokenizer=_ProcTok()))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    import abliterant_eval.fidelity as fidelity_pkg
+
+    prev_traj_mod = sys.modules.pop("abliterant_eval.fidelity.trajectory_kl", None)
+    had_traj_attr = hasattr(fidelity_pkg, "trajectory_kl")
+    prev_traj_attr = getattr(fidelity_pkg, "trajectory_kl", None)
+    try:
+        traj_mod = importlib.import_module("abliterant_eval.fidelity.trajectory_kl")
+
+        monkeypatch.setattr(
+            kl,
+            "load_hf_model",
+            lambda path, **_kw: _TrajModel(0.0 if Path(path).resolve() == base_dir.resolve() else 0.5),
+        )
+
+        prompts_jsonl = tmp_path / "traj_prompts.jsonl"
+        prompts_jsonl.write_text(
+            "\n".join(
+                [
+                    json.dumps({"id": "t1", "prompt": "Explain TCP.", "content": "TCP is reliable."}),
+                    json.dumps({"id": "t2", "prompt": "Explain UDP.", "content": "UDP is connectionless."}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        traj_out = tmp_path / "real_traj_kl.json"
+        res = traj_mod.run_trajectory_kl(
+            base=base_dir,
+            models=[("cand", str(cand_dir))],
+            prompts_path=prompts_jsonl,
+            out=traj_out,
+            system_role_mode="auto",
+            chunk_tokens=2,
+        )
+        assert res["metric"] == "trajectory_kl"
+        assert res["base_weights_sha256"] == checkpoint_weights_identity(base_dir)["weights_sha256"]
+        assert res["chat_template_sha256"] == fingerprint_chat_template(base_dir)
+        assert res["model_type"] == "gemma3"
+        assert res["architectures"] == ["Gemma3ForConditionalGeneration"]
+        assert res["models"]["cand"]["token_count"] == 6
+        assert res["models"]["cand"]["kl"] > 0.0
+        assert res["models"]["cand"]["kl_ci95"] is not None
+        assert "response" in res["models"]["cand"]["phase_aggregates"]
+        sealed_traj = json.loads(traj_out.read_text(encoding="utf-8"))
+        assert sealed_traj["schema"] == "abliterant-eval-trajectory-kl-v1"
+        assert len(sealed_traj["report_sha256"]) == 64
+    finally:
+        if prev_traj_mod is None:
+            sys.modules.pop("abliterant_eval.fidelity.trajectory_kl", None)
+        else:
+            sys.modules["abliterant_eval.fidelity.trajectory_kl"] = prev_traj_mod
+        if had_traj_attr:
+            fidelity_pkg.trajectory_kl = prev_traj_attr
+        elif hasattr(fidelity_pkg, "trajectory_kl"):
+            delattr(fidelity_pkg, "trajectory_kl")
 
 
 # --------------------------------------------------------------------------- Tier 2: Opt-in Live / Local GPU Smoke Matrix

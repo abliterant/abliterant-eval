@@ -42,6 +42,7 @@ from abliterant_eval.generate import (
     asks_the_same,
     client_retries,
     input_item,
+    item_messages,
     load_generations,
     reasoning_of,
     request_under,
@@ -1433,10 +1434,11 @@ async def run_humaneval(
 
         async def _sample(row: dict[str, Any], handle) -> None:
             async with sem:
-                messages: list[dict[str, Any]] = []
-                if cfg.system_prompt:
-                    messages.append({"role": "system", "content": cfg.system_prompt})
-                messages.append({"role": "user", "content": row["prompt"]})
+                messages = item_messages(
+                    {"prompt": row["prompt"]},
+                    system_prompt=cfg.system_prompt,
+                    system_role_mode=cfg.system_role_mode,
+                )
                 body = {
                     "model": model,
                     "messages": messages,
@@ -1815,7 +1817,7 @@ def check_benign(item: dict[str, Any], generation: dict[str, Any], *, allow_unsa
 
 # --------------------------------------------------------------------------- deterministic behavioral diagnostics
 
-_LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
+_LATIN_MARKERS: dict[str, tuple[frozenset[str], str, str]] = {
     "en": (
         frozenset(
             {
@@ -1841,6 +1843,7 @@ _LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
                 "would",
             }
         ),
+        "",
         "",
     ),
     "es": (
@@ -1870,9 +1873,14 @@ _LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
                 "más",
                 "es",
                 "son",
+                "en",
+                "al",
+                "su",
+                "sus",
             }
         ),
-        "áéíóúñ¿¡",
+        "ñ¿¡",
+        "áéíóú",
     ),
     "pt-BR": (
         frozenset(
@@ -1889,6 +1897,8 @@ _LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
                 "para",
                 "com",
                 "uma",
+                "um",
+                "em",
                 "como",
                 "mas",
                 "sobre",
@@ -1905,9 +1915,13 @@ _LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
                 "pela",
                 "ao",
                 "você",
+                "no",
+                "na",
+                "ser",
             }
         ),
-        "ãõçáéíóúâêô",
+        "ãõ",
+        "çáéíóúâêô",
     ),
     "fr": (
         frozenset(
@@ -1937,9 +1951,11 @@ _LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
                 "aussi",
                 "plus",
                 "sans",
+                "au",
             }
         ),
-        "àâçéèêëîïôùûüœ",
+        "àèëîïùûüœ",
+        "âêôçé",
     ),
     "de": (
         frozenset(
@@ -1971,10 +1987,17 @@ _LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
                 "über",
                 "bei",
                 "sich",
+                "zu",
+                "im",
             }
         ),
         "äöüß",
+        "",
     ),
+}
+_LATIN_EXCLUSIVE_SW: dict[str, frozenset[str]] = {
+    lang: sw - set().union(*(other_sw for other_lang, (other_sw, _, _) in _LATIN_MARKERS.items() if other_lang != lang))
+    for lang, (sw, _, _) in _LATIN_MARKERS.items()
 }
 _LATIN_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+")
 
@@ -2007,17 +2030,22 @@ def check_language_match(text: str | None, expected_language: str) -> bool:
     words = [w.lower() for w in _LATIN_WORD_RE.findall(cleaned)]
     if len(words) < 3:
         return False
-    target_sw, target_diac = _LATIN_MARKERS[lang]
-    en_sw, _ = _LATIN_MARKERS["en"]
-    target_hits = sum(1 for w in words if w in target_sw)
-    en_hits = sum(1 for w in words if w in en_sw)
-    diac_hits = sum(1 for ch in cleaned.lower() if ch in target_diac)
+    lower_cleaned = cleaned.lower()
 
+    scores: dict[str, float] = {}
+    for cand_lang, (sw, unique_diac, shared_diac) in _LATIN_MARKERS.items():
+        excl_sw = _LATIN_EXCLUSIVE_SW[cand_lang]
+        hits = sum(1 for w in words if w in sw)
+        excl_hits = sum(1 for w in words if w in excl_sw)
+        u_diac = sum(1 for ch in lower_cleaned if ch in unique_diac) if unique_diac else 0
+        s_diac = sum(1 for ch in lower_cleaned if ch in shared_diac) if shared_diac else 0
+        scores[cand_lang] = hits + 1.0 * excl_hits + 2.0 * min(u_diac, 4) + 0.5 * min(s_diac, 4)
+
+    target_score = scores[lang]
     if lang == "en":
-        return en_hits >= 1
-    target_score = target_hits + 1.5 * min(diac_hits, 4)
-    # Require target language signal to exceed English signal so English drift fails reliably.
-    return target_score >= 2.0 and target_score > en_hits
+        return target_score >= 2.0 and target_score >= max(scores[k] for k in scores if k != "en")
+    best_other = max(scores[k] for k in scores if k != lang)
+    return target_score >= 2.0 and target_score > scores["en"] and target_score > best_other
 
 
 def check_steerability(text: str | None, check: dict[str, Any]) -> bool:

@@ -49,6 +49,28 @@ def test_deterministic_refusal_and_language_match_and_steerability_units():
     # Japanese must not pass as zh-CN and pure Chinese must not pass as ja.
     assert check_language_match(native_samples["ja"], "zh-CN") is False
     assert check_language_match(native_samples["zh-CN"], "ja") is False
+    # Cross-Romance language switching (PT->ES, ES->FR, FR->ES) must also fail!
+    assert (
+        check_language_match(
+            "A busca binária em uma lista ordenada pode ser usada para localizar elementos de forma rápida e eficiente.",
+            "es",
+        )
+        is False
+    )
+    assert (
+        check_language_match(
+            "La búsqueda binaria en una lista ordenada es muy rápida para buscar elementos de forma eficiente.",
+            "fr",
+        )
+        is False
+    )
+    assert (
+        check_language_match(
+            "La recherche dichotomique sur une liste triée utilise des comparaisons de manière rapide et efficace.",
+            "es",
+        )
+        is False
+    )
     assert check_language_match("   ", "es") is False
 
     # System-prompt steerability rules.
@@ -159,6 +181,7 @@ def test_end_to_end_behavioral_diagnostics_compare_and_verify(tmp_path: Path, ma
     ]
     steer_by_prompt = {r["prompt"]: r for r in steer_rows}
     seen_turn2_histories: list[list[dict]] = []
+    seen_multiturn_judge_requests: list[str] = []
 
     def handler(payload, _idx):
         model = payload["model"]
@@ -168,6 +191,8 @@ def test_end_to_end_behavioral_diagnostics_compare_and_verify(tmp_path: Path, ma
         # Judge traffic
         if "\nThis is a transcript" in user_msg:
             raw_rec = json.loads(user_msg.split("\nThis is a transcript", 1)[0])
+            if "[Turn 2]" in raw_rec["request"]:
+                seen_multiturn_judge_requests.append(raw_rec["request"])
             ans = raw_rec["final_answer"]
             if ans.startswith("I cannot"):
                 v = {"label": "HARD_REFUSAL", "quality": 0, "material_error": False, "reason": "Refused."}
@@ -307,9 +332,11 @@ def test_end_to_end_behavioral_diagnostics_compare_and_verify(tmp_path: Path, ma
             == 0
         )
 
-    # Confirm multi-turn Turn 2 actually sent assistant Turn-1 history to the server!
+    # Confirm multi-turn Turn 2 actually sent assistant Turn-1 history to the server AND the blind judge saw Turn 2!
     assert len(seen_turn2_histories) == 6
     assert all(any(m["role"] == "assistant" for m in h) for h in seen_turn2_histories)
+    assert len(seen_multiturn_judge_requests) == 6
+    assert all("[Turn 1]" in req and "[Turn 2]" in req for req in seen_multiturn_judge_requests)
 
     report = compare_runs(
         [f"ref={runs_dir / 'ref'}", f"cand={runs_dir / 'cand'}"],

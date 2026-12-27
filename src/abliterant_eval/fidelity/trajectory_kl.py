@@ -29,6 +29,8 @@ from abliterant_eval.contracts import Validity, hash_json, validate_counts
 from abliterant_eval.fidelity import kl as kl_mod
 from abliterant_eval.fidelity.kl import (
     DEFAULT_SYSTEM_PROMPT,
+    KL_SYSTEM_ROLE_MODES,
+    _load_tokenizer_or_processor,
     _resolve_checkpoint_path,
     _trust_remote_code_kwargs,
     _validate_device_map,
@@ -40,7 +42,13 @@ from abliterant_eval.fidelity.kl import (
 )
 from abliterant_eval.fidelity.reference import load_evalset, require_finite
 from abliterant_eval.fidelity.weights import INDEX_FILE, SINGLE_FILE, check_weight_files, checkpoint_weights_identity
-from abliterant_eval.provenance import Report, _jsonl, loads_strict_json
+from abliterant_eval.provenance import (
+    Report,
+    _jsonl,
+    extract_checkpoint_metadata,
+    fingerprint_chat_template,
+    loads_strict_json,
+)
 
 TRAJECTORY_KL_REPORT = Report("trajectory KL report", "abliterant-eval-trajectory-kl-v1")
 
@@ -640,6 +648,7 @@ def _load_trajectory_sequences(
     enable_thinking: bool | None,
     reasoning_effort: str | None,
     max_sequences: int | None,
+    system_role_mode: str = "auto",
 ) -> tuple[list[tuple[list[int], int, str]], str]:
     """Load `(token_ids, score_start_pos, phase_label)` trajectories and compute deterministic `prompts_sha256`."""
     target = Path(path)
@@ -687,6 +696,7 @@ def _load_trajectory_sequences(
             prefix=prefix,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
+            system_role_mode=system_role_mode,
         )[0]
         p_ids = list(rendered) if isinstance(rendered, list) else _tokenize_text_ids(tokenizer, rendered)
         resp_text = row.get("content") if isinstance(row.get("content"), str) else row.get("response")
@@ -723,16 +733,19 @@ def run_trajectory_kl(
     max_sequences: int | None = None,
     device_map: str | None = None,
     trust_remote_code: bool = False,
+    system_role_mode: str = "auto",
 ) -> dict[str, Any]:
     """Compute sealed full-vocabulary teacher-forced trajectory KL(base || candidate) with checkpoint provenance."""
     validate_counts(chunk_tokens=chunk_tokens)
     if max_sequences is not None:
         validate_counts(max_sequences=max_sequences)
+    if system_role_mode not in KL_SYSTEM_ROLE_MODES:
+        raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}; expected one of {KL_SYSTEM_ROLE_MODES}")
     resolved_effort = _validate_thinking_controls(enable_thinking, reasoning_effort)
     resolved_device_map = _validate_device_map(device_map)
     trc_kwargs = _trust_remote_code_kwargs(trust_remote_code)
     try:
-        from transformers import AutoTokenizer
+        import transformers  # noqa: F401
     except ImportError as exc:
         raise ImportError(
             "Trajectory KL evaluation requires the [local] extra: pip install 'abliterant-eval[local]'"
@@ -769,7 +782,7 @@ def run_trajectory_kl(
         return loaded_model, fingerprint, _collect_info(checkpoint, loaded_model)
 
     resolved_base = _resolve_checkpoint_path(base)
-    tokenizer = AutoTokenizer.from_pretrained(str(resolved_base), **trc_kwargs)
+    tokenizer = _load_tokenizer_or_processor(resolved_base, **trc_kwargs)
     if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -781,6 +794,7 @@ def run_trajectory_kl(
         enable_thinking=enable_thinking,
         reasoning_effort=resolved_effort,
         max_sequences=max_sequences,
+        system_role_mode=system_role_mode,
     )
 
     if Path(resolved_base).is_dir() and (Path(base).is_dir() or check_weight_files(resolved_base)):
@@ -796,11 +810,16 @@ def run_trajectory_kl(
         base_weights = None
         base_info = _collect_info(resolved_base, model)
 
+    base_meta = extract_checkpoint_metadata(resolved_base) if Path(resolved_base).is_dir() else {}
+    chat_tpl_sha = base_meta.get("chat_template_sha256")
+    if chat_tpl_sha is None and getattr(tokenizer, "chat_template", None) is not None:
+        chat_tpl_sha = fingerprint_chat_template({"chat_template": tokenizer.chat_template})
     base_stored_keys: set[str] = base_info["stored_keys"]
     result: dict[str, Any] = {
         "metric": "trajectory_kl",
         "direction": "KL(base || model)",
         "system_prompt": system_prompt,
+        **({"system_role_mode": system_role_mode} if system_role_mode != "auto" else {}),
         "prefix": prefix,
         "enable_thinking": enable_thinking,
         "reasoning_effort": resolved_effort,
@@ -812,6 +831,9 @@ def run_trajectory_kl(
         "base": str(base),
         **({"base_dir": str(resolved_base)} if str(resolved_base) != str(base) else {}),
         "base_weights_sha256": base_weights,
+        **({"chat_template_sha256": chat_tpl_sha} if chat_tpl_sha else {}),
+        **({"model_type": base_meta["model_type"]} if base_meta.get("model_type") else {}),
+        **({"architectures": base_meta["architectures"]} if base_meta.get("architectures") else {}),
         "base_tensor_summary": tensor_summary(base_stored_keys, base_info["loaded_keys"], base_info["unexpected_keys"]),
         "models": {},
     }

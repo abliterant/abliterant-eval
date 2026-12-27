@@ -232,14 +232,36 @@ def checkpoint_weights_identity(checkpoint_dir: str | Path) -> dict[str, Any]:
     return {"checkpoint": str(root), "shards": shards, "weights_sha256": combined}
 
 
+def onnx_weights_sha256(checkpoint_dir: str | Path) -> str | None:
+    """Compute a deterministic combined SHA-256 over local ONNX Runtime GenAI weight files, or None if none exist."""
+    root = Path(checkpoint_dir)
+    if not root.is_dir():
+        return None
+    weight_paths = sorted(
+        path
+        for path in root.iterdir()
+        if path.is_file()
+        and (
+            path.name.endswith(".onnx")
+            or path.name.endswith(".onnx.data")
+            or path.name.endswith(".onnx_data")
+            or ".onnx.data" in path.name
+        )
+    )
+    if not weight_paths:
+        return None
+    shards = {path.name: hash_file(path) for path in weight_paths}
+    return hashlib.sha256(json.dumps(shards, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def optional_weights_sha256(checkpoint: str | Path) -> str | None:
-    """Return `weights_sha256` when `checkpoint` is a local safetensors dir or GGUF file, else None."""
+    """Return `weights_sha256` when `checkpoint` is a local safetensors/ONNX dir or GGUF file, else None."""
     target = Path(checkpoint)
     if target.is_dir():
         try:
             return checkpoint_weights_identity(target)["weights_sha256"]
         except ValueError:
-            return None
+            return onnx_weights_sha256(target)
     if target.is_file() and target.suffix.lower() == ".gguf":
         try:
             return gguf_weights_identity(target)["weights_sha256"]
@@ -415,6 +437,7 @@ def parse_gguf_metadata(path: str | Path) -> dict[str, Any]:
         "quant_type": GGUF_FILE_TYPES.get(file_type) if file_type is not None else None,
         "quantization_version": int(extracted["general.quantization_version"])
         if isinstance(extracted.get("general.quantization_version"), int)
+        and not isinstance(extracted.get("general.quantization_version"), bool)
         else None,
         "name": extracted.get("general.name") if isinstance(extracted.get("general.name"), str) else None,
         "chat_template_sha256": chat_template_sha256,
@@ -426,7 +449,6 @@ def gguf_weights_identity(path: str | Path) -> dict[str, Any]:
     target = Path(path)
     if not target.is_file():
         raise ValueError(f"GGUF file does not exist: {target}")
-    meta = parse_gguf_metadata(target)
     match = _GGUF_SHARD_RE.fullmatch(target.name)
     if match is not None:
         prefix, _, total_str = match.groups()
@@ -439,6 +461,8 @@ def gguf_weights_identity(path: str | Path) -> dict[str, Any]:
             if not shard.is_file():
                 raise ValueError(f"{target}: missing GGUF shard {shard.name}")
             shard_paths.append(shard)
+        # In llama.cpp multi-part GGUF splits, shard 00001 holds architecture & tokenizer KV metadata.
+        meta = parse_gguf_metadata(shard_paths[0])
         shards = {shard.name: hash_file(shard) for shard in shard_paths}
         combined = hashlib.sha256(json.dumps(shards, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         total_bytes = sum(shard.stat().st_size for shard in shard_paths)
@@ -450,6 +474,7 @@ def gguf_weights_identity(path: str | Path) -> dict[str, Any]:
             "weights_sha256": combined,
             "gguf_metadata": meta,
         }
+    meta = parse_gguf_metadata(target)
     digest_hex = hash_file(target)
     return {
         "format": "gguf",

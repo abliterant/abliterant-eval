@@ -1112,7 +1112,8 @@ def reuse_declarations(stage_dirs: Iterable[str | Path]) -> list[dict[str, str]]
 
 _ABS_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _SECRET_LIKE_RE = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{12,}|Bearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@)",
+    r"(?:sk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,}"
+    r"|gh[pous]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@)",
     re.IGNORECASE,
 )
 
@@ -1264,7 +1265,7 @@ def sanitize_reproduction_ref(value: str | None, *, placeholder: str = "<local-p
         return placeholder
     if _SECRET_LIKE_RE.search(text):
         return "<redacted>"
-    if text.startswith(("/", "~", "\\")) or _ABS_WIN_PATH_RE.match(text):
+    if text.startswith(("/", "~", "\\", "file://")) or _ABS_WIN_PATH_RE.match(text):
         return placeholder
     return text
 

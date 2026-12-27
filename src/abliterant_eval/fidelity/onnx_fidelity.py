@@ -22,7 +22,7 @@ from abliterant_eval.fidelity.reference import (
     resolve_model_name,
 )
 from abliterant_eval.fidelity.vllm_fidelity import reference_kl
-from abliterant_eval.fidelity.weights import check_config_files
+from abliterant_eval.fidelity.weights import check_config_files, optional_weights_sha256
 from abliterant_eval.smoke import check_arithmetic_smoke
 
 
@@ -101,6 +101,9 @@ def run_onnx_fidelity(
         "decode_tok_s": round(steps / max(1e-6, time.monotonic() - ts), 1),
         "seconds": round(time.monotonic() - t0, 2),
     }
+    weights_sha = optional_weights_sha256(resolved_model)
+    if weights_sha is not None:
+        res["weights_sha256"] = weights_sha
     if out:
         FIDELITY_REPORT.write(out, res)
     return res
