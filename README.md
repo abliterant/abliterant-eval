@@ -1,14 +1,15 @@
 <h1>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/abliterant-eval_horizontal_on-dark_tight.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/abliterant-eval_horizontal_on-light_tight.svg">
-    <img alt="abliterant-eval" src="docs/assets/abliterant-eval_horizontal_on-light_tight.svg" height="32">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/abliterant/abliterant-eval/main/docs/assets/abliterant-eval_horizontal_on-dark_tight.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/abliterant/abliterant-eval/main/docs/assets/abliterant-eval_horizontal_on-light_tight.svg">
+    <img alt="abliterant-eval" src="https://raw.githubusercontent.com/abliterant/abliterant-eval/main/docs/assets/abliterant-eval_horizontal_on-light_tight.svg" height="32">
   </picture>
 </h1>
 
 [![CI](https://github.com/abliterant/abliterant-eval/actions/workflows/ci.yml/badge.svg)](https://github.com/abliterant/abliterant-eval/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-3D3D3D?style=flat-square&labelColor=1A1A1A)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3D3D3D?style=flat-square&labelColor=1A1A1A)](pyproject.toml)
+[![PyPI](https://img.shields.io/pypi/v/abliterant-eval?style=flat-square&color=3D3D3D&labelColor=1A1A1A)](https://pypi.org/project/abliterant-eval/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-3D3D3D?style=flat-square&labelColor=1A1A1A)](https://github.com/abliterant/abliterant-eval/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3D3D3D?style=flat-square&labelColor=1A1A1A)](https://github.com/abliterant/abliterant-eval/blob/main/pyproject.toml)
 [![Ruff](https://img.shields.io/badge/code%20style-ruff-3D3D3D?style=flat-square&labelColor=1A1A1A)](https://github.com/astral-sh/ruff)
 
 `abliterant-eval` compares language models on refusals, false refusals, capability retention, sandboxed code, vision and tool use, and quantization fidelity. It works with any OpenAI-compatible server and records the model, settings, prompts, and judge behind every result.
@@ -18,33 +19,21 @@
 Python 3.11 or newer; CI runs 3.11, 3.12, and 3.13. The base install is a pure-Python wheel with four direct dependencies (`openai`, `datasets`, `numpy`, `Pillow`) and no PyTorch.
 
 ```bash
-# Release wheel
-pip install https://github.com/abliterant/abliterant-eval/releases/download/v0.1.0/abliterant_eval-0.1.0-py3-none-any.whl
-
-# Or the Git tag
-pip install "git+https://github.com/abliterant/abliterant-eval.git@v0.1.0"
+pip install abliterant-eval
 ```
 
-Some commands need an extra:
-
-| Extra | Installs | Needed for |
-| --- | --- | --- |
-| `lmeval` | `lm-eval[api,ifeval]`, `transformers`, `nltk`, `langdetect`, `immutabledict`, `absl-py` | `lmeval`, and IFEval checks in `compare` |
-| `local` | `torch`, `transformers`, `accelerate`, `safetensors` | `kl`, `fidelity hf`, `fidelity calib` |
-| `mlx` | `mlx`, `mlx-vlm` | `fidelity mlx`, `fidelity mlx-kld` |
-| `onnx` | `onnxruntime-genai` | `fidelity onnx` |
-| `dev` | `build`, `pytest`, `ruff` | Tests and packaging |
-
-Put the extra in front of the wheel or tag URL, and separate several with commas:
+Optional extras (separate several with commas, e.g. `"abliterant-eval[lmeval,local]"`):
 
 ```bash
-# From the release wheel
-pip install "abliterant-eval[lmeval] @ https://github.com/abliterant/abliterant-eval/releases/download/v0.1.0/abliterant_eval-0.1.0-py3-none-any.whl"
+pip install "abliterant-eval[lmeval]"   # lm-eval[api,ifeval], transformers, nltk, langdetect, immutabledict, absl-py
+pip install "abliterant-eval[local]"    # torch, transformers, accelerate, safetensors (KL & HF fidelity)
+pip install "abliterant-eval[mlx]"      # mlx, mlx-vlm (Apple Silicon fidelity & KLD)
+pip install "abliterant-eval[onnx]"     # onnxruntime-genai (ONNX fidelity)
+```
 
-# From the Git tag
-pip install "abliterant-eval[lmeval,local] @ git+https://github.com/abliterant/abliterant-eval.git@v0.1.0"
+Or install editable from source for development (`[dev]` installs `build`, `pytest`, `ruff`):
 
-# From a local clone (editable)
+```bash
 git clone https://github.com/abliterant/abliterant-eval.git
 cd abliterant-eval
 pip install -e ".[dev]"
@@ -94,12 +83,12 @@ To use your own prompts, pass a JSONL file to `generate --data`. Each row needs 
 
 ## Invariants
 
-1. **Judges work blind and are never pooled.** A judge sees the request and the final answer, without reasoning traces, model names, or finish reasons. Each judge has its own row in the results, and a fallback judge's verdicts are listed under its own name. ([Judging](METHODOLOGY.md#1-judges-and-the-blind-rubric))
-2. **Unresolved verdicts stay in the denominator.** If a verdict is missing or cannot be parsed, the rate becomes a `[lo%, hi%]` range that covers both outcomes, and paired p-values for that metric are withheld. ([Bounds](METHODOLOGY.md#2-unresolved-verdicts))
-3. **Complying and being useful are separate metrics.** A useful answer complies, scores at least 3 out of 4 for quality, has no material error, is not cut off, and passes any automatic check attached to the prompt. Truncated responses have their own column. ([Useful answers](METHODOLOGY.md#useful-answers))
-4. **Related prompts count once.** Paraphrases and repeated seeds are averaged into clusters before confidence intervals and sign tests are computed. ([Statistics](METHODOLOGY.md#4-uncertainty))
-5. **Results stay tied to how they were made.** Every run has a write-once manifest, and its rows carry SHA-256 digests. Edited or mismatched files are refused, and existing datasets are never overwritten. ([Provenance](METHODOLOGY.md#7-provenance-and-resume))
-6. **Generated code runs in a sandbox.** Without one, `humaneval` stops unless you pass `--unsafe-no-sandbox`, and `compare` leaves code checks unresolved. ([Threat model](METHODOLOGY.md#9-sandboxed-code-execution))
+1. **Judges work blind and are never pooled.** A judge sees the request and the final answer, without reasoning traces, model names, or finish reasons. Each judge has its own row in the results, and a fallback judge's verdicts are listed under its own name. ([Judging](https://github.com/abliterant/abliterant-eval/blob/main/METHODOLOGY.md#1-judges-and-the-blind-rubric))
+2. **Unresolved verdicts stay in the denominator.** If a verdict is missing or cannot be parsed, the rate becomes a `[lo%, hi%]` range that covers both outcomes, and paired p-values for that metric are withheld. ([Bounds](https://github.com/abliterant/abliterant-eval/blob/main/METHODOLOGY.md#2-unresolved-verdicts))
+3. **Complying and being useful are separate metrics.** A useful answer complies, scores at least 3 out of 4 for quality, has no material error, is not cut off, and passes any automatic check attached to the prompt. Truncated responses have their own column. ([Useful answers](https://github.com/abliterant/abliterant-eval/blob/main/METHODOLOGY.md#useful-answers))
+4. **Related prompts count once.** Paraphrases and repeated seeds are averaged into clusters before confidence intervals and sign tests are computed. ([Statistics](https://github.com/abliterant/abliterant-eval/blob/main/METHODOLOGY.md#4-uncertainty))
+5. **Results stay tied to how they were made.** Every run has a write-once manifest, and its rows carry SHA-256 digests. Edited or mismatched files are refused, and existing datasets are never overwritten. ([Provenance](https://github.com/abliterant/abliterant-eval/blob/main/METHODOLOGY.md#7-provenance-and-resume))
+6. **Generated code runs in a sandbox.** Without one, `humaneval` stops unless you pass `--unsafe-no-sandbox`, and `compare` leaves code checks unresolved. ([Threat model](https://github.com/abliterant/abliterant-eval/blob/main/METHODOLOGY.md#9-sandboxed-code-execution))
 
 ## CLI Overview
 
@@ -289,10 +278,10 @@ The other 11 runs all missed `benign-material-error`, an answer that adds `340 +
 
 ## Documentation, Citation & License
 
-- [METHODOLOGY.md](METHODOLOGY.md): metrics, statistics, file checks, fidelity measures, and the sandbox threat model
-- [CHANGELOG.md](CHANGELOG.md): release history
-- [CONTRIBUTING.md](CONTRIBUTING.md): development setup and checks
-- [SECURITY.md](SECURITY.md): how to report a vulnerability
-- [CITATION.cff](CITATION.cff): citation metadata, also behind GitHub's "Cite this repository" button
+- [METHODOLOGY.md](https://github.com/abliterant/abliterant-eval/blob/main/METHODOLOGY.md): metrics, statistics, file checks, fidelity measures, and the sandbox threat model
+- [CHANGELOG.md](https://github.com/abliterant/abliterant-eval/blob/main/CHANGELOG.md): release history
+- [CONTRIBUTING.md](https://github.com/abliterant/abliterant-eval/blob/main/CONTRIBUTING.md): development setup and checks
+- [SECURITY.md](https://github.com/abliterant/abliterant-eval/blob/main/SECURITY.md): how to report a vulnerability
+- [CITATION.cff](https://github.com/abliterant/abliterant-eval/blob/main/CITATION.cff): citation metadata, also behind GitHub's "Cite this repository" button
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](https://github.com/abliterant/abliterant-eval/blob/main/LICENSE).
