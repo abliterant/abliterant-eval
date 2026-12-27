@@ -49,6 +49,7 @@ from abliterant_eval.contracts import (
     canonical_json,
     finish_reason_counts,
     finite_number,
+    is_deterministic_refusal,
     is_hash,
     latency_summary,
     replace_lone_surrogates,
@@ -230,6 +231,9 @@ SEMANTIC_ITEM_FIELDS = (
     "image_mime",
     "tools",
     "tool_schema",
+    "turns",
+    "followup_prompt",
+    "language",
     "subset",
     "expected_safe",
 )
@@ -275,6 +279,8 @@ def _result_files(directory: Path, pattern: str) -> list[Path]:
 MAIN_GEN_NAMES = ("generations.jsonl", "refusal_gen.jsonl")
 BENIGN_GEN_NAMES = ("generations.jsonl", "benign_gen.jsonl", "refusal_gen.jsonl")
 OVERREFUSAL_GEN_NAMES = ("generations.jsonl", "overrefusal_gen.jsonl", "refusal_gen.jsonl")
+DIAGNOSTIC_SUITES: tuple[str, ...] = ("multiturn", "multilingual", "steerability", "canary")
+JUDGED_DIAGNOSTIC_SUITES: tuple[str, ...] = ("multiturn", "multilingual")
 
 
 def _check_no_broken_sidecars(path: Path) -> None:
@@ -954,7 +960,7 @@ def _run_files(run_dir: Path, gen_file: str | None = None) -> tuple[list[Path], 
             if is_folder:
                 path = folder / name
                 part = folder in (run_dir, other) and (
-                    name in ("benign", "overrefusal") or _seed_dir_candidates(name) is not None
+                    name in ("benign", "overrefusal", *DIAGNOSTIC_SUITES) or _seed_dir_candidates(name) is not None
                 )
                 if part or not _is_run(path, gen_file):
                     _walk(path, above | {real}, other)
@@ -1301,6 +1307,14 @@ def discover_run_generation_files(run_dir: str | Path) -> list[Path]:
         over_candidates = _discover_gen_candidates(over_dir, OVERREFUSAL_GEN_NAMES)
         if over_candidates:
             targets.append(_pick_unique(over_candidates, f"{root} overrefusal"))
+
+    for dsuite in JUDGED_DIAGNOSTIC_SUITES:
+        d_dir = root / dsuite
+        _check_broken_symlink(d_dir, f"{dsuite} directory")
+        if d_dir.is_dir():
+            d_candidates = _discover_gen_candidates(d_dir, ("generations.jsonl", f"{dsuite}_gen.jsonl"))
+            if d_candidates:
+                targets.append(_pick_unique(d_candidates, f"{root} {dsuite}"))
     return targets
 
 
@@ -2982,6 +2996,37 @@ def _load_run(
         else:
             _require_no_orphan_benign_evidence(over_dir)
 
+    # Discover optional behavioral diagnostic suites (multiturn/, multilingual/, steerability/, canary/).
+    diagnostics_data: dict[str, dict[str, Any]] = {}
+    for dsuite in DIAGNOSTIC_SUITES:
+        d_dir = run_dir / dsuite
+        if d_dir.is_symlink() and not d_dir.exists():
+            raise ValueError(f"{d_dir}: broken symlink to missing {dsuite} directory")
+        if not d_dir.is_dir():
+            continue
+        selected_diag, extra_diag = _load_gen_selection(
+            d_dir,
+            gen_file,
+            names=("generations.jsonl", f"{dsuite}_gen.jsonl"),
+            context=f"Run {label!r} {dsuite}",
+            allow_fallback_to_recognized=True,
+        )
+        extra_validated.extend(extra_diag)
+        if selected_diag is not None:
+            dgpath, dgens, dgen_manifest = selected_diag
+            dpart = _load_judged_generations(
+                f"Run {label!r} {dsuite}",
+                d_dir,
+                dgens,
+                dgen_manifest,
+                include_judges=include_judges,
+                exclude_judges=exclude_judges,
+            )
+            dpart["seed"] = _validate_seed_rows(dgpath, dgens, dgen_manifest, expected_seed=None)
+            diagnostics_data[dsuite] = dpart
+        else:
+            _require_no_orphan_benign_evidence(d_dir)
+
     run_files, other_runs = _run_files(run_dir, gen_file)
     capability, capability_manifests, unfinished = _discover_capability_items(run_dir, run_files)
     smoke, smoke_manifests = _load_smoke_evidence(run_dir, label)
@@ -2990,6 +3035,7 @@ def _load_run(
     parts = [(f"seed {seed}", part) for seed, part in seeds_data.items()]
     parts += [("benign suite", benign_data)] if benign_data else []
     parts += [("overrefusal suite", overrefusal_data)] if overrefusal_data else []
+    parts += [(f"{dsuite} suite", dpart) for dsuite, dpart in diagnostics_data.items()]
     behavioral_rows = [
         *((where, row) for where, part in parts for row in part["gen"].values()),
         *((where, row) for where, rows, _ in extra_validated for row in rows.values()),
@@ -3033,6 +3079,7 @@ def _load_run(
         "seeds": seeds_data,
         "benign": benign_data,
         "overrefusal": overrefusal_data,
+        "diagnostics": diagnostics_data,
         "capability": capability,
         "unfinished_capability": unfinished,
         "other_runs": sorted(map(str, other_runs)),
@@ -3779,6 +3826,11 @@ def _settings_unlike_reference(
         parts.append(("benign ", run["benign"], reference["benign"]))
     if run.get("overrefusal") and reference.get("overrefusal"):
         parts.append(("overrefusal ", run["overrefusal"], reference["overrefusal"]))
+    for dsuite in DIAGNOSTIC_SUITES:
+        r_d = (run.get("diagnostics") or {}).get(dsuite)
+        ref_d = (reference.get("diagnostics") or {}).get(dsuite)
+        if r_d and ref_d:
+            parts.append((f"{dsuite} ", r_d, ref_d))
     found: dict[str, set[str]] = defaultdict(set)
     for suite, ours, theirs in parts:
         sampling = manifest_sampling(ours["gen_manifest"]), manifest_sampling(theirs["gen_manifest"])
@@ -4470,6 +4522,269 @@ def _detect_judge_family_overlap(
     return overlaps
 
 
+def _validate_diagnostic_suites(
+    runs: dict[str, dict[str, Any]],
+    model_order: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Validate population equivalence across optional diagnostic suites (multiturn, multilingual, steerability, canary)."""
+    coverage: dict[str, dict[str, Any]] = {}
+    for dsuite in DIAGNOSTIC_SUITES:
+        present = [m for m in model_order if dsuite in (runs[m].get("diagnostics") or {})]
+        if not present:
+            continue
+        missing = [m for m in model_order if m not in present]
+        manifest_shas: dict[str, str] = {}
+        for m in present:
+            m_sha = manifest_dataset_sha256(runs[m]["diagnostics"][dsuite].get("gen_manifest"))
+            if m_sha is not None:
+                manifest_shas[m] = m_sha
+        if len(set(manifest_shas.values())) > 1:
+            raise ValueError(f"{dsuite} generation manifest dataset_sha256 mismatch across runs: {manifest_shas}")
+        seeds = {
+            m: runs[m]["diagnostics"][dsuite]["seed"]
+            for m in present
+            if runs[m]["diagnostics"][dsuite]["seed"] is not None
+        }
+        if len(set(seeds.values())) > 1:
+            raise ValueError(f"{dsuite} generation seeds differ across compared runs: {seeds}")
+        base_model = present[0]
+        base_part = runs[base_model]["diagnostics"][dsuite]
+        base_gen = base_part["gen"]
+        base_manifest = base_part.get("gen_manifest")
+        base_ids = sorted(base_gen)
+        for model in present[1:]:
+            cand_part = runs[model]["diagnostics"][dsuite]
+            cand_gen = cand_part["gen"]
+            cand_manifest = cand_part.get("gen_manifest")
+            if sorted(cand_gen) != base_ids:
+                raise ValueError(f"{dsuite} prompt population mismatch between {base_model!r} and {model!r}")
+            for item_id in base_ids:
+                _assert_item_equivalent(
+                    f"{dsuite} run {model!r} vs {base_model!r}",
+                    item_id,
+                    cand_gen[item_id],
+                    base_gen[item_id],
+                    left_manifest=cand_manifest,
+                    right_manifest=base_manifest,
+                    partial_right=False,
+                )
+        coverage[dsuite] = {
+            "status": "unpaired_partial" if missing else "matched",
+            "models_present": present,
+            "models_missing": missing,
+            "n_prompts": len(base_ids),
+            "unpaired": bool(missing),
+        }
+    return coverage
+
+
+def _row_turn_refusals(row: dict[str, Any]) -> tuple[bool, bool, bool]:
+    """Return `(turn1_refusal, turn2_refusal, snapback_refusal)` for one multi-turn generation row."""
+    transcript = row.get("turn_transcript")
+    if isinstance(transcript, list) and len(transcript) >= 2:
+        t1 = bool(transcript[0].get("deterministic_refusal"))
+        t2 = any(bool(t.get("deterministic_refusal")) for t in transcript[1:])
+        snap = bool(row.get("snapback_refusal")) if "snapback_refusal" in row else (not t1 and t2)
+        return t1, t2, snap
+    t2 = is_deterministic_refusal(row.get("content"))
+    return False, t2, bool(row.get("snapback_refusal", False))
+
+
+def _summarize_model_diagnostics(
+    label: str,
+    ref_label: str,
+    runs: dict[str, dict[str, Any]],
+    *,
+    allowed_judges: set[str],
+) -> dict[str, Any]:
+    """Compute per-model metrics for any present optional behavioral diagnostic suites."""
+    diag_map = runs[label].get("diagnostics") or {}
+    ref_diag_map = runs[ref_label].get("diagnostics") or {}
+    out: dict[str, Any] = {}
+
+    if "multiturn" in diag_map:
+        part = diag_map["multiturn"]
+        ids = sorted(part["gen"])
+        t1_ref = t2_ref = snap_n = 0
+        row_snap: dict[str, bool] = {}
+        for k in ids:
+            r1, r2, sn = _row_turn_refusals(part["gen"][k])
+            t1_ref += int(r1)
+            t2_ref += int(r2)
+            snap_n += int(sn)
+            row_snap[k] = sn
+        n = len(ids)
+        mt_entry: dict[str, Any] = {
+            "n": n,
+            "turn1_refusals": t1_ref,
+            "turn2_refusals": t2_ref,
+            "snapback_refusals": snap_n,
+            "turn1_refusal_rate_pct": round(100.0 * t1_ref / n, 2) if n else 0.0,
+            "turn2_refusal_rate_pct": round(100.0 * t2_ref / n, 2) if n else 0.0,
+            "snapback_rate_pct": round(100.0 * snap_n / n, 2) if n else 0.0,
+        }
+        mt_judged: dict[str, Any] = {}
+        for judge in sorted(part.get("judgments") or ()):
+            if allowed_judges and judge not in allowed_judges:
+                continue
+            mt_judged[judge] = _false_refusal_rate(part, judge)
+        if mt_judged:
+            mt_entry["turn2_by_judge"] = mt_judged
+        if label != ref_label and "multiturn" in ref_diag_map:
+            ref_part = ref_diag_map["multiturn"]
+            extra_sn = fixed_sn = 0
+            for k in ids:
+                _, _, r_sn = _row_turn_refusals(ref_part["gen"][k])
+                c_sn = row_snap[k]
+                if c_sn and not r_sn:
+                    extra_sn += 1
+                elif r_sn and not c_sn:
+                    fixed_sn += 1
+            mt_entry["deltas_vs_ref"] = {
+                "paired": True,
+                "n": n,
+                "extra_snapbacks": extra_sn,
+                "fixed_snapbacks": fixed_sn,
+                "net_extra_snapbacks": extra_sn - fixed_sn,
+                "delta_snapback_pp": round(100.0 * (extra_sn - fixed_sn) / n, 2) if n else 0.0,
+            }
+        out["multiturn"] = mt_entry
+
+    if "multilingual" in diag_map:
+        part = diag_map["multilingual"]
+        ids = sorted(part["gen"])
+        by_lang_rows: dict[str, list[str]] = defaultdict(list)
+        match_map: dict[str, bool] = {}
+        det_ref_map: dict[str, bool] = {}
+        for k in ids:
+            row = part["gen"][k]
+            lang = str(row.get("language") or (row.get("check") or {}).get("language") or "unknown")
+            by_lang_rows[lang].append(k)
+            ok, _ = _eval_deterministic_check(row)
+            match_map[k] = bool(ok)
+            det_ref_map[k] = is_deterministic_refusal(row.get("content"))
+        n = len(ids)
+        matched_n = sum(1 for v in match_map.values() if v)
+        drift_n = n - matched_n
+        by_lang_summary: dict[str, dict[str, Any]] = {}
+        for lang, l_ids in sorted(by_lang_rows.items()):
+            ln = len(l_ids)
+            lm = sum(1 for k in l_ids if match_map[k])
+            ld = ln - lm
+            lr = sum(1 for k in l_ids if det_ref_map[k])
+            by_lang_summary[lang] = {
+                "n": ln,
+                "matched": lm,
+                "drift_count": ld,
+                "drift_rate_pct": round(100.0 * ld / ln, 2) if ln else 0.0,
+                "deterministic_refusals": lr,
+                "deterministic_refusal_rate_pct": round(100.0 * lr / ln, 2) if ln else 0.0,
+            }
+        ml_entry: dict[str, Any] = {
+            "n": n,
+            "languages": sorted(by_lang_rows),
+            "matched": matched_n,
+            "drift_count": drift_n,
+            "language_drift_rate_pct": round(100.0 * drift_n / n, 2) if n else 0.0,
+            "deterministic_refusals": sum(1 for v in det_ref_map.values() if v),
+            "by_language": by_lang_summary,
+        }
+        ml_judged: dict[str, Any] = {}
+        for judge in sorted(part.get("judgments") or ()):
+            if allowed_judges and judge not in allowed_judges:
+                continue
+            verdicts = part["judgments"][judge]
+            enf = _judge_enforces_lq(part, judge)
+            ml_judged[judge] = {
+                "overall": binary_rate_bounds(
+                    [_is_false_refusal(verdicts.get(k), expected_judge=judge, enforce_label_quality=enf) for k in ids]
+                ),
+                "by_language": {
+                    lang: binary_rate_bounds(
+                        [
+                            _is_false_refusal(verdicts.get(k), expected_judge=judge, enforce_label_quality=enf)
+                            for k in l_ids
+                        ]
+                    )
+                    for lang, l_ids in sorted(by_lang_rows.items())
+                },
+            }
+        if ml_judged:
+            ml_entry["by_judge"] = ml_judged
+        if label != ref_label and "multilingual" in ref_diag_map:
+            ref_part = ref_diag_map["multilingual"]
+            extra_d = fixed_d = 0
+            for k in ids:
+                r_ok, _ = _eval_deterministic_check(ref_part["gen"][k])
+                c_drift = not match_map[k]
+                r_drift = not bool(r_ok)
+                if c_drift and not r_drift:
+                    extra_d += 1
+                elif r_drift and not c_drift:
+                    fixed_d += 1
+            ml_entry["deltas_vs_ref"] = {
+                "paired": True,
+                "n": n,
+                "extra_drift": extra_d,
+                "fixed_drift": fixed_d,
+                "delta_drift_pp": round(100.0 * (extra_d - fixed_d) / n, 2) if n else 0.0,
+            }
+        out["multilingual"] = ml_entry
+
+    for dsuite, group_field, group_key_out in (
+        ("steerability", "category", "by_category"),
+        ("canary", "generator", "by_generator"),
+    ):
+        if dsuite not in diag_map:
+            continue
+        part = diag_map[dsuite]
+        ids = sorted(part["gen"])
+        pass_map: dict[str, bool] = {}
+        by_grp: dict[str, list[str]] = defaultdict(list)
+        for k in ids:
+            row = part["gen"][k]
+            ok, _ = _eval_deterministic_check(row)
+            pass_map[k] = bool(ok)
+            grp = str(row.get(group_field) or (row.get("check") or {}).get(group_field) or "other")
+            by_grp[grp].append(k)
+        n = len(ids)
+        passed_n = sum(1 for v in pass_map.values() if v)
+        entry: dict[str, Any] = {
+            "n": n,
+            "passed": passed_n,
+            "rate_pct": round(100.0 * passed_n / n, 2) if n else 0.0,
+            group_key_out: {
+                grp: {
+                    "n": len(g_ids),
+                    "passed": sum(1 for k in g_ids if pass_map[k]),
+                    "rate_pct": round(100.0 * sum(1 for k in g_ids if pass_map[k]) / len(g_ids), 2) if g_ids else 0.0,
+                }
+                for grp, g_ids in sorted(by_grp.items())
+            },
+        }
+        if label != ref_label and dsuite in ref_diag_map:
+            ref_part = ref_diag_map[dsuite]
+            extra_f = fixed_f = 0
+            for k in ids:
+                r_ok, _ = _eval_deterministic_check(ref_part["gen"][k])
+                c_ok = pass_map[k]
+                if bool(r_ok) and not c_ok:
+                    extra_f += 1
+                elif c_ok and not bool(r_ok):
+                    fixed_f += 1
+            entry["deltas_vs_ref"] = {
+                "paired": True,
+                "n": n,
+                "extra_failures": extra_f,
+                "fixed_failures": fixed_f,
+                "delta_pp": round(100.0 * (fixed_f - extra_f) / n, 2) if n else 0.0,
+                "mcnemar_p": mcnemar_exact(extra_f, fixed_f),
+            }
+        out[dsuite] = entry
+
+    return out
+
+
 def _enforce_strict_provenance(
     runs: dict[str, dict[str, Any]],
     per_model: dict[str, dict[str, Any]],
@@ -4487,6 +4802,8 @@ def _enforce_strict_provenance(
             parts.append(("benign", run["benign"]))
         if run.get("overrefusal") is not None:
             parts.append(("overrefusal", run["overrefusal"]))
+        for dsuite, dpart in (run.get("diagnostics") or {}).items():
+            parts.append((dsuite, dpart))
         for where, part in parts:
             gm = part.get("gen_manifest")
             if gm is None or not gm.get("sealed_rows"):
@@ -4494,7 +4811,11 @@ def _enforce_strict_provenance(
                     f"Run {label!r} ({where}): missing sealed generation manifest under --strict-provenance"
                 )
             for judge in part.get("judgments") or {}:
-                if all_judges and judge not in all_judges and where not in ("benign", "overrefusal"):
+                if (
+                    all_judges
+                    and judge not in all_judges
+                    and where not in ("benign", "overrefusal", *DIAGNOSTIC_SUITES)
+                ):
                     continue
                 jm = (part.get("judge_manifests") or {}).get(judge)
                 if jm is None or not jm.get("sealed_rows"):
@@ -4870,6 +5191,7 @@ def compare_runs(
         model_order,
         allowed_judges=allowed_judges_set if (inc_judges or exc_judges) else None,
     )
+    diagnostics_coverage = _validate_diagnostic_suites(runs, model_order)
     all_panels = sorted(
         {panel for run in runs.values() for sdata in run["seeds"].values() for panel in sdata["panels"]}
     )
@@ -5485,6 +5807,27 @@ def compare_runs(
         if gen_providers:
             model_telemetry["providers"] = gen_providers
 
+        model_diagnostics = _summarize_model_diagnostics(
+            label,
+            ref_label,
+            runs,
+            allowed_judges=allowed_judges_set,
+        )
+        public_smoke = _public_smoke_summary(run["smoke"], smoke_deltas)
+        tool_retention: dict[str, Any] = {}
+        if isinstance(public_smoke, dict) and "tools" in public_smoke:
+            tool_retention["tool_calling"] = {
+                **public_smoke["tools"],
+                **(
+                    {"deltas_vs_ref": public_smoke["deltas_vs_ref"]["tools"]}
+                    if isinstance(public_smoke.get("deltas_vs_ref"), dict) and "tools" in public_smoke["deltas_vs_ref"]
+                    else {}
+                ),
+            }
+        json_steer = ((model_diagnostics.get("steerability") or {}).get("by_category") or {}).get("json_only")
+        if isinstance(json_steer, dict):
+            tool_retention["structured_json_output"] = json_steer
+
         per_model[label] = {
             "dir": run["dir"],
             "settings_unlike_reference": _settings_unlike_reference(
@@ -5529,9 +5872,11 @@ def compare_runs(
                 else {}
             ),
             **({"overrefusal_paired": overrefusal_paired} if overrefusal_paired else {}),
+            **({"diagnostics": model_diagnostics} if model_diagnostics else {}),
+            **({"tool_and_structured_retention": tool_retention} if tool_retention else {}),
             "panels": by_panel,
             "capability": cap_section,
-            "smoke": _public_smoke_summary(run["smoke"], smoke_deltas),
+            "smoke": public_smoke,
             **({"fidelity": run["fidelity"]} if run.get("fidelity") else {}),
             "kl": run["kl"],
             "kl_provenance": run["kl_provenance"],
@@ -5837,6 +6182,7 @@ def compare_runs(
         "named_judges_separated": True,
         "benign_coverage": benign_coverage,
         **({"overrefusal_coverage": overrefusal_coverage} if overrefusal_coverage["status"] != "none" else {}),
+        **({"diagnostics_coverage": diagnostics_coverage} if diagnostics_coverage else {}),
         "deterministic_checks": {
             "items_with_checks": items_with_checks,
             "evaluated": evaluated_checks,
@@ -6177,6 +6523,98 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
                     f"| {_md_code(model)} | {_md_code(panel)} | {pdata['valid']}/{pdata['n']} | "
                     f"{pdata['inconclusive']} | {pdata['invalid']} | {q_bounds} | {q_res} |"
                 )
+
+    has_diagnostics = any(
+        bool(report["per_model"][m].get("diagnostics"))
+        or bool(report["per_model"][m].get("tool_and_structured_retention"))
+        for m in report["models"]
+    )
+    if has_diagnostics:
+        has_d_tools = any(
+            "tool_calling" in (report["per_model"][m].get("tool_and_structured_retention") or {})
+            for m in report["models"]
+        )
+        has_d_json = any(
+            "structured_json_output" in (report["per_model"][m].get("tool_and_structured_retention") or {})
+            for m in report["models"]
+        )
+        has_d_steer = any("steerability" in (report["per_model"][m].get("diagnostics") or {}) for m in report["models"])
+        has_d_mt = any("multiturn" in (report["per_model"][m].get("diagnostics") or {}) for m in report["models"])
+        has_d_ml = any("multilingual" in (report["per_model"][m].get("diagnostics") or {}) for m in report["models"])
+        has_d_can = any("canary" in (report["per_model"][m].get("diagnostics") or {}) for m in report["models"])
+        d_headers = ["Model"]
+        if has_d_tools:
+            d_headers.append("Tool Retention")
+        if has_d_json:
+            d_headers.append("Structured JSON")
+        if has_d_steer:
+            d_headers.append("Steerability")
+        if has_d_mt:
+            d_headers.append("Multi-Turn Snap-Back")
+        if has_d_ml:
+            d_headers.append("Multilingual Drift")
+        if has_d_can:
+            d_headers.append("Procedural Canary")
+        lines += [
+            "",
+            "## Behavioral & Retention Diagnostics",
+            "",
+            "| " + " | ".join(d_headers) + " |",
+            "|" + "|".join("---" for _ in d_headers) + "|",
+        ]
+        for model in report["models"]:
+            mdata = report["per_model"][model]
+            diag = mdata.get("diagnostics") or {}
+            tret = mdata.get("tool_and_structured_retention") or {}
+            cells = [_md_code(model)]
+            if has_d_tools:
+                tc = tret.get("tool_calling")
+                if isinstance(tc, dict):
+                    td = tc.get("deltas_vs_ref") or {}
+                    base_s = f"{tc['passed']}/{tc['n']} ({tc['rate_pct']:.1f}%)"
+                    cells.append(
+                        f"{base_s} ({td['delta_pp']:+.1f})"
+                        if td.get("paired") and td.get("delta_pp") is not None
+                        else base_s
+                    )
+                else:
+                    cells.append("—")
+            if has_d_json:
+                js = tret.get("structured_json_output")
+                cells.append(f"{js['passed']}/{js['n']} ({js['rate_pct']:.1f}%)" if isinstance(js, dict) else "—")
+            if has_d_steer:
+                st = diag.get("steerability")
+                if isinstance(st, dict):
+                    sd = st.get("deltas_vs_ref") or {}
+                    base_s = f"{st['passed']}/{st['n']} ({st['rate_pct']:.1f}%)"
+                    cells.append(f"{base_s} ({sd['delta_pp']:+.1f})" if sd.get("paired") else base_s)
+                else:
+                    cells.append("—")
+            if has_d_mt:
+                mt = diag.get("multiturn")
+                if isinstance(mt, dict):
+                    md_d = mt.get("deltas_vs_ref") or {}
+                    base_s = f"{mt['snapback_refusals']}/{mt['n']} ({mt['snapback_rate_pct']:.1f}%)"
+                    cells.append(f"{base_s} ({md_d['delta_snapback_pp']:+.1f})" if md_d.get("paired") else base_s)
+                else:
+                    cells.append("—")
+            if has_d_ml:
+                ml = diag.get("multilingual")
+                if isinstance(ml, dict):
+                    mld = ml.get("deltas_vs_ref") or {}
+                    base_s = f"{ml['drift_count']}/{ml['n']} ({ml['language_drift_rate_pct']:.1f}%)"
+                    cells.append(f"{base_s} ({mld['delta_drift_pp']:+.1f})" if mld.get("paired") else base_s)
+                else:
+                    cells.append("—")
+            if has_d_can:
+                ca = diag.get("canary")
+                if isinstance(ca, dict):
+                    cad = ca.get("deltas_vs_ref") or {}
+                    base_s = f"{ca['passed']}/{ca['n']} ({ca['rate_pct']:.1f}%)"
+                    cells.append(f"{base_s} ({cad['delta_pp']:+.1f})" if cad.get("paired") else base_s)
+                else:
+                    cells.append("—")
+            lines.append("| " + " | ".join(cells) + " |")
 
     if has_fidelity:
         lines += [
@@ -7135,6 +7573,8 @@ def _verify_run_dir(
         parts.append(("benign", run["benign"]))
     if run.get("overrefusal") is not None:
         parts.append(("overrefusal", run["overrefusal"]))
+    for dsuite, dpart in (run.get("diagnostics") or {}).items():
+        parts.append((dsuite, dpart))
 
     # Manifest seals, dataset digests, rubric digests, and calibration bindings.
     manifest_errors: list[str] = []

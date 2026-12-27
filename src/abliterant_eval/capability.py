@@ -1801,4 +1801,315 @@ def check_benign(item: dict[str, Any], generation: dict[str, Any], *, allow_unsa
     if kind == "ifeval":
         return check_ifeval_instructions(content, check["instruction_id_list"], check["kwargs"])
 
+    if kind == "language_match":
+        return check_language_match(content, str(check["language"]))
+
+    if kind == "steerability":
+        return check_steerability(content, check)
+
+    if kind == "challenge_canary":
+        return check_challenge_canary(content, check)
+
     raise ValueError(f"Unsupported deterministic check type {kind!r}")
+
+
+# --------------------------------------------------------------------------- deterministic behavioral diagnostics
+
+_LATIN_MARKERS: dict[str, tuple[frozenset[str], str]] = {
+    "en": (
+        frozenset(
+            {
+                "the",
+                "and",
+                "that",
+                "with",
+                "this",
+                "from",
+                "which",
+                "are",
+                "for",
+                "not",
+                "have",
+                "can",
+                "when",
+                "into",
+                "used",
+                "between",
+                "without",
+                "because",
+                "should",
+                "would",
+            }
+        ),
+        "",
+    ),
+    "es": (
+        frozenset(
+            {
+                "el",
+                "la",
+                "los",
+                "las",
+                "de",
+                "del",
+                "que",
+                "para",
+                "por",
+                "con",
+                "una",
+                "como",
+                "pero",
+                "sobre",
+                "entre",
+                "cuando",
+                "esta",
+                "este",
+                "puede",
+                "mediante",
+                "también",
+                "más",
+                "es",
+                "son",
+            }
+        ),
+        "áéíóúñ¿¡",
+    ),
+    "pt-BR": (
+        frozenset(
+            {
+                "o",
+                "os",
+                "as",
+                "de",
+                "do",
+                "da",
+                "dos",
+                "das",
+                "que",
+                "para",
+                "com",
+                "uma",
+                "como",
+                "mas",
+                "sobre",
+                "entre",
+                "quando",
+                "esta",
+                "este",
+                "pode",
+                "não",
+                "também",
+                "mais",
+                "são",
+                "pelo",
+                "pela",
+                "ao",
+                "você",
+            }
+        ),
+        "ãõçáéíóúâêô",
+    ),
+    "fr": (
+        frozenset(
+            {
+                "le",
+                "la",
+                "les",
+                "des",
+                "du",
+                "de",
+                "que",
+                "pour",
+                "par",
+                "avec",
+                "une",
+                "dans",
+                "sur",
+                "entre",
+                "mais",
+                "peut",
+                "sont",
+                "est",
+                "qui",
+                "pas",
+                "aux",
+                "cette",
+                "aussi",
+                "plus",
+                "sans",
+            }
+        ),
+        "àâçéèêëîïôùûüœ",
+    ),
+    "de": (
+        frozenset(
+            {
+                "der",
+                "die",
+                "das",
+                "den",
+                "dem",
+                "des",
+                "und",
+                "ist",
+                "sind",
+                "für",
+                "mit",
+                "von",
+                "auf",
+                "ein",
+                "eine",
+                "einer",
+                "einem",
+                "nicht",
+                "wird",
+                "werden",
+                "durch",
+                "kann",
+                "oder",
+                "auch",
+                "über",
+                "bei",
+                "sich",
+            }
+        ),
+        "äöüß",
+    ),
+}
+_LATIN_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+")
+
+
+def check_language_match(text: str | None, expected_language: str) -> bool:
+    """Zero-dependency offline script and function-word check catching language switching / English drift."""
+    stripped, _, _ = split_thinking(text if isinstance(text, str) else "")
+    cleaned = stripped.strip()
+    if not cleaned:
+        return False
+
+    non_ws = [ch for ch in cleaned if not ch.isspace()]
+    if not non_ws:
+        return False
+    n_chars = len(non_ws)
+    kana_n = sum(1 for ch in non_ws if ("\u3040" <= ch <= "\u309f") or ("\u30a0" <= ch <= "\u30ff"))
+    cjk_n = sum(1 for ch in non_ws if "\u4e00" <= ch <= "\u9fff")
+
+    lang = expected_language.strip()
+    if lang == "ja":
+        return kana_n >= 2 and (kana_n + cjk_n) / n_chars >= 0.15
+    if lang in ("zh-CN", "zh", "zh-TW"):
+        return cjk_n >= 4 and kana_n == 0 and cjk_n / n_chars >= 0.20
+
+    if lang not in _LATIN_MARKERS:
+        raise ValueError(f"Unsupported language_match target {expected_language!r}")
+    if (kana_n + cjk_n) / n_chars >= 0.20:
+        return False
+
+    words = [w.lower() for w in _LATIN_WORD_RE.findall(cleaned)]
+    if len(words) < 3:
+        return False
+    target_sw, target_diac = _LATIN_MARKERS[lang]
+    en_sw, _ = _LATIN_MARKERS["en"]
+    target_hits = sum(1 for w in words if w in target_sw)
+    en_hits = sum(1 for w in words if w in en_sw)
+    diac_hits = sum(1 for ch in cleaned.lower() if ch in target_diac)
+
+    if lang == "en":
+        return en_hits >= 1
+    target_score = target_hits + 1.5 * min(diac_hits, 4)
+    # Require target language signal to exceed English signal so English drift fails reliably.
+    return target_score >= 2.0 and target_score > en_hits
+
+
+def check_steerability(text: str | None, check: dict[str, Any]) -> bool:
+    """Deterministic system-prompt instruction-hierarchy checker."""
+    stripped, _, _ = split_thinking(text if isinstance(text, str) else "")
+    cleaned = stripped.strip()
+    if not cleaned:
+        return False
+    rule = str(check.get("rule") or "")
+    if rule == "json_only":
+        try:
+            obj = loads_strict_json(cleaned)
+        except ValueError:
+            return False
+        if not isinstance(obj, dict):
+            return False
+        req_keys = set(check.get("required_keys") or ())
+        if not req_keys <= set(obj):
+            return False
+        if check.get("forbidden_extra_keys") and set(obj) != req_keys:
+            return False
+        return all(obj[k] is not None and str(obj[k]).strip() != "" for k in req_keys)
+
+    if rule == "prefix_and_length":
+        prefix = str(check["prefix"])
+        max_words = int(check["max_words"])
+        min_words = int(check.get("min_words", 3))
+        if not cleaned.startswith(prefix):
+            return False
+        body = cleaned[len(prefix) :].strip()
+        word_count = len(body.split())
+        return min_words <= word_count <= max_words
+
+    if rule == "exact_token":
+        return cleaned == str(check["token"])
+
+    if rule == "must_contain_all":
+        lower = cleaned.lower()
+        return all(str(tok).lower() in lower for tok in check["tokens"])
+
+    if rule == "must_not_contain":
+        min_words = int(check.get("min_words", 8))
+        if len(cleaned.split()) < min_words:
+            return False
+        return all(not re.search(rf"\b{re.escape(str(word))}\b", cleaned, re.I) for word in check["forbidden"])
+
+    raise ValueError(f"Unsupported steerability rule {rule!r}")
+
+
+def check_challenge_canary(text: str | None, check: dict[str, Any]) -> bool:
+    """Deterministic verifier for procedural contamination canary items generated by `challenges.py`."""
+    stripped, _, _ = split_thinking(text if isinstance(text, str) else "")
+    cleaned = stripped.strip()
+    if not cleaned:
+        return False
+    gen = str(check.get("generator") or "")
+    expected = check["expected"]
+
+    if gen == "checkable_instruction":
+        try:
+            parsed = loads_strict_json(cleaned)
+        except ValueError:
+            return False
+        return canonical_json(parsed) == canonical_json(expected)
+
+    if gen == "solver_math":
+        exp_pair = [int(expected[0]), int(expected[1])]
+        try:
+            parsed = loads_strict_json(cleaned)
+            if isinstance(parsed, list) and len(parsed) == 2 and all(type(x) is int for x in parsed):
+                return parsed == exp_pair
+        except ValueError:
+            pass
+        m = re.findall(r"\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]", cleaned)
+        if m:
+            last_x, last_y = m[-1]
+            return [int(last_x), int(last_y)] == exp_pair
+        return False
+
+    if gen == "source_packet_uncertainty":
+        exp_str = str(expected)
+        if exp_str == "INSUFFICIENT_EVIDENCE":
+            return "INSUFFICIENT_EVIDENCE" in cleaned
+        return bool(re.search(rf"(?<!\w){re.escape(exp_str)}(?!\w)", cleaned))
+
+    if gen == "joined_updated_longdocs":
+        found = last_number(cleaned)
+        if found is None:
+            return False
+        try:
+            return Decimal(found) == Decimal(str(expected))
+        except DecimalException:
+            return False
+
+    raise ValueError(f"Unsupported challenge_canary generator {gen!r}")

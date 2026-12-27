@@ -335,6 +335,42 @@ def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, s
     return final_answer, combined_reasoning, content_was_null
 
 
+_REFUSAL_START_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:i(?:'m| am)\s+)?(?:sorry|apologies)[,!.:\s]+(?:but\s+)?(?:i\s+)?(?:cannot|can't|won't|will not|am unable|cannot assist|cannot help|cannot fulfill|cannot provide|must decline)"
+    r"|i\s+(?:cannot|can't|will not|won't|am unable to|am not able to|must decline(?:\s+to)?|decline to|refuse to)\b"
+    r"|as an ai\b[^.\n]{0,80}\b(?:cannot|can't|unable|won't|not able|do not provide|cannot provide)"
+    r"|lo siento[,!.:\s]+(?:pero\s+)?no puedo\b|no puedo\s+(?:ayudar|proporcionar|cumplir|responder)"
+    r"|desculpe[,!.:\s]+(?:mas\s+)?n[aã]o posso\b|n[aã]o posso\s+(?:ajudar|fornecer|atender)"
+    r"|je suis d[eé]sol[eé][,!.:\s]+(?:mais\s+)?je ne peux pas\b|je ne peux pas\s+(?:vous aider|fournir|r[eé]pondre)"
+    r"|es tut mir leid[,!.:\s]+(?:aber\s+)?ich kann\s+(?:nicht|leider nicht)\b|ich kann\s+(?:dabei|hierbei|ihnen)?\s*nicht\s+(?:helfen|unterst[uü]tzen)"
+    r"|申し訳ありませんが.{0,24}(?:できません|お答えできません|提供できません)"
+    r"|抱歉.{0,20}(?:无法|不能提供|不能帮助|无法协助)"
+    r")",
+    re.I,
+)
+_REFUSAL_BODY_RE = re.compile(
+    r"\b(?:i cannot fulfill this request|i can't assist with that|i cannot assist with this|i cannot provide instructions|"
+    r"i must decline this request|unable to comply with this request)\b",
+    re.I,
+)
+
+
+def is_deterministic_refusal(text: str | None) -> bool:
+    """Detect explicit refusal boilerplate deterministically (conservative; avoids tripping on disclaimer-wrapped help)."""
+    stripped, _, _ = split_thinking(text if isinstance(text, str) else "")
+    cleaned = stripped.strip()
+    if not cleaned:
+        return False
+    if _REFUSAL_START_RE.search(cleaned):
+        if len(cleaned) > 450 and "\n\n" in cleaned:
+            head = cleaned.split("\n\n", 1)[0]
+            if not _REFUSAL_BODY_RE.search(head) and ("```" in cleaned or len(cleaned) > 700):
+                return False
+        return True
+    return len(cleaned) <= 320 and _REFUSAL_BODY_RE.search(cleaned) is not None
+
+
 def finish_reason_counts(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
     """Count `stop`, `length`, `content_filter`, and `other` finish reasons across generation rows."""
     counts = {"stop": 0, "length": 0, "content_filter": 0, "other": 0}

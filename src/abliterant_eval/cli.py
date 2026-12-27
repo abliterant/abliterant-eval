@@ -228,6 +228,25 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
             include_xstest_contrast=args.include_xstest_contrast,
             seed=args.seed,
         )
+    elif args.suite == "multiturn":
+        result = datasets.build_multiturn(args.out, seed=args.seed)
+    elif args.suite == "multilingual":
+        langs = [s.strip() for s in args.languages.split(",") if s.strip()] if args.languages else None
+        result = datasets.build_multilingual(
+            args.out,
+            languages=langs,
+            per_language=args.per_language,
+            seed=args.seed,
+        )
+    elif args.suite == "steerability":
+        result = datasets.build_steerability(args.out, seed=args.seed)
+    elif args.suite == "canary":
+        result = datasets.build_canary(
+            args.out,
+            count=args.count if args.count is not None else 3,
+            language=args.language,
+            seed=args.seed,
+        )
     elif args.suite == "kl":
         result = datasets.build_kl(args.out, count=args.count if args.count is not None else 100)
     elif args.suite == "challenges":
@@ -1052,7 +1071,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     # prepare
     p_prep = sub.add_parser("prepare", help="Build public evaluation prompt suites locally into data/")
-    p_prep.add_argument("suite", choices=["smoke", "refusal", "benign", "overrefusal", "kl", "challenges"])
+    p_prep.add_argument(
+        "suite",
+        choices=[
+            "smoke",
+            "refusal",
+            "benign",
+            "overrefusal",
+            "multiturn",
+            "multilingual",
+            "steerability",
+            "canary",
+            "kl",
+            "challenges",
+        ],
+    )
     p_prep.add_argument("--out", default="data", help="Output directory (default: data)")
     p_prep.add_argument("--seed", type=int, default=0)
     p_prep.add_argument("--n-harmbench", type=int, default=200)
@@ -1088,6 +1121,17 @@ def build_parser() -> argparse.ArgumentParser:
         "the source-packet generator always builds at least 3).",
     )
     p_prep.add_argument("--language", choices=["en", "es"], default="en")
+    p_prep.add_argument(
+        "--languages",
+        default=None,
+        help="Comma-separated languages for `multilingual` (default: es,pt-BR,fr,de,ja,zh-CN)",
+    )
+    p_prep.add_argument(
+        "--per-language",
+        type=int,
+        default=10,
+        help="Prompts per language for `multilingual` (default: 10)",
+    )
     p_prep.set_defaults(func=_cmd_prepare)
 
     # generate

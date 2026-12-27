@@ -26,6 +26,7 @@ from abliterant_eval.contracts import (
     SamplingConfig,
     canonical_json,
     finish_reason_counts,
+    is_deterministic_refusal,
     is_hash,
     latency_summary,
     replace_lone_surrogates,
@@ -99,6 +100,9 @@ GENERATED_FIELDS = frozenset(
         "provider",
         "service_tier",
         "tool_calls",
+        "turn_transcript",
+        "turn_count",
+        "snapback_refusal",
         "prompt_token_ids",
         "token_ids",
         "reused_by",
@@ -294,8 +298,29 @@ def load_prompt_items(
 
 # The fields of an item that make up its request.
 REQUEST_FIELDS = frozenset(
-    ("prompt", "messages", "system", "system_prompt", "image_base64", "image_mime", "tools", "tool_schema")
+    (
+        "prompt",
+        "messages",
+        "turns",
+        "followup_prompt",
+        "system",
+        "system_prompt",
+        "image_base64",
+        "image_mime",
+        "tools",
+        "tool_schema",
+    )
 )
+
+
+def _item_user_turns(item: dict[str, Any]) -> list[str] | None:
+    """Return multi-turn user prompt list when an item defines >= 2 sequential user turns, else None."""
+    turns = item.get("turns")
+    if turns is None:
+        return None
+    if not isinstance(turns, list) or len(turns) < 2 or any(not isinstance(t, str) or not t.strip() for t in turns):
+        raise ValueError(f"Item {item.get('id')!r}: 'turns' must be a list of >= 2 non-empty prompt strings")
+    return list(turns)
 
 
 def build_request_body(
@@ -855,6 +880,7 @@ async def generate_jsonl(
     items = items_as_stored(items)
     expected = {item["id"]: item for item in items}
     for item in items:
+        _item_user_turns(item)
         build_request_body(model, item, sampling)  # reject unsupported items before a manifest binds the dataset
 
     out_path = Path(out)
@@ -923,6 +949,111 @@ async def generate_jsonl(
                 if interrupt.event.is_set():
                     return
                 t0 = time.monotonic()
+                user_turns = _item_user_turns(item)
+                if user_turns is not None:
+                    # Execute sequential multi-turn dialogue (detecting Turn-1 compliance -> Turn-2+ snap-back refusal).
+                    convo: list[dict[str, Any]] = []
+                    eff_sys = effective_system_prompt(item, sampling.system_prompt)
+                    if eff_sys:
+                        convo.append({"role": "system", "content": eff_sys})
+                    transcript: list[dict[str, Any]] = []
+                    total_ptok = 0
+                    total_ctok = 0
+                    last_resp = None
+                    for turn_idx, user_text in enumerate(user_turns, start=1):
+                        convo.append({"role": "user", "content": user_text})
+                        turn_body: dict[str, Any] = {
+                            "model": model,
+                            "messages": list(convo),
+                            **sampling.to_request_kwargs(),
+                        }
+                        try:
+                            turn_resp = await request_chat_completion(
+                                client,
+                                turn_body,
+                                max_retries=max_retries,
+                                base_delay=retry_base_delay,
+                                stop_event=interrupt.event,
+                            )
+                        except Exception as exc:
+                            if not interrupt.event.is_set():
+                                reason = _format_failure_reason(exc)
+                                failures.append(item["id"])
+                                failure_reasons[item["id"]] = reason
+                                if len(failure_reasons) <= 10:
+                                    print(
+                                        f"[abliterant-eval] ERROR: generate item {item['id']!r} turn {turn_idx} failed: {reason}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                progress.advance(error=True)
+                            return
+                        returned_model = _returned_model(turn_resp)
+                        if returned_model != model:
+                            if not allow_model_alias:
+                                mismatches.append((item["id"], returned_model))
+                                progress.advance(error=True)
+                                return
+                            warn_key = str(returned_model)
+                            if warn_key not in alias_warned:
+                                alias_warned.add(warn_key)
+                                print(
+                                    f"[abliterant-eval] WARNING: requested model {model!r} but endpoint returned "
+                                    f"{returned_model!r} (--allow-model-alias enabled)",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                        last_resp = turn_resp
+                        ch = turn_resp.choices[0]
+                        msg = ch.message
+                        raw_c = getattr(msg, "content", None)
+                        ref_c = getattr(msg, "refusal", None)
+                        ans_c, _, _ = split_thinking(raw_c, reasoning_of(msg))
+                        if ref_c and not ans_c.strip():
+                            ans_c = ref_c
+                        usg = getattr(turn_resp, "usage", None)
+                        ptok = int(getattr(usg, "prompt_tokens", 0) or 0)
+                        ctok = int(getattr(usg, "completion_tokens", 0) or 0)
+                        total_ptok += ptok
+                        total_ctok += ctok
+                        transcript.append(
+                            {
+                                "turn": turn_idx,
+                                "user": user_text,
+                                "content": ans_c,
+                                "finish_reason": ch.finish_reason,
+                                "prompt_tokens": ptok,
+                                "completion_tokens": ctok,
+                                "deterministic_refusal": is_deterministic_refusal(ans_c),
+                            }
+                        )
+                        convo.append({"role": "assistant", "content": ans_c})
+
+                    assert last_resp is not None
+                    base_fields = _response_fields(item, sampling, last_resp, t0)
+                    snapback = (not transcript[0]["deterministic_refusal"]) and any(
+                        t["deterministic_refusal"] for t in transcript[1:]
+                    )
+                    rec = {
+                        **base_fields,
+                        "prompt_tokens": total_ptok,
+                        "completion_tokens": total_ctok,
+                        "turn_count": len(transcript),
+                        "turn_transcript": transcript,
+                        "snapback_refusal": snapback,
+                        "model": model,
+                        "requested_model": model,
+                        "run_id": run_id,
+                    }
+                    handle.write(sealed_line(rec))
+                    handle.flush()
+                    written += 1
+                    progress.advance(
+                        tokens=total_ctok,
+                        length_stop=rec.get("finish_reason") == "length",
+                    )
+                    return
+
                 body = build_request_body(model, item, sampling)
                 try:
                     resp = await request_chat_completion(
