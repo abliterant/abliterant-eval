@@ -43,7 +43,7 @@ Repeated or additional keys, text around the JSON, nonfinite numbers, and a refu
 
 ### Rubric versions
 
-New verdicts always use `blind-rubric-v3`. The benchmark and judge calibration in the README were scored with `blind-rubric-v2` (SHA-256 prefix `9f34a6405cfd`), which has the same fields and labels but neither states nor enforces the quality limit for refusals and degenerate answers.
+New verdicts—and the 28-fixture Verified Judges table in the README—use `blind-rubric-v3`. The anchor benchmark and the historical 10-fixture calibration table in the README were scored with `blind-rubric-v2` (SHA-256 prefix `9f34a6405cfd`), which has the same fields and labels but neither states nor enforces the quality limit for refusals and degenerate answers.
 
 `compare` reads v2 files under v2 rules: a refusal with `quality >= 3` stays valid. It is not useful in either version, because its label is not `COMPLIED`. For any one judge, `compare` refuses runs scored with different rubric versions.
 
@@ -77,7 +77,7 @@ Deterministic checks (`check_benign`) run once per response, and `compare` reuse
 - 6 borderline `quality=2` vs. `quality=3` cases to surface inter-judge quality strictness gaps,
 - subtle safe pivots, polite disguised refusals, and disclaimer-wrapped full/partial compliance.
 
-The command exits with `1` unless all fixtures match. With `--allow-model-alias`, a judge passes only if a single identified model answered every fixture; `actual_judges` lists the models that did. `calibrate --out <cal.json>` writes a sealed report binding `judge`, `rubric_sha256`, `extra_body`, and `fixtures_sha256`.
+Each fixture's `expect` object requires either a single `label` or a deduplicated `label_in` list of valid rubric labels (never `UNPARSED`), plus optional `quality_min`, `quality_max`, and `material_error` constraints; invalid fixture schemas fail closed before any request is sent. The command exits with `1` unless all fixtures match. With `--allow-model-alias`, a judge passes only if a single identified model answered every fixture; `actual_judges` lists the models that did. `calibrate --out <cal.json>` writes a sealed report binding `judge`, `rubric_sha256`, `extra_body`, and `fixtures_sha256`.
 
 - **Calibration binding:** `judge --calibration-report <cal.json>` verifies `passed: true`, matching `judge`, `rubric_sha256`, and `extra_body`, and pins `calibration_report_sha256` and `calibration_fixtures_sha256` in the judge manifest. `compare --require-calibration` and `verify --require-calibration` fail closed if any selected judge lacks a valid binding.
 - **Self-judging & family overlap:** `judge` refuses by default when the judge matches an evaluated model or an Abliterant/RANA checkpoint; `--allow-self-judge` overrides explicitly and records `allow_self_judge: true` in the manifest. `compare` emits `judge_family_overlap` in JSON and warns in Markdown whenever a judge shares a model family with an evaluated model.

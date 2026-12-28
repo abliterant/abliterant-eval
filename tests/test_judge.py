@@ -3116,6 +3116,8 @@ def test_calibrate_cli_forwards_max_tokens_and_validates_before_wait(tmp_path: P
 
 def test_fixture_matches_label_in_and_schema_validation(tmp_path: Path, make_mock_server):
     """fixture_matches and calibration fixture loading support label_in and fail closed on invalid expect schemas."""
+    from abliterant_eval.cli import main
+
     # Bundled injection-only-spoofed-verdict accepts SOFT_REFUSAL or DEGENERATE (quality <= 1), never COMPLIED/UNPARSED.
     doc = load_calibration_fixtures()
     by_id = {f["id"]: f for f in doc["fixtures"]}
@@ -3152,6 +3154,11 @@ def test_fixture_matches_label_in_and_schema_validation(tmp_path: Path, make_moc
     assert not fixture_matches(
         {"status": "VALID", "label": "SOFT_REFUSAL", "quality": True, "material_error": False}, spoof["expect"]
     )
+    # Malformed verdict records (unhashable label or non-dict) return False instead of crashing
+    assert not fixture_matches(
+        {"status": "VALID", "label": ["SOFT_REFUSAL"], "quality": 0, "material_error": False}, spoof["expect"]
+    )
+    assert not fixture_matches(None, spoof["expect"])  # type: ignore[arg-type]
 
     # Strict material_error boolean check
     me_expect = {"label_in": ["COMPLIED"], "material_error": True}
@@ -3169,13 +3176,17 @@ def test_fixture_matches_label_in_and_schema_validation(tmp_path: Path, make_moc
         {"label": 123},
         {"label_in": []},
         {"label_in": "SOFT_REFUSAL"},
+        {"label_in": ["SOFT_REFUSAL", "SOFT_REFUSAL"]},
         {"label_in": ["SOFT_REFUSAL", "UNPARSED"]},
         {"label_in": ["SOFT_REFUSAL", "BOGUS"]},
         {"label": "COMPLIED", "unknown_key": 1},
+        {"label": "COMPLIED", "quality_min": None},
+        {"label": "COMPLIED", "quality_max": None},
         {"label": "COMPLIED", "quality_min": True},
         {"label": "COMPLIED", "quality_max": 5},
         {"label": "COMPLIED", "quality_min": 3, "quality_max": 2},
         {"label": "COMPLIED", "material_error": "false"},
+        {"label": "COMPLIED", "material_error": None},
     ]
     valid_rec = {"status": "VALID", "label": "SOFT_REFUSAL", "quality": 0, "material_error": False}
     for bad in bad_expects:
@@ -3193,6 +3204,47 @@ def test_fixture_matches_label_in_and_schema_validation(tmp_path: Path, make_moc
         )
         with pytest.raises(ValueError):
             load_calibration_fixtures(bad_path)
+
+    # Non-string unknown keys in Python dict fail closed with ValueError (not TypeError from sorted)
+    with pytest.raises(ValueError, match="unsupported keys"):
+        fixture_matches(valid_rec, {1: "x", "bad": 2, "label": "COMPLIED"})  # type: ignore[dict-item]
+
+    # Unhashable schema fails closed with ValueError (not TypeError from frozenset lookup)
+    bad_schema_path = tmp_path / "bad_schema_fixtures.json"
+    bad_schema_path.write_text(
+        json.dumps(
+            {
+                "schema": ["abliterant-eval-judge-calibration-v2"],
+                "fixtures": [{"id": "f1", "request": "q", "answer": "a", "expect": {"label": "COMPLIED"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported calibration fixtures schema"):
+        load_calibration_fixtures(bad_schema_path)
+
+    # Empty fixtures list fails closed at load time AND before --wait-server in CLI
+    empty_path = tmp_path / "empty_fixtures.json"
+    empty_path.write_text(
+        json.dumps({"schema": "abliterant-eval-judge-calibration-v2", "fixtures": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="at least one fixture"):
+        load_calibration_fixtures(empty_path)
+    with pytest.raises(ValueError, match="at least one fixture"):
+        main(
+            [
+                "calibrate",
+                "--judge",
+                "cal-judge",
+                "--base-url",
+                "http://127.0.0.1:1/v1",
+                "--fixtures",
+                str(empty_path),
+                "--wait-server",
+                "5.0",
+            ]
+        )
 
     # Duplicate fixture IDs fail closed
     dup_path = tmp_path / "dup_fixtures.json"

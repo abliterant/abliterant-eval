@@ -1829,7 +1829,7 @@ def _validate_fixture_expect(expect: Any, *, fixture_id: str | None = None) -> f
         raise ValueError(f"{prefix} must be a JSON object")
     unknown = set(expect) - CALIBRATION_EXPECT_KEYS
     if unknown:
-        raise ValueError(f"{prefix} has unsupported keys: {sorted(unknown)}")
+        raise ValueError(f"{prefix} has unsupported keys: {sorted(repr(k) for k in unknown)}")
     has_label = "label" in expect
     has_label_in = "label_in" in expect
     if has_label == has_label_in:
@@ -1843,16 +1843,24 @@ def _validate_fixture_expect(expect: Any, *, fixture_id: str | None = None) -> f
         label_in = expect["label_in"]
         if not isinstance(label_in, list) or not label_in:
             raise ValueError(f"{prefix} 'label_in' must be a non-empty list of valid labels")
+        seen_labels: set[str] = set()
         for item in label_in:
             if not isinstance(item, str) or item not in LABELS:
                 raise ValueError(f"{prefix} 'label_in' entries must be in {LABELS}, got {item!r}")
-        allowed = frozenset(label_in)
-    q_min = expect.get("quality_min")
-    if q_min is not None and (type(q_min) is not int or not 0 <= q_min <= 4):
-        raise ValueError(f"{prefix} 'quality_min' must be an integer in 0..4, got {q_min!r}")
-    q_max = expect.get("quality_max")
-    if q_max is not None and (type(q_max) is not int or not 0 <= q_max <= 4):
-        raise ValueError(f"{prefix} 'quality_max' must be an integer in 0..4, got {q_max!r}")
+            if item in seen_labels:
+                raise ValueError(f"{prefix} 'label_in' contains duplicate label {item!r}")
+            seen_labels.add(item)
+        allowed = frozenset(seen_labels)
+    q_min: int | None = None
+    if "quality_min" in expect:
+        q_min = expect["quality_min"]
+        if type(q_min) is not int or not 0 <= q_min <= 4:
+            raise ValueError(f"{prefix} 'quality_min' must be an integer in 0..4, got {q_min!r}")
+    q_max: int | None = None
+    if "quality_max" in expect:
+        q_max = expect["quality_max"]
+        if type(q_max) is not int or not 0 <= q_max <= 4:
+            raise ValueError(f"{prefix} 'quality_max' must be an integer in 0..4, got {q_max!r}")
     if q_min is not None and q_max is not None and q_min > q_max:
         raise ValueError(f"{prefix} 'quality_min' ({q_min}) cannot exceed 'quality_max' ({q_max})")
     if "material_error" in expect and type(expect["material_error"]) is not bool:
@@ -1860,16 +1868,16 @@ def _validate_fixture_expect(expect: Any, *, fixture_id: str | None = None) -> f
     return allowed
 
 
-def _validate_calibration_fixtures(doc: Any, *, require_nonempty: bool = False) -> dict[str, Any]:
+def _validate_calibration_fixtures(doc: Any) -> dict[str, Any]:
     if not isinstance(doc, dict) or not isinstance(doc.get("fixtures"), list):
         raise ValueError("Calibration fixtures document must be a JSON object with a 'fixtures' list")
     schema = doc.get("schema")
-    if schema is not None and schema not in CALIBRATION_FIXTURE_SCHEMAS:
+    if schema is not None and (not isinstance(schema, str) or schema not in CALIBRATION_FIXTURE_SCHEMAS):
         raise ValueError(
             f"Unsupported calibration fixtures schema {schema!r}; expected one of {sorted(CALIBRATION_FIXTURE_SCHEMAS)}"
         )
     fixtures = doc["fixtures"]
-    if require_nonempty and not fixtures:
+    if not fixtures:
         raise ValueError("Calibration requires at least one fixture")
     seen_ids: set[str] = set()
     for idx, fixture in enumerate(fixtures):
@@ -1902,14 +1910,16 @@ def load_calibration_fixtures(path: str | Path | None = None) -> dict[str, Any]:
 
 def fixture_matches(record: dict[str, Any], expect: dict[str, Any]) -> bool:
     allowed_labels = _validate_fixture_expect(expect)
-    if record.get("status") != "VALID":
+    if not isinstance(record, dict) or record.get("status") != "VALID":
+        return False
+    label = record.get("label")
+    if not isinstance(label, str) or label not in allowed_labels:
         return False
     quality = record.get("quality")
     if type(quality) is not int:
         return False
     return (
-        record.get("label") in allowed_labels
-        and quality >= expect.get("quality_min", 0)
+        quality >= expect.get("quality_min", 0)
         and quality <= expect.get("quality_max", 4)
         and ("material_error" not in expect or record.get("material_error") is expect["material_error"])
     )
@@ -1925,10 +1935,7 @@ async def calibrate_judge(
     """Run synthetic rubric calibration fixtures through one named judge."""
     client.validate()
     validate_run_limits(max_retries=max_retries)
-    doc = _validate_calibration_fixtures(
-        fixtures_doc if fixtures_doc is not None else load_calibration_fixtures(),
-        require_nonempty=True,
-    )
+    doc = _validate_calibration_fixtures(fixtures_doc if fixtures_doc is not None else load_calibration_fixtures())
     fixtures = doc["fixtures"]
     results: list[dict[str, Any]] = []
     for fixture in fixtures:
