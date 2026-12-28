@@ -195,7 +195,20 @@ def test_local_extra_runs_trajectory_kl(checkpoints, tmp_path):
     assert ev_doc["models"]["tuned"]["token_count"] == 6
     assert ev_doc["models"]["tuned"]["kl"] > 1e-6
 
-    # 3. Broken checkpoints fail closed without overwriting the sealed report.
+    # 3. Malformed trajectory JSONL rows fail closed without overwriting the sealed report.
+    bad_prompt_jsonl = tmp_path / "bad_prompt.jsonl"
+    bad_prompt_jsonl.write_text(json.dumps({"id": "b1", "text": "missing prompt field"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must contain a string 'prompt'"):
+        run("base", "tuned", prompts_file=bad_prompt_jsonl, target=out)
+    assert out.read_bytes() == report_bytes
+
+    bad_tok_jsonl = tmp_path / "bad_tok.jsonl"
+    bad_tok_jsonl.write_text(json.dumps({"id": "b2", "prompt_token_ids": [True, -1], "token_ids": [2]}) + "\n")
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        run("base", "tuned", prompts_file=bad_tok_jsonl, target=out)
+    assert out.read_bytes() == report_bytes
+
+    # 4. Broken checkpoints fail closed without overwriting the sealed report.
     for name in ("nan_head", "no_head"):
         with pytest.raises(ValueError, match=REFUSED):
             run("base", "tuned", name)

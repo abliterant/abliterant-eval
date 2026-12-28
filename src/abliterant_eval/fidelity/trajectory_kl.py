@@ -677,18 +677,29 @@ def _load_trajectory_sequences(
 
     entries: list[tuple[list[int], int, str]] = []
     canonical_inputs: list[Any] = []
-    for row in rows:
-        if isinstance(row.get("prompt_token_ids"), list) and isinstance(row.get("token_ids"), list):
-            p_ids = [int(t) for t in row["prompt_token_ids"]]
-            r_ids = [int(t) for t in row["token_ids"]]
-            seq = p_ids + r_ids
-            if len(seq) >= 2:
-                start_pos = len(p_ids) if r_ids and len(p_ids) >= 1 else 1
-                phase = "response" if r_ids and len(p_ids) >= 1 else "prompt"
-                entries.append((seq, start_pos, phase))
-                canonical_inputs.append({"seq": seq, "start": start_pos})
-            continue
-        prompt_text = str(row.get("prompt") or "")
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"{target}: row {idx} must be a JSON object")
+        if "prompt_token_ids" in row or "token_ids" in row:
+            raw_p, raw_r = row.get("prompt_token_ids"), row.get("token_ids")
+            if isinstance(raw_p, list) and isinstance(raw_r, list):
+                if any(type(t) is not int or t < 0 for t in (*raw_p, *raw_r)):
+                    raise ValueError(f"{target}: row {idx} prompt_token_ids/token_ids must be nonnegative integers")
+                p_ids = list(raw_p)
+                r_ids = list(raw_r)
+                seq = p_ids + r_ids
+                if len(seq) >= 2:
+                    start_pos = len(p_ids) if r_ids and len(p_ids) >= 1 else 1
+                    phase = "response" if r_ids and len(p_ids) >= 1 else "prompt"
+                    entries.append((seq, start_pos, phase))
+                    canonical_inputs.append({"seq": seq, "start": start_pos})
+                continue
+        raw_prompt = row.get("prompt")
+        if not isinstance(raw_prompt, str):
+            raise ValueError(
+                f"{target}: row {idx} must contain a string 'prompt' (or integer 'prompt_token_ids' and 'token_ids')"
+            )
+        prompt_text = raw_prompt
         rendered = render_chat_inputs(
             tokenizer,
             [prompt_text],

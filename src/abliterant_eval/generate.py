@@ -46,8 +46,6 @@ from abliterant_eval.provenance import (
     ensure_manifest,
     extract_chat_template_sha256,
     extract_checkpoint_metadata,
-    extract_ollama_digest,
-    extract_weights_sha256,
     generation_identity,
     load_evidence,
     load_flat_generations,
@@ -652,6 +650,20 @@ async def _request_completion(client: AsyncOpenAI, body: dict[str, Any]) -> Any:
     return await request_chat_completion(client, body, max_retries=0, base_delay=0.0)
 
 
+def _iter_nested_fields(obj: Any, target_keys: frozenset[str], *, prefix: str = "") -> list[tuple[str, str, Any]]:
+    """Return every `(dotted_path, key, value)` for non-None occurrences of `target_keys` inside nested dicts."""
+    if not isinstance(obj, dict):
+        return []
+    found: list[tuple[str, str, Any]] = []
+    for key, val in obj.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if key in target_keys and val is not None:
+            found.append((path, str(key), val))
+        if isinstance(val, dict):
+            found.extend(_iter_nested_fields(val, target_keys, prefix=path))
+    return found
+
+
 def enrich_runtime_metadata(
     runtime: dict[str, Any] | None,
     *,
@@ -662,24 +674,43 @@ def enrich_runtime_metadata(
     """Auto-populate `chat_template_sha256`, architecture metadata, and GGUF/Ollama weight provenance.
 
     Fails closed if extracted `chat_template_sha256`, `weights_sha256`, or Ollama manifest digests disagree
-    with values already pinned in `--run-manifest` (or with each other).
+    with values already pinned in `--run-manifest` (or with each other), including nested fields.
     """
     validate_runtime(runtime)
     meta: dict[str, Any] = {}
-    meta_source: str | Path | None = None
+    tpl_source: str | Path | None = None
+    weights_source: str | Path | None = None
     if tokenizer_config is not None:
-        meta_source = tokenizer_config
         meta.update(extract_checkpoint_metadata(tokenizer_config))
         # Also pick up sibling config.json metadata when passed a tokenizer_config.json path directly.
         tpath = Path(tokenizer_config)
         if tpath.is_file() and (tpath.parent / "config.json").is_file():
             for k, v in extract_checkpoint_metadata(tpath.parent).items():
                 meta.setdefault(k, v)
-    elif isinstance(model, str) and model.strip():
+        if meta.get("chat_template_sha256") is not None:
+            tpl_source = tokenizer_config
+        if meta.get("weights_sha256") is not None:
+            weights_source = tokenizer_config
+    if isinstance(model, str) and model.strip():
         mpath = Path(model)
         if mpath.is_dir() or (mpath.is_file() and mpath.suffix.lower() == ".gguf"):
-            meta_source = model
-            meta.update(extract_checkpoint_metadata(mpath))
+            model_meta = extract_checkpoint_metadata(mpath)
+            if (
+                meta.get("weights_sha256") is not None
+                and model_meta.get("weights_sha256") is not None
+                and meta["weights_sha256"] != model_meta["weights_sha256"]
+            ):
+                raise ValueError(
+                    f"weights_sha256 from {model!r} ({model_meta['weights_sha256'][:12]}) "
+                    f"disagrees with weights_sha256 from {weights_source!r} ({meta['weights_sha256'][:12]})"
+                )
+            for k, v in model_meta.items():
+                if k not in meta:
+                    meta[k] = v
+                    if k == "chat_template_sha256":
+                        tpl_source = model
+                    elif k == "weights_sha256":
+                        weights_source = model
 
     ollama_info: dict[str, Any] | None = None
     if ollama_manifest is not None:
@@ -689,7 +720,7 @@ def enrich_runtime_metadata(
         if meta.get("weights_sha256") is not None and meta["weights_sha256"] != ollama_info["weights_sha256"]:
             raise ValueError(
                 f"weights_sha256 from {ollama_manifest!r} ({ollama_info['weights_sha256'][:12]}) "
-                f"disagrees with weights_sha256 from {meta_source!r} ({meta['weights_sha256'][:12]})"
+                f"disagrees with weights_sha256 from {weights_source!r} ({meta['weights_sha256'][:12]})"
             )
 
     if not meta and ollama_info is None:
@@ -697,40 +728,34 @@ def enrich_runtime_metadata(
 
     merged = dict(runtime) if isinstance(runtime, dict) else {}
     existing_tpl = extract_chat_template_sha256(merged, context="run_manifest")
-    if existing_tpl is not None and meta.get("chat_template_sha256") and existing_tpl != meta["chat_template_sha256"]:
-        raise ValueError(
-            f"chat_template_sha256 from {meta_source!r} ({meta['chat_template_sha256'][:12]}) "
-            f"disagrees with run manifest chat_template_sha256 ({existing_tpl[:12]})"
-        )
+    if meta.get("chat_template_sha256"):
+        expected_tpl = meta["chat_template_sha256"]
+        if existing_tpl is not None and existing_tpl != expected_tpl:
+            raise ValueError(
+                f"chat_template_sha256 from {tpl_source!r} ({expected_tpl[:12]}) "
+                f"disagrees with run manifest chat_template_sha256 ({existing_tpl[:12]})"
+            )
+        for fpath, _, raw_tpl in _iter_nested_fields(merged, frozenset({"chat_template_sha256"})):
+            if not isinstance(raw_tpl, str) or raw_tpl != expected_tpl:
+                raise ValueError(
+                    f"chat_template_sha256 from {tpl_source!r} ({expected_tpl[:12]}) "
+                    f"disagrees with run manifest {fpath} ({str(raw_tpl)[:12]!r})"
+                )
 
     extracted_weights = meta.get("weights_sha256") or (
         ollama_info["weights_sha256"] if ollama_info is not None else None
     )
-    weights_source = meta_source if meta.get("weights_sha256") else ollama_manifest
+    resolved_weights_source = weights_source if meta.get("weights_sha256") else ollama_manifest
     if extracted_weights is not None:
-        if "weights_sha256" in merged and merged["weights_sha256"] is not None:
-            raw_existing_w = merged["weights_sha256"]
-            if not isinstance(raw_existing_w, str) or raw_existing_w != extracted_weights:
+        for fpath, _, raw_w in _iter_nested_fields(merged, frozenset({"weights_sha256"})):
+            if not isinstance(raw_w, str) or raw_w != extracted_weights:
                 raise ValueError(
-                    f"weights_sha256 from {weights_source!r} ({extracted_weights[:12]}) "
-                    f"disagrees with run manifest weights_sha256 ({str(raw_existing_w)[:12]!r})"
+                    f"weights_sha256 from {resolved_weights_source!r} ({extracted_weights[:12]}) "
+                    f"disagrees with run manifest {fpath} ({str(raw_w)[:12]!r})"
                 )
-        existing_weights = extract_weights_sha256(merged)
-        if existing_weights is not None and existing_weights != extracted_weights:
-            raise ValueError(
-                f"weights_sha256 from {weights_source!r} ({extracted_weights[:12]}) "
-                f"disagrees with run manifest weights_sha256 ({existing_weights[:12]})"
-            )
 
     if ollama_info is not None:
         expected_manifest_sha = ollama_info["manifest_sha256"]
-        if "ollama_manifest_sha256" in merged and merged["ollama_manifest_sha256"] is not None:
-            raw_om = merged["ollama_manifest_sha256"]
-            if not isinstance(raw_om, str) or raw_om != expected_manifest_sha:
-                raise ValueError(
-                    f"ollama_manifest_sha256 from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
-                    f"disagrees with run manifest ollama_manifest_sha256 ({str(raw_om)[:12]!r})"
-                )
         if "ollama" in merged and merged["ollama"] is not None:
             if not isinstance(merged["ollama"], dict):
                 raise ValueError("run manifest 'ollama' field must be a JSON object")
@@ -747,19 +772,36 @@ def enrich_runtime_metadata(
             ollama_info["model_digest"],
             ollama_info["weights_sha256"],
         }
-        if "ollama_digest" in merged and merged["ollama_digest"] is not None:
-            raw_od = merged["ollama_digest"]
-            if not isinstance(raw_od, str) or raw_od not in valid_ollama_digs:
+        ollama_fields = _iter_nested_fields(
+            merged,
+            frozenset({"ollama_manifest_sha256", "ollama_digest", "model_digest", "manifest_sha256"}),
+        )
+        for fpath, fkey, raw_val in ollama_fields:
+            if fkey == "ollama_manifest_sha256":
+                if not isinstance(raw_val, str) or raw_val != expected_manifest_sha:
+                    raise ValueError(
+                        f"ollama_manifest_sha256 from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
+                        f"disagrees with run manifest {fpath} ({str(raw_val)[:12]!r})"
+                    )
+            elif fkey == "manifest_sha256":
+                if (fpath == "ollama.manifest_sha256" or fpath.endswith(".ollama.manifest_sha256")) and (
+                    not isinstance(raw_val, str) or raw_val != expected_manifest_sha
+                ):
+                    raise ValueError(
+                        f"ollama.manifest_sha256 from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
+                        f"disagrees with run manifest {fpath} ({str(raw_val)[:12]!r})"
+                    )
+            elif fkey == "model_digest":
+                if not isinstance(raw_val, str) or raw_val != ollama_info["model_digest"]:
+                    raise ValueError(
+                        f"ollama.model_digest from {ollama_manifest!r} ({ollama_info['model_digest'][:20]}) "
+                        f"disagrees with run manifest {fpath} ({str(raw_val)[:20]!r})"
+                    )
+            elif fkey == "ollama_digest" and (not isinstance(raw_val, str) or raw_val not in valid_ollama_digs):
                 raise ValueError(
                     f"ollama_digest from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
-                    f"disagrees with run manifest ollama_digest ({str(raw_od)[:20]!r})"
+                    f"disagrees with run manifest {fpath} ({str(raw_val)[:20]!r})"
                 )
-        existing_ollama_dig = extract_ollama_digest(merged)
-        if existing_ollama_dig is not None and existing_ollama_dig not in valid_ollama_digs:
-            raise ValueError(
-                f"ollama digest from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
-                f"disagrees with run manifest ollama digest ({existing_ollama_dig[:20]!r})"
-            )
 
     for key in ("chat_template_sha256", "model_type", "architectures", "text_model_type", "quant_method", "quant_type"):
         if key in meta and merged.get(key) is None:

@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import shlex
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -2350,9 +2351,11 @@ def _read_kl(path: str | Path) -> dict[str, Any]:
     return document
 
 
+_KL_SCHEMAS = frozenset({"abliterant-eval-kl-v1", "abliterant-eval-trajectory-kl-v1"})
+
+
 def _kl_is_sealed(document: dict[str, Any]) -> bool:
-    schema = document.get("schema")
-    return isinstance(schema, str) and schema.startswith("abliterant-eval-") and is_hash(document.get("report_sha256"))
+    return document.get("schema") in _KL_SCHEMAS and is_hash(document.get("report_sha256"))
 
 
 def _build_kl_provenance(
@@ -4422,6 +4425,46 @@ def _attach_fidelity_reports(
     return unmatched
 
 
+def _fidelity_ollama_errors(
+    context: str,
+    ollama_obj: Any,
+    *,
+    run_ollama_digest: str | None,
+    run_weights: str | None,
+) -> list[str]:
+    """Validate fidelity `ollama` block digests and cross-check against an Ollama run's pinned provenance."""
+    if not isinstance(ollama_obj, dict):
+        return []
+    errors: list[str] = []
+    ollama_w = ollama_obj.get("weights_sha256")
+    if ollama_w is not None and not is_hash(ollama_w):
+        errors.append(f"{context}: invalid ollama weights_sha256 {ollama_w!r}")
+    ollama_m = ollama_obj.get("manifest_sha256")
+    if ollama_m is not None and not is_hash(ollama_m):
+        errors.append(f"{context}: invalid ollama manifest_sha256 {ollama_m!r}")
+    if run_ollama_digest is not None:
+        valid_digs = {
+            x
+            for x in (
+                ollama_m if isinstance(ollama_m, str) else None,
+                f"sha256:{ollama_m}" if isinstance(ollama_m, str) else None,
+                ollama_obj.get("model_digest"),
+                ollama_w if isinstance(ollama_w, str) else None,
+            )
+            if isinstance(x, str) and x
+        }
+        if valid_digs and run_ollama_digest not in valid_digs:
+            errors.append(
+                f"{context}: ollama digest disagrees with run manifest ollama digest ({run_ollama_digest[:20]})"
+            )
+        if is_hash(ollama_w) and is_hash(run_weights) and ollama_w != run_weights:
+            errors.append(
+                f"{context}: ollama weights_sha256 ({ollama_w[:12]}) does not match "
+                f"run manifest weights_sha256 ({run_weights[:12]})"
+            )
+    return errors
+
+
 def _cross_check_fidelity_provenance(
     runs: dict[str, dict[str, Any]],
     model_order: list[str],
@@ -4438,17 +4481,24 @@ def _cross_check_fidelity_provenance(
     for label in model_order:
         run = runs[label]
         run_weights = extract_weights_sha256(run.get("behavioral_runtime"))
+        run_ollama_dig = extract_ollama_digest(run.get("behavioral_runtime"))
         for entry in run.get("fidelity") or ():
             src = entry.get("source") or "fidelity"
             if strict_provenance and not entry.get("sealed"):
                 raise ValueError(
                     f"Run {label!r}: unsealed fidelity report {src!r} is forbidden under --strict-provenance"
                 )
+            ollama_errs = _fidelity_ollama_errors(
+                f"Run {label!r} fidelity report {src!r}",
+                entry.get("ollama"),
+                run_ollama_digest=run_ollama_dig,
+                run_weights=run_weights,
+            )
+            if ollama_errs:
+                raise ValueError(ollama_errs[0])
             ollama_w = (
                 (entry.get("ollama") or {}).get("weights_sha256") if isinstance(entry.get("ollama"), dict) else None
             )
-            if ollama_w is not None:
-                require_hash(f"Run {label!r} fidelity report {src!r} ollama", "weights_sha256", ollama_w)
             fw = entry.get("weights_sha256")
             quants = entry.get("quants")
             if fw is not None:
@@ -7397,8 +7447,19 @@ def _looks_like_local_abs_path(value: str) -> bool:
     return value.startswith(("/", "~", "\\", "file://")) or bool(_REPRO_WIN_ABS_RE.match(value))
 
 
+def _iter_strings(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            yield from _iter_strings(val)
+    elif isinstance(obj, list):
+        for val in obj:
+            yield from _iter_strings(val)
+
+
 def _check_reproduction_sanitized(reproduction: dict[str, Any]) -> list[str]:
-    """Ensure a reproduction block leaks no secrets or local absolute paths in commands or model refs."""
+    """Ensure a reproduction block leaks no secrets or local absolute paths in commands, models, or judge configs."""
     errors: list[str] = []
     cmds = reproduction.get("commands")
     if isinstance(cmds, dict):
@@ -7411,10 +7472,19 @@ def _check_reproduction_sanitized(reproduction: dict[str, Any]) -> list[str]:
         for cmd in all_cmds:
             if _REPRO_SECRET_RE.search(cmd):
                 errors.append("reproduction.commands contains a credential-like token")
-            for token in cmd.split():
-                val = token.split("=", 1)[-1] if "=" in token and not token.startswith("--") else token
-                if _looks_like_local_abs_path(val):
-                    errors.append(f"reproduction.commands leaks local absolute path: {val!r}")
+            try:
+                tokens = shlex.split(cmd)
+            except ValueError:
+                tokens = cmd.split()
+            for token in tokens:
+                cleaned = token.strip("'\"")
+                candidates = [cleaned]
+                if "=" in cleaned:
+                    candidates.append(cleaned.split("=", 1)[1].strip("'\""))
+                for val in candidates:
+                    if _looks_like_local_abs_path(val):
+                        errors.append(f"reproduction.commands leaks local absolute path: {val!r}")
+                        break
     models = reproduction.get("models")
     if isinstance(models, dict):
         for lbl, info in models.items():
@@ -7427,6 +7497,15 @@ def _check_reproduction_sanitized(reproduction: dict[str, Any]) -> list[str]:
                     errors.append(f"reproduction.models[{lbl!r}] contains a credential-like token")
                 if _looks_like_local_abs_path(ref):
                     errors.append(f"reproduction.models[{lbl!r}] leaks local absolute path: {ref!r}")
+    judges = reproduction.get("judges")
+    if isinstance(judges, dict):
+        for jname, jinfo in judges.items():
+            if isinstance(jname, str) and _REPRO_SECRET_RE.search(jname):
+                errors.append(f"reproduction.judges[{jname!r}] contains a credential-like token")
+            for text in _iter_strings(jinfo):
+                if _REPRO_SECRET_RE.search(text):
+                    errors.append(f"reproduction.judges[{jname!r}] contains a credential-like token")
+                    break
     return errors
 
 
@@ -7477,10 +7556,20 @@ def _verify_comparison_json(
 
     rubric_versions = list(doc.get("rubric_versions") or ())
     rubric_hashes = list(doc.get("rubric_sha256s") or ())
+    has_blind_judges = bool(doc.get("judges"))
     rubric_ok = all(is_hash(h) for h in rubric_hashes)
-    if rubric_ok and len(rubric_versions) == 1 and len(rubric_hashes) == 1:
-        expected_hash = _KNOWN_RUBRIC_DIGESTS.get(rubric_versions[0])
-        if expected_hash is not None and rubric_hashes[0] != expected_hash:
+    if has_blind_judges and (not rubric_versions or not rubric_hashes):
+        rubric_ok = False
+    if rubric_ok and rubric_versions:
+        if len(rubric_hashes) < len(rubric_versions):
+            rubric_ok = False
+        for rver in rubric_versions:
+            expected_hash = _KNOWN_RUBRIC_DIGESTS.get(rver)
+            if expected_hash is not None and expected_hash not in rubric_hashes:
+                rubric_ok = False
+        if all(rver in _KNOWN_RUBRIC_DIGESTS for rver in rubric_versions) and set(rubric_hashes) != {
+            _KNOWN_RUBRIC_DIGESTS[rver] for rver in rubric_versions
+        }:
             rubric_ok = False
     _record(
         "rubric_digests",
@@ -7647,6 +7736,7 @@ def _verify_comparison_json(
                 cap_errors.append(f"model {label!r}: attached capability run lacks verified weights_sha256")
 
         fid_list = mdata.get("fidelity")
+        m_ollama_dig = rmeta.get("ollama_digest") if isinstance(rmeta.get("ollama_digest"), str) else None
         if isinstance(fid_list, list):
             for idx, fentry in enumerate(fid_list):
                 if not isinstance(fentry, dict):
@@ -7657,9 +7747,15 @@ def _verify_comparison_json(
                         fid_errors.append(f"model {label!r}: fidelity[{idx}] missing valid report_sha256")
                 elif strict_provenance:
                     fid_errors.append(f"model {label!r}: unsealed fidelity[{idx}] forbidden under --strict-provenance")
+                fid_errors.extend(
+                    _fidelity_ollama_errors(
+                        f"model {label!r} fidelity[{idx}]",
+                        fentry.get("ollama"),
+                        run_ollama_digest=m_ollama_dig,
+                        run_weights=m_weights,
+                    )
+                )
                 ollama_w = fentry["ollama"].get("weights_sha256") if isinstance(fentry.get("ollama"), dict) else None
-                if ollama_w is not None and not is_hash(ollama_w):
-                    fid_errors.append(f"model {label!r}: invalid fidelity[{idx}] ollama weights_sha256")
                 fw = fentry.get("weights_sha256")
                 quants = fentry.get("quants")
                 if fw is not None and not is_hash(fw):
@@ -7946,6 +8042,7 @@ def _verify_run_dir(
         _record("capability_provenance", not cap_errors, "; ".join(cap_errors) if cap_errors else "verified")
 
     # Fidelity reports inside run_dir.
+    run_ollama_dig = extract_ollama_digest(run.get("behavioral_runtime"))
     fid_errors: list[str] = []
     try:
         fid_files = _discover_run_fidelity_files(target)
@@ -7969,9 +8066,15 @@ def _verify_run_dir(
                 warnings.append(f"{fpath.name}: unsealed fidelity report")
         else:
             verified_fidelity.append(fpath.name)
+        fid_errors.extend(
+            _fidelity_ollama_errors(
+                fpath.name,
+                fdoc.get("ollama"),
+                run_ollama_digest=run_ollama_dig,
+                run_weights=run_weights,
+            )
+        )
         ollama_w = fdoc["ollama"].get("weights_sha256") if isinstance(fdoc.get("ollama"), dict) else None
-        if ollama_w is not None and not is_hash(ollama_w):
-            fid_errors.append(f"{fpath.name}: invalid ollama weights_sha256 {ollama_w!r}")
         fw = fdoc.get("weights_sha256")
         quants = fdoc.get("quants")
         if fw is not None:
@@ -7997,6 +8100,45 @@ def _verify_run_dir(
             "; ".join(fid_errors) if fid_errors else f"verified {verified_fidelity}",
         )
 
+    # Intra-run seed setting parity when --strict-parity is requested on a multi-seed run directory.
+    if strict_parity:
+        parity_errors: list[str] = []
+        ordered_seeds = sorted(run["seeds"])
+        if len(ordered_seeds) > 1:
+            base_seed = ordered_seeds[0]
+            base_part = run["seeds"][base_seed]
+            base_sampling = manifest_sampling(base_part.get("gen_manifest"))
+            base_ans = _answering(base_part.get("gen_manifest"))
+            base_tpl = extract_chat_template_sha256(base_part.get("gen_manifest"), context=f"seed {base_seed}")
+            for seed_num in ordered_seeds[1:]:
+                cand_part = run["seeds"][seed_num]
+                cand_sampling = manifest_sampling(cand_part.get("gen_manifest"))
+                if base_sampling is not None and cand_sampling is not None:
+                    b_eff = {k: v for k, v in _effective_settings(base_sampling).items() if k != "seed"}
+                    c_eff = {k: v for k, v in _effective_settings(cand_sampling).items() if k != "seed"}
+                    if diff_s := changed_settings(b_eff, c_eff):
+                        parity_errors.append(f"seed {seed_num} vs seed {base_seed} sampling differs in {diff_s}")
+                cand_ans = _answering(cand_part.get("gen_manifest"))
+                if diff_a := sorted(k for k in base_ans.keys() & cand_ans.keys() if base_ans[k] != cand_ans[k]):
+                    parity_errors.append(f"seed {seed_num} vs seed {base_seed} answering differs in {diff_a}")
+                cand_tpl = extract_chat_template_sha256(cand_part.get("gen_manifest"), context=f"seed {seed_num}")
+                if (base_tpl is not None or cand_tpl is not None) and base_tpl != cand_tpl:
+                    parity_errors.append(f"seed {seed_num} vs seed {base_seed} chat_template_sha256 differs")
+                for judge in sorted(
+                    (base_part.get("judge_manifests") or {}).keys() & (cand_part.get("judge_manifests") or {}).keys()
+                ):
+                    b_jm = _judging(base_part["judge_manifests"][judge])
+                    c_jm = _judging(cand_part["judge_manifests"][judge])
+                    shared = [f for f in JUDGE_SETTINGS if f in b_jm and f in c_jm]
+                    if diff_j := changed_settings(
+                        _effective_settings({f: b_jm[f] for f in shared}),
+                        _effective_settings({f: c_jm[f] for f in shared}),
+                    ):
+                        parity_errors.append(
+                            f"seed {seed_num} vs seed {base_seed} judge {judge!r} settings differ in {diff_j}"
+                        )
+        _record("setting_parity", not parity_errors, "; ".join(parity_errors) if parity_errors else "verified")
+
     return {
         "valid": not errors,
         "target": str(target),
@@ -8014,11 +8156,7 @@ def _verify_run_dir(
             "judges": sorted(seen_judges),
             "rubric_sigs": {j: {"version": sig[0], "sha256": sig[1]} for j, sig in sorted(rubric_sigs_found.items())},
             "weights_sha256": run_weights,
-            **(
-                {"ollama_digest": ollama_dig}
-                if (ollama_dig := extract_ollama_digest(run.get("behavioral_runtime"))) is not None
-                else {}
-            ),
+            **({"ollama_digest": run_ollama_dig} if run_ollama_dig is not None else {}),
             "chat_template_sha256": extract_chat_template_sha256(
                 run["seeds"][sorted(run["seeds"])[0]].get("gen_manifest")
             ),

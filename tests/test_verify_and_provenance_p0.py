@@ -1000,3 +1000,251 @@ def test_generate_cli_and_api_ollama_manifest_binding_compare_and_verify(tmp_pat
     assert main(["verify", str(written["json"]), "--strict-provenance", "--strict-parity", "--json"]) == 0
     v_cmp = json.loads(capsys.readouterr().out)
     assert v_cmp["valid"] is True
+
+
+def test_review_hardening_nested_conflicts_ollama_multilayer_kl_schema_repro_rubric_and_parity(
+    tmp_path: Path, make_mock_server
+):
+    """Regression suite for nested provenance conflicts, multi-layer Ollama manifests, KL schema allowlist,
+    reproduction command sanitization, multi-rubric verification, Ollama fidelity cross-checks, and run-dir parity."""
+    from abliterant_eval.compare import (
+        COMPARISON,
+        _check_reproduction_sanitized,
+        _kl_is_sealed,
+        verify_artifact,
+    )
+    from abliterant_eval.fidelity.parse_kld import KLD_SUMMARY
+    from abliterant_eval.judge import BLIND_RUBRIC_SHA256, BLIND_RUBRIC_V2_SHA256
+    from abliterant_eval.provenance import Report
+
+    tpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    gguf_file = tmp_path / "model-Q4_K_M.gguf"
+    _write_gguf(gguf_file, arch="llama", file_type=15, chat_template=tpl)
+    gguf_sha = hash_file(gguf_file)
+    other_sha = "f" * 64 if gguf_sha != "f" * 64 else "e" * 64
+
+    # 1. Nested contradictory / malformed weights_sha256 & ollama_digest in --run-manifest fail closed.
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest checkpoint\\.weights_sha256"):
+        enrich_runtime_metadata(
+            {"weights_sha256": gguf_sha, "checkpoint": {"weights_sha256": other_sha}},
+            tokenizer_config=gguf_file,
+        )
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest checkpoint\\.weights_sha256"):
+        enrich_runtime_metadata({"checkpoint": {"weights_sha256": 123}}, tokenizer_config=gguf_file)
+
+    om_a = _write_ollama_manifest(tmp_path / "om_a.json", model_sha=gguf_sha, tpl_sha="a" * 64)
+    om_b = _write_ollama_manifest(tmp_path / "om_b.json", model_sha=other_sha, tpl_sha="a" * 64)
+    info_a = ollama_manifest_identity(om_a)
+    info_b = ollama_manifest_identity(om_b)
+    with pytest.raises(ValueError, match="ollama_digest.*disagrees with run manifest settings\\.ollama_digest"):
+        enrich_runtime_metadata(
+            {"ollama_manifest_sha256": info_a["manifest_sha256"], "settings": {"ollama_digest": f"sha256:{'9' * 64}"}},
+            ollama_manifest=om_a,
+        )
+
+    # 2. Passing --tokenizer-config alongside local GGUF --model still extracts & cross-checks GGUF weights_sha256.
+    tok_json = tmp_path / "tokenizer_config.json"
+    tok_json.write_text(json.dumps({"chat_template": "{{ messages }}"}), encoding="utf-8")
+    merged_both = enrich_runtime_metadata(None, model=str(gguf_file), tokenizer_config=str(tok_json))
+    assert merged_both is not None
+    assert merged_both["weights_sha256"] == gguf_sha
+    assert merged_both["chat_template_sha256"] == hashlib.sha256(b"{{ messages }}").hexdigest()
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"weights_sha256": other_sha}, model=str(gguf_file), tokenizer_config=str(tok_json))
+
+    # 3. Ollama OCI manifest hardening: reject duplicate model layers, bad config, and hash projector/adapter layers.
+    om_dup = tmp_path / "om_dup.json"
+    om_dup.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "layers": [
+                    {"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{gguf_sha}"},
+                    {"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{other_sha}"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="multiple.*model"):
+        ollama_manifest_identity(om_dup)
+
+    om_bad_cfg = tmp_path / "om_bad_cfg.json"
+    om_bad_cfg.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "config": "not-an-object",
+                "layers": [{"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{gguf_sha}"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="'config' must be a JSON object"):
+        ollama_manifest_identity(om_bad_cfg)
+
+    om_vlm_1 = tmp_path / "om_vlm_1.json"
+    om_vlm_2 = tmp_path / "om_vlm_2.json"
+    for p, proj_sha in ((om_vlm_1, "1" * 64), (om_vlm_2, "2" * 64)):
+        p.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "layers": [
+                        {"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{gguf_sha}"},
+                        {"mediaType": "application/vnd.ollama.image.projector", "digest": f"sha256:{proj_sha}"},
+                        {"mediaType": "application/vnd.ollama.image.license", "digest": f"sha256:{'3' * 64}"},
+                        {"mediaType": "application/vnd.ollama.image.license", "digest": f"sha256:{'4' * 64}"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+    vlm_1 = ollama_manifest_identity(om_vlm_1)
+    vlm_2 = ollama_manifest_identity(om_vlm_2)
+    assert vlm_1["weights_sha256"] != vlm_2["weights_sha256"]
+    assert vlm_1["weights_sha256"] != gguf_sha
+    assert vlm_1["projector_digests"] == [f"sha256:{'1' * 64}"]
+
+    # 4. _kl_is_sealed rejects sealed non-KL schemas (e.g. smoke report).
+    fake_kl_doc = json.loads(Report("smoke", "abliterant-eval-smoke-v1").text({"models": {"cand": {"kl": 0.01}}}))
+    assert _kl_is_sealed(fake_kl_doc) is False
+
+    # 5. _check_reproduction_sanitized catches --flag=/abs/path, quoted paths, and credential tokens in judges.
+    fake_sk = "sk-" + "z" * 20
+    errs_repro = _check_reproduction_sanitized(
+        {
+            "commands": {
+                "kl": "abliterant-eval kl --base=/mnt/data/base --prompts '/var/tmp/p.jsonl' --out \"/opt/out.json\"",
+            },
+            "models": {"ref": {"requested_models": ["org/m"]}},
+            "judges": {"judge-alpha": {"extra_body": {"note": fake_sk}}},
+        }
+    )
+    assert len(errs_repro) == 4
+
+    # 6. _verify_comparison_json rejects empty rubric_sha256s (with blind judges) and bogus multi-rubric hashes,
+    #    while accepting legitimate mixed blind-rubric-v2 + blind-rubric-v3 comparisons.
+    base_cmp = {
+        "dataset_sha256": "a" * 64,
+        "models": ["ref", "cand"],
+        "reference": "ref",
+        "judges": ["judge-alpha"],
+        "named_judges_separated": True,
+        "per_model": {"ref": {"kl": None, "capability": {}}, "cand": {"kl": None, "capability": {}}},
+    }
+    cmp_empty_rub = tmp_path / "cmp_empty_rub.json"
+    COMPARISON.write(cmp_empty_rub, {**base_cmp, "rubric_versions": ["blind-rubric-v3"], "rubric_sha256s": []})
+    assert verify_artifact(cmp_empty_rub)["valid"] is False
+
+    cmp_bogus_multi = tmp_path / "cmp_bogus_multi.json"
+    COMPARISON.write(
+        cmp_bogus_multi,
+        {
+            **base_cmp,
+            "rubric_versions": ["blind-rubric-v2", "blind-rubric-v3"],
+            "rubric_sha256s": ["0" * 64, "1" * 64],
+        },
+    )
+    assert verify_artifact(cmp_bogus_multi)["valid"] is False
+
+    cmp_valid_multi = tmp_path / "cmp_valid_multi.json"
+    COMPARISON.write(
+        cmp_valid_multi,
+        {
+            **base_cmp,
+            "rubric_versions": ["blind-rubric-v2", "blind-rubric-v3"],
+            "rubric_sha256s": [BLIND_RUBRIC_V2_SHA256, BLIND_RUBRIC_SHA256],
+        },
+    )
+    assert verify_artifact(cmp_valid_multi)["valid"] is True
+
+    # 7. Ollama fidelity mismatch fails closed in compare_runs, verify(run_dir), and verify(comparison.json),
+    #    and verify(run_dir, strict_parity=True) catches intra-run seed sampling drift.
+    items = [{"id": "p1", "source": "s", "prompt": "Explain TCP."}]
+    gen_srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], "Clear answer.")))
+    verdict = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "Ok."})
+    judge_srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], verdict)))
+
+    ref_dir = tmp_path / "ollama_ref_run"
+    cand_dir = tmp_path / "ollama_cand_run"
+    for rdir, mname, om_path in ((ref_dir, "llama3:ref", om_a), (cand_dir, "llama3:cand", om_b)):
+        gout = rdir / "generations.jsonl"
+        asyncio.run(
+            generate_jsonl(
+                model=mname,
+                items=items,
+                out=gout,
+                sampling=SamplingConfig(seed=0),
+                base_url=gen_srv.base_url,
+                ollama_manifest=om_path,
+            )
+        )
+        client = OpenAIJudgeClient(model="judge-alpha", base_url=judge_srv.base_url)
+
+        async def _run_j(c=client, g=gout):
+            try:
+                await judge_jsonl(generations_path=g, client=c, delays=(0.0,))
+            finally:
+                await c.close()
+
+        asyncio.run(_run_j())
+
+    bad_kld = cand_dir / "fidelity_kld.json"
+    KLD_SUMMARY.write(
+        bad_kld,
+        {
+            "model": "llama3:cand",
+            "quants": {"Q4_K_M": {"mean_kld": 0.01, "weights_sha256": gguf_sha}},
+            "ollama": info_a,
+        },
+    )
+    with pytest.raises(ValueError, match="ollama.*disagrees with run manifest"):
+        compare_runs([f"ref={ref_dir}", f"cand={cand_dir}"], reference="ref", strict_provenance=True)
+    assert verify_artifact(cand_dir, strict_provenance=True)["valid"] is False
+    bad_kld.unlink()
+
+    # Matching Ollama fidelity passes cleanly.
+    good_kld = cand_dir / "fidelity_kld.json"
+    KLD_SUMMARY.write(
+        good_kld,
+        {
+            "model": "llama3:cand",
+            "quants": {"Q4_K_M": {"mean_kld": 0.01, "weights_sha256": other_sha}},
+            "ollama": info_b,
+        },
+    )
+    rep_ok = compare_runs(
+        [f"ref={ref_dir}", f"cand={cand_dir}"], reference="ref", strict_provenance=True, bootstrap_resamples=10
+    )
+    written_ok = write_comparison_outputs(rep_ok, tmp_path / "ollama_fid_ok_cmp")
+    assert verify_artifact(cand_dir, strict_provenance=True)["valid"] is True
+    assert verify_artifact(written_ok["json"], strict_provenance=True)["valid"] is True
+
+    # Multi-seed run_dir with mismatched sampling temperature across seeds fails verify(..., strict_parity=True).
+    ms_dir = tmp_path / "multiseed_drift"
+    for s_idx, temp in ((0, 0.0), (1, 0.7)):
+        gpath = ms_dir / f"seed{s_idx}" / "generations.jsonl"
+        asyncio.run(
+            generate_jsonl(
+                model="org/base",
+                items=items,
+                out=gpath,
+                sampling=SamplingConfig(seed=s_idx, temperature=temp),
+                base_url=gen_srv.base_url,
+                runtime={"weights_sha256": "1" * 64},
+            )
+        )
+        client = OpenAIJudgeClient(model="judge-alpha", base_url=judge_srv.base_url)
+
+        async def _j_ms(c=client, g=gpath):
+            try:
+                await judge_jsonl(generations_path=g, client=c, delays=(0.0,))
+            finally:
+                await c.close()
+
+        asyncio.run(_j_ms())
+    assert verify_artifact(ms_dir)["valid"] is True
+    v_ms_parity = verify_artifact(ms_dir, strict_parity=True)
+    assert v_ms_parity["valid"] is False
+    assert any("setting_parity" in err for err in v_ms_parity["errors"])

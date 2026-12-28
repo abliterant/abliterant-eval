@@ -507,39 +507,74 @@ def ollama_manifest_identity(manifest_path: str | Path) -> dict[str, Any]:
         return raw.strip()
 
     config = doc.get("config")
+    if config is not None and not isinstance(config, dict):
+        raise ValueError(f"{target}: Ollama manifest 'config' must be a JSON object")
     config_digest = (
         _normalize_digest(config.get("digest"), "config")
         if isinstance(config, dict) and config.get("digest") is not None
         else None
     )
-    model_digest: str | None = None
+    model_digests: list[str] = []
+    projector_digests: list[str] = []
+    adapter_digests: list[str] = []
     template_digest: str | None = None
     params_digest: str | None = None
     layer_digests: list[dict[str, Any]] = []
     for idx, layer in enumerate(layers):
         if not isinstance(layer, dict):
             raise ValueError(f"{target}: layers[{idx}] must be an object")
-        media = str(layer.get("mediaType") or "")
+        raw_media = layer.get("mediaType")
+        if not isinstance(raw_media, str) or not raw_media.strip():
+            raise ValueError(f"{target}: layers[{idx}] missing nonempty string 'mediaType'")
+        media = raw_media.strip()
         ldig = _normalize_digest(layer.get("digest"), f"layers[{idx}]")
         entry: dict[str, Any] = {"mediaType": media, "digest": ldig}
         if isinstance(layer.get("size"), int) and not isinstance(layer.get("size"), bool):
             entry["size"] = layer["size"]
         layer_digests.append(entry)
         if media == "application/vnd.ollama.image.model":
-            model_digest = ldig
+            model_digests.append(ldig)
+        elif media == "application/vnd.ollama.image.projector":
+            projector_digests.append(ldig)
+        elif media == "application/vnd.ollama.image.adapter":
+            adapter_digests.append(ldig)
         elif media == "application/vnd.ollama.image.template":
+            if template_digest is not None and template_digest != ldig:
+                raise ValueError(f"{target}: Ollama manifest contains conflicting template layers")
             template_digest = ldig
         elif media == "application/vnd.ollama.image.params":
+            if params_digest is not None and params_digest != ldig:
+                raise ValueError(f"{target}: Ollama manifest contains conflicting params layers")
             params_digest = ldig
-    if model_digest is None:
+    if not model_digests:
         raise ValueError(f"{target}: Ollama manifest missing 'application/vnd.ollama.image.model' layer")
-    return {
+    if len(model_digests) > 1:
+        raise ValueError(
+            f"{target}: Ollama manifest contains multiple 'application/vnd.ollama.image.model' layers "
+            f"({len(model_digests)}); cannot unambiguously bind model weights"
+        )
+    model_digest = model_digests[0]
+    if projector_digests or adapter_digests:
+        weight_binding: dict[str, Any] = {"model": model_digest}
+        if projector_digests:
+            weight_binding["projector"] = sorted(projector_digests)
+        if adapter_digests:
+            weight_binding["adapter"] = sorted(adapter_digests)
+        weights_sha256 = hash_json(weight_binding)
+    else:
+        weights_sha256 = model_digest.removeprefix("sha256:")
+    result: dict[str, Any] = {
         "format": "ollama",
         "manifest_sha256": hash_json(doc),
         "config_digest": config_digest,
         "model_digest": model_digest,
-        "weights_sha256": model_digest.removeprefix("sha256:"),
+        "weights_sha256": weights_sha256,
         "template_digest": template_digest,
         "params_digest": params_digest,
         "layers": layer_digests,
     }
+    if projector_digests:
+        result["projector_digests"] = sorted(projector_digests)
+    if adapter_digests:
+        result["adapter_digests"] = sorted(adapter_digests)
+    return result
