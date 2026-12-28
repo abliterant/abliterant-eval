@@ -1050,6 +1050,7 @@ def test_tier1_multi_architecture_end_to_end_pipeline(
             chat_template=arch["chat_template"],
         )
         (log_dir / "kld_Q4_K_M.log").write_text(
+            "llama_model_loader: loaded meta data with 3 key-value pairs and 0 tensors from GLM-4.7-Q4_K_M.gguf\n"
             "Mean PPL(Q): 5.120 ± 0.04\nMean KLD: 0.0210 ± 0.0010\n99.0% KLD: 0.1400\nSame top p: 96.40% ± 0.20%\n",
             encoding="utf-8",
         )
@@ -1113,9 +1114,7 @@ def test_tier1_multi_architecture_end_to_end_pipeline(
     assert v_run["valid"] is True, f"Run dir verify failed for {arch['id']}: {v_run['errors']}"
 
 
-def test_phase4_negative_edge_cases_fake_quant_system_400_and_template_parity(
-    tmp_path: Path, make_mock_server, monkeypatch
-):
+def test_negative_edge_cases_fake_quant_system_400_and_template_parity(tmp_path: Path, make_mock_server, monkeypatch):
     # 1. Fake quantized checkpoint (`quant_method: unknown` + missing `lm_head.weight`) MUST still fail closed!
     fake_q = _write_sharded_checkpoint(
         tmp_path / "fake_quant",

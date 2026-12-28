@@ -1704,7 +1704,7 @@ def test_v1_onnx_mlx_and_vllm_fidelity_name_override_and_hf_snapshot_default(
 
 
 def test_calib_fails_fast_without_vllm_before_tokenizer_or_dataset(tmp_path: Path, monkeypatch):
-    """Finding 2a: fidelity calib without --no-generate fails on missing vLLM before touching tokenizer or datasets."""
+    """fidelity calib without --no-generate fails on missing vLLM before touching tokenizer or datasets."""
     import builtins
 
     from abliterant_eval.cli import main
@@ -1745,7 +1745,7 @@ def test_calib_fails_fast_without_vllm_before_tokenizer_or_dataset(tmp_path: Pat
 
 
 def test_calib_no_generate_writes_calib_and_valid_evalset(backends, tmp_path: Path, monkeypatch):
-    """Finding 2b: fidelity calib --no-generate emits both calib.jsonl and evalset.json usable by fidelity mlx."""
+    """fidelity calib --no-generate emits both calib.jsonl and evalset.json usable by fidelity mlx."""
     rows = [
         {
             "messages": [
@@ -1832,7 +1832,7 @@ def test_calib_no_generate_writes_calib_and_valid_evalset(backends, tmp_path: Pa
 
 
 def test_mlx_and_vllm_n_seq_slicing_and_validation(backends, tmp_path: Path, capsys):
-    """Finding 3: fidelity mlx and vllm support optional --n-seq slicing with >= 1 validation."""
+    """fidelity mlx and vllm support optional --n-seq slicing with >= 1 validation."""
     from abliterant_eval.cli import main
 
     seqs = [[0, 0, 1], [1, 0, 1]]
@@ -1875,7 +1875,7 @@ def test_mlx_and_vllm_n_seq_slicing_and_validation(backends, tmp_path: Path, cap
 
 
 def test_mlx_fidelity_and_kld_clear_cache_per_step_and_on_exit(tmp_path: Path, monkeypatch):
-    """Finding 4a: run_mlx_fidelity and run_mlx_chunk_kld clear MLX cache per sequence/chunk and on normal/error exit."""
+    """run_mlx_fidelity and run_mlx_chunk_kld clear MLX cache per sequence/chunk and on normal/error exit."""
     model_dir = tmp_path / "mlx_model"
     model_dir.mkdir()
     evalset = tmp_path / "evalset.json"
@@ -1966,7 +1966,7 @@ def test_mlx_fidelity_and_kld_clear_cache_per_step_and_on_exit(tmp_path: Path, m
 
 
 def test_mlx_kld_cli_ctx_wiring_and_malformed_quants(tmp_path: Path, monkeypatch, capsys):
-    """Findings 4b & 5a: fidelity mlx-kld exposes --ctx, rejects ctx < 4, and validates --quants as NAME=DIR."""
+    """fidelity mlx-kld exposes --ctx, rejects ctx < 4, and validates --quants as NAME=DIR."""
     from abliterant_eval.cli import main
 
     model_dir = tmp_path / "mlx_model"
@@ -2054,7 +2054,7 @@ def test_mlx_kld_cli_ctx_wiring_and_malformed_quants(tmp_path: Path, monkeypatch
 
 
 def test_fidelity_missing_local_model_raises_crisp_file_not_found(backends, tmp_path: Path, monkeypatch):
-    """Finding 5b: missing local model paths raise crisp FileNotFoundError across mlx, mlx-kld, hf, and onnx."""
+    """Missing local model paths raise crisp FileNotFoundError across mlx, mlx-kld, hf, and onnx."""
     backends.evaluate("mlx", save_ref=True, k=2)
     text_path = tmp_path / "corpus.txt"
     text_path.write_text("0 1 0 1 0 1 0 1", encoding="utf-8")
@@ -2262,7 +2262,7 @@ def test_qwen4_trust_remote_code_and_device_map_across_kl_and_hf_fidelity(tmp_pa
     )
     assert res_default["trust_remote_code"] is False
     assert res_default["device_map"] is None
-    assert all("trust_remote_code" not in c for c in calls["config"] + calls["model"] + calls["tokenizer"])
+    assert all(c.get("trust_remote_code") is False for c in calls["config"] + calls["model"] + calls["tokenizer"])
     assert all(c["device_map"] == "cpu" for c in calls["model"])
     assert seen_devices == ["cuda:1", "cuda:1"]  # used input_embedding_device, NOT visual's cuda:0
 
@@ -2478,7 +2478,7 @@ def test_qwen4_kl_reasoning_effort_uses_tokenize_true_directly_and_rejects_confl
 
 
 def test_qwen4_multidevice_hf_fidelity_and_trajectory_kl_respect_output_logits_device(tmp_path: Path, monkeypatch):
-    """Reviewer HIGH #1 & #2: sharded embed_tokens != lm_head devices succeed in hf_fidelity (save_ref + eval + MPS) and trajectory_kl."""
+    """Sharded embed_tokens != lm_head devices succeed in hf_fidelity (save_ref + eval + MPS) and trajectory_kl."""
 
     class StrictDeviceTensor(np.ndarray):
         device: str = "cpu"
@@ -2754,11 +2754,11 @@ def test_qwen4_calib_trust_remote_code_opt_in_and_fail_closed(tmp_path: Path, mo
     monkeypatch.setitem(sys.modules, "transformers", NS(AutoTokenizer=NS(from_pretrained=fake_tok)))
     monkeypatch.setitem(sys.modules, "vllm", NS(LLM=fake_llm, SamplingParams=dict))
 
-    # Default (False): neither AutoTokenizer nor vLLM gets trust_remote_code=True
+    # Default (False): both AutoTokenizer and vLLM receive explicit trust_remote_code=False (never omitted/prompting)
     stats_default = build_calibration_and_evalset(model="org/m", out=tmp_path / "cal_default", n=2, n_eval=1)
     assert stats_default["trust_remote_code"] is False
-    assert "trust_remote_code" not in tok_calls[-1]
-    assert "trust_remote_code" not in llm_calls[-1]
+    assert tok_calls[-1].get("trust_remote_code") is False
+    assert llm_calls[-1].get("trust_remote_code") is False
 
     # Opt-in (True): both AutoTokenizer and vLLM receive trust_remote_code=True
     stats_trc = build_calibration_and_evalset(

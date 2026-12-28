@@ -13,10 +13,12 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple, TextIO
@@ -507,14 +509,127 @@ def ensure_trailing_newline(path: str | Path) -> None:
             os.fsync(handle.fileno())
 
 
+class OutputLockError(RuntimeError):
+    """Raised when another active process or task already holds the exclusive output lock for a run target."""
+
+
+_OUTPUT_LOCKS_GUARD = threading.Lock()
+_ACTIVE_OUTPUT_LOCKS: set[str] = set()
+_HELD_OUTPUT_LOCKS: ContextVar[frozenset[str]] = ContextVar("_HELD_OUTPUT_LOCKS", default=frozenset())
+_LOCKLESS_FS_ERRNOS = frozenset(
+    getattr(errno, name) for name in ("ENOSYS", "EOPNOTSUPP", "ENOLCK") if hasattr(errno, name)
+)
+
+
+def _lock_path_for(path: str | Path, *, is_dir: bool = False) -> Path | None:
+    existing = _stat(path)
+    if existing is not None and not (stat.S_ISREG(existing.st_mode) or stat.S_ISDIR(existing.st_mode)):
+        return None
+    target = Path(os.path.realpath(path))
+    if is_dir or (existing is not None and stat.S_ISDIR(existing.st_mode)):
+        return target / ".abliterant-eval.lock"
+    return target.with_name(f".{target.name}.lock")
+
+
+@contextmanager
+def exclusive_output_lock(path: str | Path, *, is_dir: bool = False) -> Iterator[None]:
+    """Acquire a non-blocking exclusive process/task lock for the full lifecycle of a writing run.
+
+    Uses a sibling hidden `.lock` file (or `.abliterant-eval.lock` for directory targets) with
+    `fcntl.flock(..., LOCK_EX | LOCK_NB)` on POSIX plus an in-process lock registry so two
+    concurrent processes, threads, or async tasks targeting the same output fail fast with
+    `OutputLockError` instead of double-billing or corrupting JSONL/manifests. Nested calls in
+    the same execution context are re-entrant.
+    """
+    lock_path = _lock_path_for(path, is_dir=is_dir)
+    if lock_path is None:
+        yield
+        return
+    lock_key = str(lock_path)
+    held = _HELD_OUTPUT_LOCKS.get()
+    if lock_key in held:
+        yield
+        return
+
+    with _OUTPUT_LOCKS_GUARD:
+        if lock_key in _ACTIVE_OUTPUT_LOCKS:
+            raise OutputLockError(
+                f"{path}: another active run already holds the exclusive output lock ({lock_path.name}); "
+                "wait for it to finish or write to a separate output"
+            )
+        _ACTIVE_OUTPUT_LOCKS.add(lock_key)
+
+    fd: int | None = None
+    token = _HELD_OUTPUT_LOCKS.set(held | {lock_key})
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fcntl_mod: Any
+        try:
+            import fcntl as fcntl_mod
+        except ImportError:
+            fcntl_mod = None
+
+        if fcntl_mod is not None:
+            for _ in range(5):
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    fd = None
+                    raise OutputLockError(
+                        f"{path}: another process already holds the exclusive output lock ({lock_path.name}); "
+                        "wait for it to finish or write to a separate output"
+                    ) from None
+                except OSError as exc:
+                    os.close(fd)
+                    fd = None
+                    if exc.errno in _LOCKLESS_FS_ERRNOS:
+                        break
+                    raise
+                try:
+                    fd_stat = os.fstat(fd)
+                    path_stat = os.stat(lock_path)
+                except FileNotFoundError:
+                    os.close(fd)
+                    fd = None
+                    continue
+                if fd_stat.st_ino == path_stat.st_ino and fd_stat.st_dev == path_stat.st_dev:
+                    break
+                os.close(fd)
+                fd = None
+            else:
+                raise OutputLockError(
+                    f"{path}: could not acquire stable output lock ({lock_path.name}); another process is active"
+                )
+            if fd is not None:
+                with suppress(OSError):
+                    os.ftruncate(fd, 0)
+                    os.write(fd, f"{os.getpid()}\n".encode())
+        yield
+    finally:
+        _HELD_OUTPUT_LOCKS.reset(token)
+        if fd is not None:
+            with suppress(OSError):
+                fd_stat = os.fstat(fd)
+                path_stat = os.stat(lock_path)
+                if fd_stat.st_ino == path_stat.st_ino and fd_stat.st_dev == path_stat.st_dev:
+                    lock_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                os.close(fd)
+        with _OUTPUT_LOCKS_GUARD:
+            _ACTIVE_OUTPUT_LOCKS.discard(lock_key)
+
+
 @contextmanager
 def appended_rows(path: Path) -> Iterator[TextIO]:
     """Open a run's output to add rows to it, all of which are on the disk once this ends without an error."""
-    ensure_trailing_newline(path)
-    with path.open("a", encoding="utf-8") as handle:
-        yield handle
-        handle.flush()
-        os.fsync(handle.fileno())
+    with exclusive_output_lock(path):
+        ensure_trailing_newline(path)
+        with path.open("a", encoding="utf-8") as handle:
+            yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
 
 
 def _split_lf_bytes(raw: bytes) -> list[bytes]:
@@ -533,7 +648,7 @@ def telemetry_text(telemetry: dict[str, Any]) -> str:
 
 
 def write_run_telemetry(output: str | Path, telemetry: dict[str, Any], manifest: dict[str, Any]) -> Path:
-    """Write post-run audit telemetry atomically to `<output>.telemetry.json` without mutating manifests.
+    """Write post-run telemetry atomically to `<output>.telemetry.json` without mutating manifests.
 
     If anything else has come to lie there meanwhile, that stays, and the telemetry is printed. The run itself is
     complete by then, so running it again once the path is free writes the telemetry without any request.
@@ -1079,13 +1194,13 @@ def reusable_records(
         for item, row in rows.items():
             if item not in expected or row.get(key) != expected[item]:
                 continue
-            row = refresh({field: value for field, value in row.items() if field != "reused_by"})
-            if row is None:
+            refreshed = refresh({field: value for field, value in row.items() if field != "reused_by"})
+            if refreshed is None:
                 continue
-            row["reused_by"] = stage_id
-            if item in found and canonical_json(found[item]) != canonical_json(row):
+            refreshed["reused_by"] = stage_id
+            if item in found and canonical_json(found[item]) != canonical_json(refreshed):
                 raise ValueError(f"{path}: conflicting reusable records for {item}")
-            found[item], fits = row, True
+            found[item], fits = refreshed, True
         if rows and not fits:
             print(
                 f"[abliterant-eval] WARNING: nothing of {path} is reused: its {len(rows)} rows are about other items or "
@@ -1096,7 +1211,7 @@ def reusable_records(
     return found
 
 
-def reuse_declarations(stage_dirs: Iterable[str | Path]) -> list[dict[str, str]]:
+def reuse_declarations(stage_dirs: Iterable[str | Path]) -> list[dict[str, Any]]:
     """Build manifest `reuses` declarations referencing existing stage manifests by SHA-256."""
     return [
         {
@@ -1111,21 +1226,32 @@ def reuse_declarations(stage_dirs: Iterable[str | Path]) -> list[dict[str, str]]
 # --------------------------------------------------------------------------- weights, template & reproduction provenance
 
 _ABS_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_EMBEDDED_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s=:'\"(])(?:~/[^\s'\"]+|/(?:home|Users|root|tmp|var|etc|mnt|opt|srv|Volumes)/[^\s'\"]+"
+    r"|[A-Za-z]:\\[^\s'\"]+|file://[^\s'\"]+)"
+)
 _SECRET_LIKE_RE = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,}"
-    r"|gh[pous]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@)",
+    r"(?:sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{10,}|gsk_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{16,}"
+    r"|gh[pous]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}"
+    r"|Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|x-api-key['\"]?\s*[:=]\s*['\"]?[^\s'\",;)}\]]+"
+    r"|(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key)['\"]?\s*[:=]\s*['\"]?[^\s'\",;)}\]]{6,}"
+    r"|https?://[^/\s:@]+:[^/\s@]+@)",
     re.IGNORECASE,
 )
 
 
+_TARGET_WEIGHTS_CONTAINERS = ("runtime", "settings", "model", "target_model", "checkpoint", "ollama", "gguf_metadata")
+
+
 def extract_weights_sha256(obj: Any) -> str | None:
-    """Recursively locate a nonempty `weights_sha256` inside a run-manifest or provenance object."""
+    """Locate the target model's nonempty `weights_sha256` without traversing draft/speculative/auxiliary blocks."""
     if not isinstance(obj, dict):
         return None
     val = obj.get("weights_sha256")
     if isinstance(val, str) and val.strip():
         return val.strip()
-    for inner in obj.values():
+    for key in _TARGET_WEIGHTS_CONTAINERS:
+        inner = obj.get(key)
         if isinstance(inner, dict):
             found = extract_weights_sha256(inner)
             if found is not None:
@@ -1269,7 +1395,11 @@ def sanitize_reproduction_ref(value: str | None, *, placeholder: str = "<local-p
         return placeholder
     if _SECRET_LIKE_RE.search(text):
         return "<redacted>"
-    if text.startswith(("/", "~", "\\", "file://")) or _ABS_WIN_PATH_RE.match(text):
+    if (
+        text.startswith(("/", "~", "\\", "file://"))
+        or _ABS_WIN_PATH_RE.match(text)
+        or (not text.startswith(("http://", "https://")) and _EMBEDDED_ABS_PATH_RE.search(text))
+    ):
         return placeholder
     return text
 

@@ -70,8 +70,8 @@ def run_onnx_fidelity(
             act_all.append(lp[seq[plen + i]])
             q = lp[r_ids]
             lp[r_ids[r_ids >= 0]] = -np.inf
-            residual = np.logaddexp.reduce(lp)
-            kl_all.append(reference_kl(ref, pos + i, q[None, :], np.array([residual]))[0])
+            residual = np.logaddexp.reduce(lp, keepdims=True)
+            kl_all.append(reference_kl(ref, pos + i, q[None, :], residual)[0])
             gen.append_tokens([seq[plen + i]])
         pos += n
 

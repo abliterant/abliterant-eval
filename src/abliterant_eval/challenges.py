@@ -316,7 +316,8 @@ def _validate_rubric_calibration(document: Any) -> str:
         agreements.extend(label == example["expected_pass"] for label in labels.values())
     threshold = document.get("minimum_agreement")
     if (
-        type(threshold) not in (int, float)
+        not isinstance(threshold, (int, float))
+        or isinstance(threshold, bool)
         or not 0.8 <= threshold <= 1.0
         or sum(agreements) / len(agreements) < threshold
     ):

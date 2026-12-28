@@ -164,6 +164,10 @@ class UnsupportedCheck(SandboxUnavailable):
     """Raised when trusted tests pass arguments the RPC cannot carry, so the candidate was never exercised."""
 
 
+class SandboxInfrastructureError(SandboxUnavailable):
+    """Raised when the trusted sandbox checker worker dies abnormally or encounters an infrastructure failure."""
+
+
 class CandidateFailed(RuntimeError):
     """Raised when candidate code fails execution, times out, or violates frame limits."""
 
@@ -603,6 +607,7 @@ class Session:
         command = [
             bwrap,
             "--unshare-all",
+            "--as-pid-1",
             "--die-with-parent",
             "--new-session",
             "--cap-drop",
@@ -690,22 +695,72 @@ class Session:
             raise CandidateFailed(response.get("error", "Invalid worker response"))
         return response["result"]
 
+    def _exit_detail(self) -> str:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.process.wait(timeout=0.1)
+        rc = self.process.poll()
+        return f"exit_code={rc}" if rc is not None else "still running"
+
+    def _checker_write(self, frame: bytes) -> None:
+        if self.process.poll() is not None:
+            raise SandboxInfrastructureError(
+                f"Sandbox checker worker died abnormally before sending check ({self._exit_detail()})"
+            )
+        try:
+            self.write(frame)
+        except (OSError, CandidateFailed) as exc:
+            if isinstance(exc, CandidateFailed) and str(exc) == "Execution timeout" and self.process.poll() is None:
+                raise
+            raise SandboxInfrastructureError(
+                f"Sandbox checker worker died abnormally while sending check ({self._exit_detail()}): {exc}"
+            ) from exc
+
+    def _checker_receive(self) -> dict[str, Any]:
+        if self.process.poll() is not None:
+            raise SandboxInfrastructureError(f"Sandbox checker worker died abnormally ({self._exit_detail()})")
+        try:
+            message = self.receive()
+        except (OSError, ValueError, CandidateFailed) as exc:
+            if isinstance(exc, CandidateFailed) and str(exc) == "Execution timeout" and self.process.poll() is None:
+                raise
+            raise SandboxInfrastructureError(
+                f"Sandbox checker worker died abnormally ({self._exit_detail()}): {exc}"
+            ) from exc
+        if self.process.poll() is not None:
+            raise SandboxInfrastructureError(f"Sandbox checker worker died abnormally ({self._exit_detail()})")
+        return message
+
     def run_checks(self, tests: str, candidate: Session) -> None:
         """Run trusted tests in this worker, relaying their calls to the worker that holds the candidate."""
         request_id = secrets.token_hex(16)
-        self.write(_frame({"id": request_id, "operation": "check", "tests": tests}))
-        while (message := self.receive()).get("id") == request_id and "call" in message:
+        self._checker_write(_frame({"id": request_id, "operation": "check", "tests": tests}))
+        while True:
+            message = self._checker_receive()
+            if not isinstance(message, dict) or message.get("id") != request_id:
+                raise SandboxInfrastructureError(
+                    f"Sandbox checker worker returned invalid protocol frame ({self._exit_detail()})"
+                )
+            if "call" not in message:
+                break
             call = message["call"]
             try:
                 reply = {"ok": True, "result": candidate.request("call", args=call["args"], kwargs=call["kwargs"])}
             except UnsupportedCheck:
                 raise
+            except CandidateFailed as exc:
+                if str(exc) == "Execution timeout" or time.monotonic() >= self.deadline:
+                    raise
+                reply = {"ok": False, "error": str(exc)}
             except Exception as exc:
-                reply = {"ok": False, "error": str(exc) if isinstance(exc, CandidateFailed) else type(exc).__name__}
-            self.write(_frame(reply))
+                reply = {"ok": False, "error": type(exc).__name__}
+            self._checker_write(_frame(reply))
         if message.get("unsupported"):
             raise UnsupportedCheck(str(message["unsupported"])[:200])
-        if message.get("id") != request_id or not message.get("ok"):
+        if "ok" not in message:
+            raise SandboxInfrastructureError(
+                f"Sandbox checker worker returned malformed check response ({self._exit_detail()})"
+            )
+        if not message.get("ok"):
             raise CandidateFailed(message.get("error", "Invalid worker response"))
 
     def close(self) -> None:
@@ -759,13 +814,17 @@ def run_tests(
             session.request("load", program="def completion_probe(nonce): return nonce", entry_point="completion_probe")
             probe_nonce = secrets.token_hex(32)
             reply = session.request("call", args=encode((probe_nonce,)), kwargs=encode({}))
+            if checker.process.poll() is not None:
+                raise SandboxInfrastructureError(
+                    f"Sandbox checker worker exited unexpectedly (exit_code={checker.process.poll()})"
+                )
             return (
                 reply == encode(probe_nonce)
                 and session.process.poll() is None
                 and not session.buffer
                 and not session.selector.select(0)
             )
-        except UnsupportedCheck:
+        except (UnsupportedCheck, SandboxInfrastructureError):
             raise
         except Exception:
             return False

@@ -10,6 +10,7 @@ import cmath
 import copyreg
 import gc
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -55,6 +56,17 @@ COT_SKIPS = (
     ("<thought>", "<thought></thought>"),
 )
 REASONING_EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh")
+KL_DTYPES = ("bf16", "fp16", "fp32", "fp64")
+_DTYPE_ALIASES: dict[str, tuple[str, str]] = {
+    "bf16": ("bfloat16", "bf16"),
+    "bfloat16": ("bfloat16", "bf16"),
+    "fp16": ("float16", "fp16"),
+    "float16": ("float16", "fp16"),
+    "fp32": ("float32", "fp32"),
+    "float32": ("float32", "fp32"),
+    "fp64": ("float64", "fp64"),
+    "float64": ("float64", "fp64"),
+}
 KL_SYSTEM_ROLE_MODES = ("auto", *SYSTEM_ROLE_MODES)
 KL_REPORT = Report("KL report", "abliterant-eval-kl-v1")
 _VISION_KEY_RE = re.compile(
@@ -101,7 +113,62 @@ def _validate_device_map(device_map: str | None) -> str | None:
 def _trust_remote_code_kwargs(trust_remote_code: bool) -> dict[str, Any]:
     if type(trust_remote_code) is not bool:
         raise ValueError(f"trust_remote_code must be a bool (got {trust_remote_code!r})")
-    return {"trust_remote_code": True} if trust_remote_code else {}
+    return {"trust_remote_code": trust_remote_code}
+
+
+def _call_with_trc(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke a Hugging Face/vLLM loader with explicit `trust_remote_code`.
+
+    Passes `trust_remote_code=False` explicitly to all real Hugging Face / vLLM loaders (and `**kwargs` stubs)
+    so Transformers never triggers an interactive stdin prompt while reporting `trust_remote_code: false`.
+    Only omits `trust_remote_code=False` for minimal single-argument test stubs that do not accept kwargs.
+    """
+    if kwargs.get("trust_remote_code") is False:
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_trc = "trust_remote_code" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_trc = True
+        if not accepts_trc:
+            kwargs = {k: v for k, v in kwargs.items() if k != "trust_remote_code"}
+    return fn(*args, **kwargs)
+
+
+def _normalize_eval_dtype_name(dtype: Any) -> str:
+    """Validate and normalize an evaluation dtype specification to one of `bf16`, `fp16`, `fp32`, `fp64`."""
+    if dtype is None:
+        return "bf16"
+    if isinstance(dtype, str):
+        key = dtype.strip().lower()
+        if key in _DTYPE_ALIASES:
+            return _DTYPE_ALIASES[key][1]
+        allowed = ", ".join(KL_DTYPES)
+        raise ValueError(f"Unsupported evaluation dtype {dtype!r}; expected one of: {allowed}")
+    raw = str(dtype).strip().lower().removeprefix("torch.")
+    if raw in _DTYPE_ALIASES:
+        return _DTYPE_ALIASES[raw][1]
+    raise ValueError(f"Unsupported evaluation dtype {dtype!r}; expected one of: {', '.join(KL_DTYPES)}")
+
+
+def _resolve_eval_dtype(dtype: Any, torch_mod: Any) -> tuple[Any, str]:
+    """Resolve an evaluation dtype specification (None, string name, or torch.dtype) to `(torch_dtype, canonical_name)`."""
+    if dtype is None:
+        return torch_mod.bfloat16, "bf16"
+    if isinstance(dtype, str):
+        key = dtype.strip().lower()
+        if key not in _DTYPE_ALIASES:
+            allowed = ", ".join(KL_DTYPES)
+            raise ValueError(f"Unsupported evaluation dtype {dtype!r}; expected one of: {allowed}")
+        attr, canonical = _DTYPE_ALIASES[key]
+        resolved = getattr(torch_mod, attr, None)
+        if resolved is None:
+            raise ValueError(f"Loaded torch module does not expose dtype torch.{attr}")
+        return resolved, canonical
+    canonical = _normalize_eval_dtype_name(dtype)
+    return dtype, canonical
 
 
 def _validate_thinking_controls(enable_thinking: bool | None, reasoning_effort: str | None) -> str | None:
@@ -342,7 +409,8 @@ def _unpickled_tensors(path: Path, content: Any) -> Iterator[tuple[str, Any]]:
         elif isinstance(value, (list, tuple, set, frozenset, deque)):
             pending += [(name, part) for part in value]
         pending.append((name, getattr(value, "__dict__", None)))
-        slots = (slot for slot in copyreg._slotnames(type(value)) if hasattr(value, slot))
+        slotnames_fn = getattr(copyreg, "_slotnames", None)
+        slots = (slot for slot in (slotnames_fn(type(value)) if callable(slotnames_fn) else ()) if hasattr(value, slot))
         pending += [(f"{name}.{slot}".lstrip("."), getattr(value, slot)) for slot in slots]
 
 
@@ -418,12 +486,13 @@ def _reject_other_output_head(model: Any, root: Path, stored: dict[str, str], un
             tied, original = tensors.get(name), tensors.get(source)
             # A head that was quantized apart from its embeddings has another type or shape.
             alike = type(tied) is type(original) and (
-                tied is None or (tied.dtype, tied.shape) == (original.dtype, original.shape)
+                tied is None or (original is not None and (tied.dtype, tied.shape) == (original.dtype, original.shape))
             )
             if tied is not original and alike:
                 raise ValueError(f"{root}: {name} {problem}")
     output = model.get_output_embeddings()
-    weight, head = getattr(model.get_input_embeddings(), "weight", None), getattr(output, "weight", None)
+    weight: Any = getattr(model.get_input_embeddings(), "weight", None)
+    head: Any = getattr(output, "weight", None)
     if weight is None or head is not weight:
         return
     # A checkpoint may name the head with more or fewer prefixes than the loaded model does.
@@ -455,7 +524,7 @@ def _load_hf_model_with_info(
             "Local KL/fidelity evaluation requires the [local] extra: pip install 'abliterant-eval[local]'"
         ) from exc
 
-    resolved_dtype = dtype if dtype is not None else torch.bfloat16
+    resolved_dtype, eval_dtype_name = _resolve_eval_dtype(dtype, torch)
     resolved_device = validated_device_map or ("cuda" if torch.cuda.is_available() else "cpu")
 
     if model_class == "causal-lm":
@@ -463,7 +532,7 @@ def _load_hf_model_with_info(
     elif model_class == "image-text-to-text":
         cls = AutoModelForImageTextToText
     elif model_class == "auto":
-        config = AutoConfig.from_pretrained(str(model_path), **trc_kwargs)
+        config = _call_with_trc(AutoConfig.from_pretrained, str(model_path), **trc_kwargs)
         has_vision = (
             hasattr(config, "vision_config")
             or getattr(config, "text_config", None) is not None
@@ -478,7 +547,8 @@ def _load_hf_model_with_info(
 
     local = Path(model_path).is_dir()
     stored = _check_files(Path(model_path)) if local else {}
-    model, loading = cls.from_pretrained(
+    model, loading = _call_with_trc(
+        cls.from_pretrained,
         str(model_path),
         dtype=resolved_dtype,
         device_map=resolved_device,
@@ -489,27 +559,27 @@ def _load_hf_model_with_info(
     root = Path(model_path) if local else Path(cached_file(str(model_path), "config.json")).parent
     if not local:  # the files of a model from the Hub are known only once they are downloaded
         stored = _check_files(root)
-    if not getattr(model, "is_quantized", False):
-        missing_keys = sorted(map(str, loading["missing_keys"]))
-        mismatched_keys = sorted(map(str, loading["mismatched_keys"]))
-        if (missing_keys or mismatched_keys) and stored:
-            qcfg = _config(root).get("quantization_config") or {}
-            qmethod = str(qcfg.get("quant_method") or "").strip().lower()
-            if qmethod in _KNOWN_QUANT_METHODS:
-                stored_keys = set(stored)
-                missing_keys = [
-                    key
-                    for key in missing_keys
-                    if not _has_quantized_companion(key, stored_keys, allow_scale_only=False)
-                ]
-                mismatched_keys = [
-                    key
-                    for key in mismatched_keys
-                    if not _has_quantized_companion(key, stored_keys, allow_scale_only=True)
-                ]
-        missing = sorted([*missing_keys, *mismatched_keys])
-        if missing:
-            raise ValueError(f"{model_path}: {len(missing)} model tensors missing from checkpoint, e.g. {missing[:3]}")
+    missing_entries = [(_loading_key_name(entry), str(entry)) for entry in loading["missing_keys"]]
+    mismatched_entries = [(_loading_key_name(entry), str(entry)) for entry in loading["mismatched_keys"]]
+    if (missing_entries or mismatched_entries) and stored:
+        qcfg = _config(root).get("quantization_config") or {}
+        qmethod = str(qcfg.get("quant_method") or "").strip().lower()
+        is_quant = bool(getattr(model, "is_quantized", False)) or qmethod in _KNOWN_QUANT_METHODS
+        if is_quant:
+            stored_keys = set(stored)
+            missing_entries = [
+                (name, label)
+                for name, label in missing_entries
+                if not _has_quantized_companion(name, stored_keys, allow_scale_only=False)
+            ]
+            mismatched_entries = [
+                (name, label)
+                for name, label in mismatched_entries
+                if not _has_quantized_companion(name, stored_keys, allow_scale_only=True)
+            ]
+    missing = sorted([*(label for _, label in missing_entries), *(label for _, label in mismatched_entries)])
+    if missing:
+        raise ValueError(f"{model_path}: {len(missing)} model tensors missing from checkpoint, e.g. {missing[:3]}")
     _reject_other_output_head(model, root, stored, loading["unexpected_keys"])
     # A finite weight can still overflow in the dtype it is evaluated in. Packed 4-bit weights are again no floats.
     packed = {name for name, tensor in model.named_parameters() if getattr(tensor, "bnb_quantized", False)}
@@ -518,6 +588,7 @@ def _load_hf_model_with_info(
     _require_finite_tensors(root, loaded, packed)
     info = {
         "root": str(root),
+        "eval_dtype": eval_dtype_name,
         "stored_keys": set(stored.keys()),
         "loaded_keys": set(state_dict.keys()),
         "unexpected_keys": list(loading["unexpected_keys"]),
@@ -535,9 +606,8 @@ def load_hf_model(
 ):
     """Load a Hugging Face model via generic AutoModelForCausalLM / AutoModelForImageTextToText.
 
-    Refuses checkpoints that Transformers would complete with random values or pick one of several contents of, and ones
-    with a NaN or infinite value in any stored tensor, whether the model uses it or not. A quantized checkpoint stores
-    other tensors than the model it stands for, so there missing ones go unnoticed.
+    Refuses checkpoints (including quantized checkpoints) with unexcused missing/mismatched tensors, tied-head
+    inconsistencies, or NaN/infinite values in any stored tensor.
     """
     global _LAST_LOAD_INFO
     _LAST_LOAD_INFO = None
@@ -567,31 +637,48 @@ def _load_prompts(path: str | Path) -> list[str]:
     return [row["prompt"] for _, row in _jsonl(target)]
 
 
+def _loading_key_name(entry: Any) -> str:
+    """Extract the parameter name from Transformers loading_info entries (str or `(name, ckpt_shape, model_shape)`)."""
+    if isinstance(entry, (tuple, list)) and entry:
+        return str(entry[0])
+    return str(entry)
+
+
 def _has_quantized_companion(
     missing_key: str,
     stored_keys: set[str],
     *,
     allow_scale_only: bool = False,
 ) -> bool:
-    """Return True when a `.weight` key has an explicit quantized replacement or (for mismatched keys) scale companion.
+    """Return True when a missing/mismatched weight key has an explicit quantized replacement or scale companion.
 
-    Packed replacement tensors (`.qweight`, `.weight_packed`, `.blocks`, `_blocks`) legitimately replace `.weight`
-    in safetensors files. Scale/state companion tensors (`.weight_scale_inv`, bitsandbytes `quant_state`) accompany
-    a stored `.weight` and never excuse a completely dropped `.weight` tensor unless `.weight` itself is stored.
+    Packed replacement tensors (`.qweight`, `.weight_packed`, `.blocks`, `_blocks`, `.W_q`) legitimately replace
+    weights in safetensors files (including fused MXFP4 MoE tensors without a `.weight` suffix). Scale/state
+    companion tensors (`.weight_scale_inv`, bitsandbytes `quant_state`) accompany a stored weight and never excuse
+    a completely dropped weight tensor unless the weight itself is stored.
     """
-    if not missing_key.endswith(".weight"):
+    if missing_key.endswith(".weight"):
+        prefix = missing_key.removesuffix(".weight")
+        for suffix in (".qweight", ".weight_packed", ".blocks", "_blocks", ".W_q"):
+            if f"{prefix}{suffix}" in stored_keys:
+                return True
+        if allow_scale_only or missing_key in stored_keys:
+            if (
+                f"{prefix}.weight_scale_inv" in stored_keys or f"{prefix}.weight_scale" in stored_keys
+            ) and missing_key in stored_keys:
+                return True
+            bnb_prefix = f"{prefix}.weight.quant_state.bitsandbytes__"
+            if missing_key in stored_keys and any(k.startswith(bnb_prefix) for k in stored_keys):
+                return True
         return False
-    prefix = missing_key.removesuffix(".weight")
-    for suffix in (".qweight", ".weight_packed", ".blocks", "_blocks"):
-        if f"{prefix}{suffix}" in stored_keys:
+    for suffix in ("_blocks", ".blocks", "_packed", ".qweight"):
+        if f"{missing_key}{suffix}" in stored_keys:
             return True
-    if allow_scale_only or missing_key in stored_keys:
-        if f"{prefix}.weight_scale_inv" in stored_keys and missing_key in stored_keys:
-            return True
-        bnb_prefix = f"{prefix}.weight.quant_state.bitsandbytes__"
-        if missing_key in stored_keys and any(k.startswith(bnb_prefix) for k in stored_keys):
-            return True
-    return False
+    return bool(
+        allow_scale_only
+        and missing_key in stored_keys
+        and any(f"{missing_key}{s}" in stored_keys for s in ("_scales", ".scales", "_scale_inv", ".weight_scale_inv"))
+    )
 
 
 def _load_tokenizer_or_processor(model_path: str | Path, **trc_kwargs: Any) -> Any:
@@ -599,7 +686,7 @@ def _load_tokenizer_or_processor(model_path: str | Path, **trc_kwargs: Any) -> A
     from transformers import AutoTokenizer
 
     try:
-        tok = AutoTokenizer.from_pretrained(str(model_path), **trc_kwargs)
+        tok = _call_with_trc(AutoTokenizer.from_pretrained, str(model_path), **trc_kwargs)
         if callable(getattr(tok, "apply_chat_template", None)):
             return tok
     except Exception as tok_exc:
@@ -611,7 +698,7 @@ def _load_tokenizer_or_processor(model_path: str | Path, **trc_kwargs: Any) -> A
     try:
         from transformers import AutoProcessor
 
-        proc = AutoProcessor.from_pretrained(str(model_path), **trc_kwargs)
+        proc = _call_with_trc(AutoProcessor.from_pretrained, str(model_path), **trc_kwargs)
         inner = getattr(proc, "tokenizer", None)
         if inner is not None and callable(getattr(inner, "apply_chat_template", None)):
             return inner
@@ -760,14 +847,16 @@ def render_chat_inputs(
     """
     resolved_effort = _validate_thinking_controls(enable_thinking, reasoning_effort)
     if prefix:
-        return render_chat_prompts(
-            tokenizer,
-            prompts,
-            system_prompt=system_prompt,
-            prefix=prefix,
-            enable_thinking=enable_thinking,
-            reasoning_effort=resolved_effort,
-            system_role_mode=system_role_mode,
+        return list(
+            render_chat_prompts(
+                tokenizer,
+                prompts,
+                system_prompt=system_prompt,
+                prefix=prefix,
+                enable_thinking=enable_thinking,
+                reasoning_effort=resolved_effort,
+                system_role_mode=system_role_mode,
+            )
         )
     kwargs = _chat_template_kwargs(
         tokenize=True,
@@ -867,11 +956,12 @@ def detect_common_prefix(
 
 
 def first_token_logprobs(model: Any, tokenizer: Any, texts: Sequence[str | Sequence[int]]):
-    """Compute exact bs=1 full-vocabulary float32 first-token log-probabilities."""
+    """Compute exact bs=1 full-vocabulary first-token log-probabilities (preserving float64 when evaluated in fp64)."""
     import torch
     import torch.nn.functional as F
 
     device = input_embedding_device(model)
+    f64 = getattr(torch, "float64", None)
     rows = []
     with torch.inference_mode():
         for item in texts:
@@ -881,7 +971,9 @@ def first_token_logprobs(model: Any, tokenizer: Any, texts: Sequence[str | Seque
                 ).input_ids.to(device)
             else:
                 ids = torch.tensor([list(item)], dtype=torch.long, device=device)
-            logits = model(input_ids=ids, use_cache=False).logits[0, -1].float()
+            logits = model(input_ids=ids, use_cache=False).logits[0, -1]
+            if f64 is None or getattr(logits, "dtype", None) != f64:
+                logits = logits.float()
             rows.append(F.log_softmax(logits, dim=-1).cpu())
     return torch.stack(rows)
 
@@ -951,6 +1043,7 @@ def run_first_token_kl(
     prompts_path: str | Path,
     out: str | Path,
     model_class: str = "auto",
+    dtype: Any = None,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     prefix: str = "",
     enable_thinking: bool | None = None,
@@ -965,6 +1058,7 @@ def run_first_token_kl(
     validate_counts(batch_size=batch_size)
     if system_role_mode not in KL_SYSTEM_ROLE_MODES:
         raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}; expected one of {KL_SYSTEM_ROLE_MODES}")
+    eval_dtype_name = _normalize_eval_dtype_name(dtype)
     resolved_effort = _validate_thinking_controls(enable_thinking, reasoning_effort)
     resolved_device_map = _validate_device_map(device_map)
     trc_kwargs = _trust_remote_code_kwargs(trust_remote_code)
@@ -1000,12 +1094,14 @@ def run_first_token_kl(
         checkpoint = Path(path).resolve()  # a link such as `latest` may point elsewhere in a moment
         fingerprint = checkpoint_weights_identity(checkpoint)["weights_sha256"]
         _LAST_LOAD_INFO = None
-        loaded_model = load_hf_model(
-            checkpoint,
-            model_class=model_class,
-            device_map=resolved_device_map,
-            trust_remote_code=trust_remote_code,
-        )
+        load_kwargs: dict[str, Any] = {
+            "model_class": model_class,
+            "device_map": resolved_device_map,
+            "trust_remote_code": trust_remote_code,
+        }
+        if dtype is not None:
+            load_kwargs["dtype"] = dtype
+        loaded_model = load_hf_model(checkpoint, **load_kwargs)
         return loaded_model, fingerprint, _collect_info(checkpoint, loaded_model)
 
     resolved_base = _resolve_checkpoint_path(base)
@@ -1019,12 +1115,14 @@ def run_first_token_kl(
     else:
         global _LAST_LOAD_INFO
         _LAST_LOAD_INFO = None
-        model = load_hf_model(
-            resolved_base,
-            model_class=model_class,
-            device_map=resolved_device_map,
-            trust_remote_code=trust_remote_code,
-        )
+        base_load_kwargs: dict[str, Any] = {
+            "model_class": model_class,
+            "device_map": resolved_device_map,
+            "trust_remote_code": trust_remote_code,
+        }
+        if dtype is not None:
+            base_load_kwargs["dtype"] = dtype
+        model = load_hf_model(resolved_base, **base_load_kwargs)
         base_weights = None
         base_info = _collect_info(resolved_base, model)
 
@@ -1058,6 +1156,7 @@ def run_first_token_kl(
     result: dict[str, Any] = {
         "metric": "first_token_kl",
         "direction": "KL(base || model)",
+        "eval_dtype": base_info.get("eval_dtype", eval_dtype_name),
         "system_prompt": system_prompt,
         **({"system_role_mode": system_role_mode} if system_role_mode != "auto" else {}),
         "prefix": resolved_prefix,
@@ -1077,7 +1176,7 @@ def run_first_token_kl(
         "models": {},
     }
     base_lp = first_token_logprobs(model, tokenizer, rendered_inputs)
-    for name, raw_path, ckpt_dir in resolved_models:
+    for name, model_source, ckpt_dir in resolved_models:
         t0 = time.monotonic()
         del model
         gc.collect()  # one model at a time has to fit in memory
@@ -1106,8 +1205,8 @@ def run_first_token_kl(
             ),
             "seconds": round(time.monotonic() - t0, 2),
         }
-        if str(raw_path) != str(ckpt_dir):
-            entry["source"] = str(raw_path)
+        if str(model_source) != str(ckpt_dir):
+            entry["source"] = str(model_source)
         result["models"][name] = entry
         # The report replaces an earlier one only once every model is scored, so keep each score visible until then.
         print(f"[abliterant-eval] {name}: KL {kl_val:.6g}", file=sys.stderr, flush=True)

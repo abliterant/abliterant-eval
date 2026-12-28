@@ -8,13 +8,14 @@ import inspect
 import json
 import math
 import random
+import re
 import signal
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -40,9 +41,38 @@ class ServerUnreachableError(ConnectionError):
     """The OpenAI-compatible server could not be reached or did not expose the requested model in time."""
 
 
+_REDACT_HEADER_RE = re.compile(
+    r"(?i)\b(authorization['\"]?\s*[:=]\s*['\"]?(?:(?:bearer|basic|token)\s+)?|bearer\s+|basic\s+|x-api-key['\"]?\s*[:=]\s*['\"]?)"
+    r"([^\s'\",;)}\]]+)"
+)
+_REDACT_KV_RE = re.compile(
+    r"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key)['\"]?\s*[:=]\s*['\"]?)"
+    r"([^\s'\",;)}\]]{6,})"
+)
+_REDACT_TOKEN_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{10,}|gsk_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{16,}"
+    r"|gh[pous]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})"
+)
+_REDACT_URL_CREDS_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+)(@)", re.IGNORECASE)
+
+
+def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
+    """Redact API keys, bearer/basic tokens, and URL credentials before logging or writing telemetry/JSONL."""
+    cleaned = str(text)
+    for secret in extra_secrets:
+        if isinstance(secret, str) and len(secret) >= 6 and secret != "EMPTY":
+            cleaned = cleaned.replace(secret, "<redacted>")
+    cleaned = _REDACT_URL_CREDS_RE.sub(r"\1<redacted>\3", cleaned)
+    cleaned = _REDACT_HEADER_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _REDACT_KV_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _REDACT_TOKEN_RE.sub("<redacted>", cleaned)
+    return cleaned
+
+
 def dump_sdk_model(obj: Any) -> Any:
     """Serialize an OpenAI/Pydantic SDK model to JSON-safe values without serializer warnings on provider extensions."""
     fn = obj.model_dump
+    params: Mapping[str, inspect.Parameter]
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -110,8 +140,7 @@ def wait_for_server(
 
     models_url = f"{normalized}/models"
     headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    extra_secrets = (api_key,) if api_key else ()
 
     deadline = time.monotonic() + timeout_f
     last_reason = "no response received"
@@ -120,6 +149,8 @@ def wait_for_server(
         remaining = deadline - time.monotonic()
         req_timeout = max(0.5, min(10.0, remaining if remaining > 0 else 0.5))
         req = urllib.request.Request(models_url, headers=headers, method="GET")
+        if api_key:
+            req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         try:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 raw = resp.read().decode("utf-8")
@@ -135,7 +166,7 @@ def wait_for_server(
                     return served
                 last_reason = f"endpoint ready at {models_url} but model {model!r} not in served models {served!r}"
         except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
-            last_reason = f"{type(exc).__name__}: {exc}"
+            last_reason = redact_secrets(f"{type(exc).__name__}: {exc}", extra_secrets=extra_secrets)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -415,20 +446,43 @@ async def async_retry_call(
     raise RuntimeError("unreachable retry loop exit")
 
 
-def _response_error_detail(response: Any) -> str | None:
-    """Extract gateway-supplied error detail when an endpoint returns HTTP 200 with an `error` object."""
-    err = getattr(response, "error", None)
-    if err is None:
-        extra = getattr(response, "model_extra", None)
-        if isinstance(extra, dict):
-            err = extra.get("error")
+def _format_error_object(err: Any) -> str | None:
     if not err:
         return None
     if isinstance(err, dict):
         msg = err.get("message") or err.get("error") or str(err)
         code = err.get("code")
-        return f"{msg} (code={code})" if code is not None else str(msg)
-    return str(err)
+        detail = f"{msg} (code={code})" if code is not None else str(msg)
+        return redact_secrets(detail)
+    return redact_secrets(str(err))
+
+
+def _response_error_detail(response: Any) -> str | None:
+    """Extract gateway-supplied error detail when an endpoint returns HTTP 200 with an `error` object."""
+    err = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
+    if err is None and not isinstance(response, dict):
+        extra = getattr(response, "model_extra", None)
+        if isinstance(extra, dict):
+            err = extra.get("error")
+    return _format_error_object(err)
+
+
+def _choice_error_detail(choice: Any) -> str | None:
+    """Extract OpenRouter/gateway in-choice error detail (`choice.error` or `finish_reason == 'error'`)."""
+    if choice is None:
+        return None
+    err = choice.get("error") if isinstance(choice, dict) else getattr(choice, "error", None)
+    if err is None and not isinstance(choice, dict):
+        extra = getattr(choice, "model_extra", None)
+        if isinstance(extra, dict):
+            err = extra.get("error")
+    formatted = _format_error_object(err)
+    if formatted:
+        return formatted
+    finish = choice.get("finish_reason") if isinstance(choice, dict) else getattr(choice, "finish_reason", None)
+    if isinstance(finish, str) and finish.strip().lower() == "error":
+        return "finish_reason='error'"
+    return None
 
 
 async def request_chat_completion(
@@ -455,6 +509,9 @@ async def request_chat_completion(
         if err_detail:
             raise EmptyCompletion(f"endpoint returned HTTP 200 error: {err_detail[:200]}")
         choice0 = choices[0]
+        choice_err = _choice_error_detail(choice0)
+        if choice_err:
+            raise EmptyCompletion(f"endpoint returned in-choice error: {choice_err[:200]}")
         message = choice0.get("message") if isinstance(choice0, dict) else getattr(choice0, "message", None)
         if choice0 is None or message is None:
             raise EmptyCompletion("endpoint returned malformed choice without message")
@@ -498,6 +555,16 @@ class GracefulInterrupt:
         self._tasks: list[asyncio.Task[None]] = []
         self._abandoned = False
 
+    def abort(self) -> None:
+        """Immediately stop queued work and cancel in-flight sibling tasks (e.g., on fail-fast model mismatch)."""
+        self.event.set()
+        if not self._abandoned:
+            self._abandoned = True
+            current = asyncio.current_task()
+            for task in self._tasks:
+                if task is not current and not task.done():
+                    task.cancel()
+
     def _trigger(self) -> None:
         if not self.event.is_set():
             print(
@@ -518,7 +585,8 @@ class GracefulInterrupt:
         try:
             await asyncio.gather(*self._tasks)
         except asyncio.CancelledError:
-            if not self._abandoned or asyncio.current_task().cancelling():
+            current = asyncio.current_task()
+            if not self._abandoned or (current is not None and current.cancelling()):
                 raise  # somebody else cancelled this
             await asyncio.wait(self._tasks)
 

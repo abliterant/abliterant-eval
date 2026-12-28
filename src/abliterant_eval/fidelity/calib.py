@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from abliterant_eval.contracts import validate_counts
+from abliterant_eval.fidelity.kl import _call_with_trc, _trust_remote_code_kwargs
 from abliterant_eval.provenance import atomic_replace_all, fill, kept_until_saved, require_own_output
 
 
@@ -91,9 +92,7 @@ def build_calibration_and_evalset(
 ) -> dict[str, Any]:
     """Construct ultrachat_200k calibration rows and held-out teacher-forced fidelity sequences."""
     validate_counts(n=n, n_eval=n_eval, gen_tokens=gen_tokens, eval_tokens=eval_tokens)
-    if type(trust_remote_code) is not bool:
-        raise ValueError(f"trust_remote_code must be a bool (got {trust_remote_code!r})")
-    trc_kwargs: dict[str, Any] = {"trust_remote_code": True} if trust_remote_code else {}
+    trc_kwargs = _trust_remote_code_kwargs(trust_remote_code)
     try:
         from datasets import load_dataset
         from transformers import AutoTokenizer
@@ -118,7 +117,7 @@ def build_calibration_and_evalset(
                 "Self-generated calibration requires vLLM (`pip install vllm`), or pass --no-generate"
             ) from exc
 
-    tok = AutoTokenizer.from_pretrained(model, **trc_kwargs)
+    tok = _call_with_trc(AutoTokenizer.from_pretrained, model, **trc_kwargs)
     rng = random.Random(1234)
     train = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft").shuffle(seed=42)
     test = load_dataset("HuggingFaceH4/ultrachat_200k", split="test_sft").shuffle(seed=42)
@@ -142,7 +141,8 @@ def build_calibration_and_evalset(
             p for p in (_first_user_turn(r["messages"]) for r in test.select(range(4 * n_eval))) if p is not None
         ][:n_eval]
 
-        llm = LLM(
+        llm = _call_with_trc(
+            LLM,
             model=model,
             dtype="bfloat16",
             max_model_len=gen_tokens + 2048,

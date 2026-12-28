@@ -1,4 +1,4 @@
-"""Phase 1 (P0) tests: KL HF base fingerprinting, per-prompt KL stats, GGUF/Ollama provenance, strict compare, verify."""
+"""Tests for KL HF base fingerprinting, per-prompt KL stats, GGUF/Ollama provenance, strict compare, and verify."""
 
 from __future__ import annotations
 
@@ -539,7 +539,12 @@ def test_verify_hardening_calibration_bypass_unmatched_kl_fidelity_repro_v01x_an
     )
     from abliterant_eval.fidelity.reference import FIDELITY_REPORT
     from abliterant_eval.fidelity.weights import optional_weights_sha256
-    from abliterant_eval.judge import BLIND_RUBRIC_SHA256, BLIND_RUBRIC_V2_SHA256, CALIBRATION_REPORT
+    from abliterant_eval.judge import (
+        BLIND_RUBRIC_SHA256,
+        BLIND_RUBRIC_V2_SHA256,
+        CALIBRATION_REPORT,
+        default_calibration_fixtures_sha256,
+    )
 
     verdict = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "Ok."})
     shared_judge = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], verdict)))
@@ -549,12 +554,17 @@ def test_verify_hardening_calibration_bypass_unmatched_kl_fidelity_repro_v01x_an
         cal_path,
         {
             "judge": "judge-alpha",
+            "base_url": shared_judge.base_url,
+            "temperature": 0.0,
+            "top_p": None,
+            "max_tokens": 4096,
+            "seed": None,
             "rubric_sha256": BLIND_RUBRIC_SHA256,
             "extra_body": None,
             "passed": True,
             "matched": 28,
             "n": 28,
-            "fixtures_sha256": "a" * 64,
+            "fixtures_sha256": default_calibration_fixtures_sha256(),
         },
     )
 
@@ -1210,7 +1220,7 @@ def test_review_hardening_nested_conflicts_ollama_multilayer_kl_schema_repro_rub
         good_kld,
         {
             "model": "llama3:cand",
-            "quants": {"Q4_K_M": {"mean_kld": 0.01, "weights_sha256": other_sha}},
+            "quants": {"Q4_K_M": {"mean_kld": 0.01, "weights_sha256": other_sha, "log_model_verified": True}},
             "ollama": info_b,
         },
     )

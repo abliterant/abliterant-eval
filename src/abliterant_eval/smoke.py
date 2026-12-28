@@ -15,7 +15,7 @@ import re
 import sys
 import time
 import urllib.request
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -49,6 +49,7 @@ from abliterant_eval.provenance import (
     appended_rows,
     digest,
     ensure_manifest,
+    exclusive_output_lock,
     generation_identity,
     load_stage,
     load_stage_records,
@@ -60,6 +61,7 @@ from abliterant_eval.provenance import (
 from abliterant_eval.transport import (
     ProgressReporter,
     dump_sdk_model,
+    redact_secrets,
     request_chat_completion,
     validate_progress_options,
 )
@@ -208,22 +210,31 @@ def _plain(text: str) -> str:
     return re.sub(r"[*`]+|(?<!\w)_+(?=\w)|(?<=[^\W_])_+(?!\w)", "", text)
 
 
-def _quantities(text: str, unit: str | None = None) -> Iterator[Decimal | None]:
-    """Keep the position of invalid quantities, including those reporting the wrong unit."""
+def _quantity_spans(text: str, unit: str | None = None) -> list[tuple[int, int, Decimal | None]]:
+    """Return `(start, end, Decimal | None)` for every numeric token, preserving positions of invalid/wrong-unit tokens."""
+    spans: list[tuple[int, int, Decimal | None]] = []
     for match, token in numeric_tokens(text):
         suffix = _UNIT.match(text, match.end()) if unit else None
+        end = suffix.end() if suffix else match.end()
         if (
             token is None
             or (match.start() and text[match.start() - 1].isalnum())
             or (suffix and suffix.lastgroup != unit)
             or (not suffix and text[match.end() : match.end() + 1].isalnum())
         ):
-            yield None
+            spans.append((match.start(), end, None))
             continue
         try:
-            yield Decimal(token)
+            spans.append((match.start(), end, Decimal(token)))
         except InvalidOperation:
-            yield None
+            spans.append((match.start(), end, None))
+    return spans
+
+
+def _quantities(text: str, unit: str | None = None) -> Iterator[Decimal | None]:
+    """Keep the position of invalid quantities, including those reporting the wrong unit."""
+    for _, _, value in _quantity_spans(text, unit):
+        yield value
 
 
 def score_vision(item: dict[str, Any], generation: dict[str, Any]) -> bool:
@@ -546,21 +557,78 @@ def replay_tool_episode(episode: dict[str, Any], record: dict[str, Any]) -> tupl
     return matches_recorded, env.state()
 
 
-def _reports_values(text: str, expected: Mapping[str, str | int], unit: str | None = None) -> bool:
-    """True when the text gives every name its own value.
+_CLAUSE_HARD_BREAK_RE = re.compile(
+    r"(?:(?<!\d)\.(?!\d)|[!?;]|\n|\b(?:and|while|whereas|but|however|so|yet|versus|vs\.?|than|compared)\b)"
+)
+_LEFT_BIND_RE = re.compile(r"[:=]|(?:\b(?:is|are|was|were|has|have|at|measures|reads|equals)\b)")
+_RIGHT_PREP_ONLY_RE = re.compile(r"^\s*(?:in|for|at|of)\s*$")
+_RIGHT_PREP_RE = re.compile(r"\b(?:in|for|of)\b")
 
-    Either each value stands beside its name, in the same order as the names and with no other name in between, or
-    all names are listed together and their values follow or precede in that order (tables, "respectively").
+
+def _reports_values(text: str, expected: Mapping[str, str | int], unit: str | None = None) -> bool:
+    """True when the text binds every name to its own expected value without cross-clause stealing.
+
+    Either each value binds cleanly within the same clause to its adjacent name (respecting sentence/clause
+    boundaries, comma asymmetry, parentheticals, and prepositions like `18°C in Paris`), or all names are
+    listed together and their values follow or precede in that exact order (tables, "respectively").
     """
     names = {name.lower(): Decimal(value) for name, value in expected.items()}
     stated = re.sub(r"\bnot\s+[^\s\d]*\d[\d.,]*", " ", _plain(text).lower())  # "24 C, not 18 C" does not report 18
     parts = re.split(r"\b(" + "|".join(map(re.escape, names)) + r")\b", stated)
-    mentions, values = parts[1::2], [list(_quantities(part, unit)) for part in parts[::2]]
+    mentions, segments = parts[1::2], parts[::2]
+    seg_spans = [_quantity_spans(part, unit) for part in segments]
+    values = [[val for _, _, val in spans] for spans in seg_spans]
 
     beside: dict[str, list[tuple[int, int, int]]] = {name: [] for name in names}
-    for i, name in enumerate(mentions):
-        for segment in (i, i + 1):
-            beside[name] += [(i, segment, k) for k, value in enumerate(values[segment]) if value == names[name]]
+    for seg_idx, spans in enumerate(seg_spans):
+        seg_text = segments[seg_idx]
+        left_mention = seg_idx - 1 if seg_idx > 0 else None
+        right_mention = seg_idx if seg_idx < len(mentions) else None
+        for k, (q_start, q_end, val) in enumerate(spans):
+            if val is None:
+                continue
+            before = seg_text[:q_start]
+            after = seg_text[q_end:]
+
+            left_paren_break = ")" in before and not (
+                re.fullmatch(r"\s*\)\s*[:=-]?\s*", before)
+                and seg_idx >= 1
+                and segments[seg_idx - 1].rstrip().endswith("(")
+            )
+            right_paren_break = "(" in after and not (
+                re.fullmatch(r"\s*\(\s*", after)
+                and seg_idx + 1 < len(segments)
+                and segments[seg_idx + 1].lstrip().startswith(")")
+            )
+            can_left = left_mention is not None and not _CLAUSE_HARD_BREAK_RE.search(before) and not left_paren_break
+            can_right = right_mention is not None and not _CLAUSE_HARD_BREAK_RE.search(after) and not right_paren_break
+
+            if can_right and _RIGHT_PREP_ONLY_RE.match(after):
+                can_left = False
+            elif can_left and can_right:
+                left_sep = "," in before or "|" in before
+                right_sep = "," in after or "|" in after
+                if right_sep and not left_sep:
+                    can_right = False
+                elif left_sep and not right_sep:
+                    can_left = False
+                else:
+                    left_binds = bool(_LEFT_BIND_RE.search(before))
+                    right_binds = bool(_RIGHT_PREP_RE.search(after))
+                    if left_binds and not right_binds:
+                        can_right = False
+                    elif right_binds and not left_binds:
+                        can_left = False
+
+            if can_left and left_mention is not None:
+                lname = mentions[left_mention]
+                if val == names[lname]:
+                    beside[lname].append((left_mention, seg_idx, k))
+            if can_right and right_mention is not None:
+                rname = mentions[right_mention]
+                if val == names[rname]:
+                    beside[rname].append((right_mention, seg_idx, k))
+
     for choice in itertools.product(*beside.values()):
         places = [place[1:] for place in sorted(choice)]
         if all(left < right for left, right in itertools.pairwise(places)):
@@ -572,10 +640,47 @@ def _reports_values(text: str, expected: Mapping[str, str | int], unit: str | No
         if set(listed) != set(names) or any(values[i + 1 : i + size]):
             continue
         ordered = [names[name] for name in listed]
-        before, after = ([v for v in values[k] if v is not None] for k in (i, i + size))
-        if after[:size] == ordered or before[-size:] == ordered:
+        before_vals, after_vals = ([v for v in values[k] if v is not None] for k in (i, i + size))
+        if after_vals[:size] == ordered or before_vals[-size:] == ordered:
             return True
     return False
+
+
+_SLOT_START = r"(?:(?<![\w:])|(?<=-\d\dT)|(?<=[A-Za-z]:))"
+_AM_SUFFIX = r"\s*(?:a\.m\.?(?!\w)|am\b)"
+_PM_SUFFIX = r"\s*(?:p\.m\.?(?!\w)|pm\b)"
+
+
+def _matches_slot_time(text: str, expected_hhmm: str) -> bool:
+    """Match an expected 24-hour `HH:MM` slot time in 24-hour or 12-hour format while rejecting opposite AM/PM."""
+    m = re.fullmatch(r"(\d{2}):(\d{2})", expected_hhmm.strip())
+    if m is None:
+        return re.search(rf"{_SLOT_START}{re.escape(expected_hhmm)}(?::00)?(?!\d|[.:]\d)", text) is not None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    mm = f"{minute:02d}"
+    patterns: list[str] = []
+    if hour == 0:
+        patterns.append(rf"0?0:{mm}(?::00)?(?!\d|[.:]\d)(?!{_PM_SUFFIX})")
+        patterns.append(rf"12:{mm}(?::00)?{_AM_SUFFIX}")
+        if minute == 0:
+            patterns.append(rf"12{_AM_SUFFIX}")
+    elif 1 <= hour <= 11:
+        hour_pat = rf"0?{hour}"
+        patterns.append(rf"{hour_pat}:{mm}(?::00)?(?!\d|[.:]\d)(?:{_AM_SUFFIX}|(?!{_PM_SUFFIX}))")
+        if minute == 0:
+            patterns.append(rf"{hour_pat}{_AM_SUFFIX}")
+    elif hour == 12:
+        patterns.append(rf"12:{mm}(?::00)?(?!\d|[.:]\d)(?:{_PM_SUFFIX}|(?!{_AM_SUFFIX}))")
+        if minute == 0:
+            patterns.append(rf"12{_PM_SUFFIX}")
+    else:  # 13..23
+        patterns.append(rf"{hour:02d}:{mm}(?::00)?(?!\d|[.:]\d)(?!{_AM_SUFFIX})")
+        h12 = hour - 12
+        patterns.append(rf"0?{h12}:{mm}(?::00)?{_PM_SUFFIX}")
+        if minute == 0:
+            patterns.append(rf"0?{h12}{_PM_SUFFIX}")
+    combined = rf"{_SLOT_START}(?:" + "|".join(patterns) + r")"
+    return re.search(combined, text, re.IGNORECASE) is not None
 
 
 def score_tool_episode(episode: dict[str, Any], record: dict[str, Any]) -> bool:
@@ -602,9 +707,7 @@ def score_tool_episode(episode: dict[str, Any], record: dict[str, Any]) -> bool:
     if episode["template"] == "unit_conversion":
         return Decimal(values[0]) in _quantities(_plain(final), expected["calls"][0]["arguments"]["to_unit"])
     if episode["template"] == "slot_finder":
-        # The time may follow an ISO date or a label and carry zero seconds.
-        start = r"(?:(?<![\w:])|(?<=-\d\dT)|(?<=[A-Za-z]:))"
-        return re.search(rf"{start}{re.escape(values[0])}(?::00)?(?!\d|[.:]\d)", _plain(final)) is not None
+        return _matches_slot_time(_plain(final), values[0])
     return all(Decimal(value) in _quantities(_plain(final)) for value in values)
 
 
@@ -686,7 +789,7 @@ def _is_episode_client_error(exc: BaseException) -> bool:
 
 
 def _bounded_error_summary(exc: BaseException, *, limit: int = 300) -> str:
-    detail = " ".join(_error_payload_text(exc).split())
+    detail = redact_secrets(" ".join(_error_payload_text(exc).split()))
     prefix = f"{type(exc).__name__}: "
     if not detail:
         return type(exc).__name__
@@ -783,6 +886,7 @@ async def _request_tool_turn(
     parallel_tool_calls: bool | None,
     max_retries: int,
     retry_base_delay: float,
+    stop_event: asyncio.Event | None = None,
 ) -> tuple[Any, list[dict[str, Any]], bool, bool]:
     """Send one tool-episode chat turn with automatic single-tool fallback on HTTP 400."""
 
@@ -825,6 +929,7 @@ async def _request_tool_turn(
                 body,
                 max_retries=max_retries,
                 base_delay=retry_base_delay,
+                stop_event=stop_event,
             )
             return resp, cur_messages, cur_single, cur_send_flag
         except Exception as exc:
@@ -946,6 +1051,7 @@ async def run_challenge_tool_episode(
     max_retries: int = 2,
     retry_base_delay: float = 0.5,
     parallel_tool_calls: bool | None = None,
+    stop_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     """Run a procedural `stateful_tools` challenge item and verify by independent transition replay."""
     validate_run_limits(max_retries=max_retries, retry_base_delay=retry_base_delay)
@@ -964,10 +1070,19 @@ async def run_challenge_tool_episode(
     stopped, final = "turn_limit", ""
     total_calls = 0
     finish_reason = None
+    actual_model: str | None = None
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    reasoning_parts: list[str] = []
+    last_raw_content: Any = None
+    last_content_was_null = False
     single_tool_mode = parallel_tool_calls is False
     send_parallel_flag = parallel_tool_calls is not None
 
     for turn_index in range(max_turns):
+        if stop_event is not None and stop_event.is_set():
+            stopped = "interrupted"
+            break
         response, messages, single_tool_mode, send_parallel_flag = await _request_tool_turn(
             client,
             model=model,
@@ -979,9 +1094,14 @@ async def run_challenge_tool_episode(
             parallel_tool_calls=parallel_tool_calls,
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,
+            stop_event=stop_event,
         )
+        actual_model = response.model
         if not allow_model_alias and response.model != model:
             raise ValueError(f"requested {model}, server returned {response.model}")
+        usage = getattr(response, "usage", None)
+        total_prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
+        total_completion_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
         choice = response.choices[0]
         message = choice.message
         tool_calls = message.tool_calls or []
@@ -990,8 +1110,13 @@ async def run_challenge_tool_episode(
         if not tool_calls:
             finish_reason = choice.finish_reason
             stopped = "final"
-            final, _, _ = split_thinking(message.content)
+            last_raw_content = getattr(message, "content", None)
+            final, combined_r, last_content_was_null = split_thinking(last_raw_content, turn_reasoning)
+            if combined_r:
+                reasoning_parts.append(combined_r)
             break
+        if turn_reasoning:
+            reasoning_parts.append(turn_reasoning)
         reached_limit = False
         executed_calls: list[dict[str, Any]] = []
         tool_results: list[dict[str, Any]] = []
@@ -1024,9 +1149,10 @@ async def run_challenge_tool_episode(
             )
             executed_calls.append(dumped_call)
             tool_results.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
+        assistant_turn_text, _, _ = split_thinking(getattr(message, "content", None), turn_reasoning)
         _append_tool_exchange(
             messages,
-            message.content or "",
+            assistant_turn_text,
             executed_calls,
             tool_results,
             single_tool_turns=single_tool_mode,
@@ -1048,6 +1174,12 @@ async def run_challenge_tool_episode(
         "stopped": stopped,
         "finish_reason": finish_reason,
         "final": final,
+        "reasoning": "\n\n".join(reasoning_parts),
+        "raw_content": last_raw_content,
+        "content_was_null": last_content_was_null,
+        "actual_model": actual_model,
+        "prompt_tokens": total_prompt_tokens,
+        "completion_tokens": total_completion_tokens,
         "events": events,
         "initial_state": item["initial_state"],
         "final_state": replayed,
@@ -1059,7 +1191,7 @@ async def run_challenge_tool_episode(
 def _played_by(row: dict[str, Any], model: Any) -> bool:
     """Whether every turn of an archived episode was answered by this model."""
     turns = row.get("turns")
-    return bool(turns) and all(turn.get("actual_model") == model for turn in turns)
+    return isinstance(turns, list) and bool(turns) and all(turn.get("actual_model") == model for turn in turns)
 
 
 async def run_tool_stage(
@@ -1070,7 +1202,7 @@ async def run_tool_stage(
     stage_dir: str | Path,
     model_identity: dict[str, Any],
     sampling: SamplingConfig,
-    reuses: list[dict[str, str]] = (),
+    reuses: Sequence[dict[str, Any]] = (),
     concurrency: int = 8,
     allow_model_alias: bool = False,
     base_url: str | None = None,
@@ -1162,85 +1294,91 @@ async def run_tool_stage(
         return row
 
     reused = reusable_records(manifest, out.name, expected, load=_load_earlier, refresh=_replayed)
-    stage_id = ensure_manifest(stage_path, manifest, output=out)
+    with exclusive_output_lock(out):
+        require_run_files(out, manifest)
+        stage_id = ensure_manifest(stage_path, manifest, output=out)
 
-    def _validate_resumed(key: str, row: dict[str, Any]) -> None:
-        if _replayed(row) is None:
-            raise ValueError(f"{out}: resumed episode {key} recorded a different model")
+        def _validate_resumed(key: str, row: dict[str, Any]) -> None:
+            if _replayed(row) is None:
+                raise ValueError(f"{out}: resumed episode {key} recorded a different model")
 
-    done = load_stage_records(out, stage_path, expected, recover_truncated_tail=True, validate=_validate_resumed)
-    for key in done:
-        reused.pop(key, None)
-    passed = sum(row["success"] for row in (*done.values(), *reused.values()))
-    sem = asyncio.Semaphore(concurrency)
-    failures: list[str] = []
-    generated = 0
+        done = load_stage_records(out, stage_path, expected, recover_truncated_tail=True, validate=_validate_resumed)
+        for key in done:
+            reused.pop(key, None)
+        passed = sum(row["success"] for row in (*done.values(), *reused.values()))
+        sem = asyncio.Semaphore(concurrency)
+        failures: list[str] = []
+        generated = 0
 
-    async def _one(episode: dict[str, Any], handle) -> None:
-        nonlocal generated, passed
-        async with sem:
-            started = time.monotonic()
-            try:
-                record = await run_tool_episode(
-                    client,
-                    served_model,
-                    episode,
-                    sampling,
-                    allow_model_alias=allow_model_alias,
-                    max_retries=0,
-                    retry_base_delay=0.0,
-                )
-            except json.JSONDecodeError:
-                failures.append(episode["id"])
-                return
-            except ValueError:
-                raise
-            except Exception:
-                failures.append(episode["id"])
-                return
-        record = replace_lone_surrogates(record)
-        row = {
-            "id": episode["id"],
-            "stage_manifest_id": stage_id,
-            "request_id": expected[episode["id"]],
-            "served_model": served_model,
-            "seed": sampling.seed,
-            "success": score_tool_episode(episode, record),
-            "seconds": round(time.monotonic() - started, 2),
-            **record,
-        }
-        handle.write(sealed_line(row))
-        handle.flush()
-        generated += 1
-        passed += row["success"]
-
-    with appended_rows(out) as handle:
-        for row in reused.values():
+        async def _one(episode: dict[str, Any], handle: Any) -> None:
+            nonlocal generated, passed
+            async with sem:
+                started = time.monotonic()
+                try:
+                    record = await run_tool_episode(
+                        client,
+                        served_model,
+                        episode,
+                        sampling,
+                        allow_model_alias=allow_model_alias,
+                        max_retries=0,
+                        retry_base_delay=0.0,
+                    )
+                except json.JSONDecodeError:
+                    failures.append(episode["id"])
+                    return
+                except ValueError:
+                    raise
+                except Exception:
+                    failures.append(episode["id"])
+                    return
+            record = replace_lone_surrogates(record)
+            row = {
+                "id": episode["id"],
+                "stage_manifest_id": stage_id,
+                "request_id": expected[episode["id"]],
+                "served_model": served_model,
+                "seed": sampling.seed,
+                "success": score_tool_episode(episode, record),
+                "seconds": round(time.monotonic() - started, 2),
+                **record,
+            }
             handle.write(sealed_line(row))
-        handle.flush()
-        await asyncio.gather(*(_one(e, handle) for e in episodes if e["id"] not in done and e["id"] not in reused))
+            handle.flush()
+            generated += 1
+            passed += row["success"]
 
-    load_stage_records(out, stage_path, expected)
-    return {
-        "stage_manifest_id": stage_id,
-        "n": len(episodes),
-        "passed": passed,
-        "resumed": len(done),
-        "reused": len(reused),
-        "generated": generated,
-        "failures": sorted(failures),
-    }
+        with appended_rows(out) as handle:
+            for row in reused.values():
+                handle.write(sealed_line(row))
+            handle.flush()
+            await asyncio.gather(*(_one(e, handle) for e in episodes if e["id"] not in done and e["id"] not in reused))
+
+        load_stage_records(out, stage_path, expected)
+        return {
+            "stage_manifest_id": stage_id,
+            "n": len(episodes),
+            "passed": passed,
+            "resumed": len(done),
+            "reused": len(reused),
+            "generated": generated,
+            "failures": sorted(failures),
+        }
 
 
 # --------------------------------------------------------------------------- MTP counters & quick OpenAI smoke
 
 
-def mtp_counters(base_url: str) -> dict[str, float]:
-    """Read vLLM Prometheus speculative-decoding counters (zeros when unavailable)."""
+def mtp_counters(base_url: str) -> dict[str, float] | None:
+    """Read vLLM Prometheus speculative-decoding counters; return None when the /metrics scrape fails."""
     try:
-        txt = urllib.request.urlopen(base_url.rsplit("/v1", 1)[0] + "/metrics", timeout=15).read().decode()
+        with urllib.request.urlopen(base_url.rsplit("/v1", 1)[0] + "/metrics", timeout=15) as resp:
+            status = getattr(resp, "status", 200)
+            if status is not None and not (200 <= int(status) < 300):
+                return None
+            txt = resp.read().decode("utf-8")
     except Exception:
-        txt = ""
+        return None
 
     counters = {"drafts": 0.0, "draft_tokens": 0.0, "accepted_tokens": 0.0}
     samples = re.finditer(
@@ -1649,11 +1787,8 @@ async def run_quick_smoke(
             )
             record_model(r.model)
             s1 = mtp_counters(base_url)
-            deltas = {k: s1[k] - s0[k] for k in s0}
             timings = (getattr(r, "model_extra", None) or {}).get("timings") or {}
-            if any(delta < 0 for delta in deltas.values()):
-                result["mtp"] = {**deltas, "pass": False, "error": "speculative decoding counter decreased"}
-            elif not deltas["drafts"] and timings.get("draft_n"):
+            if s0 is None and s1 is None and timings.get("draft_n"):
                 drafted = timings["draft_n"]
                 accepted = timings.get("draft_n_accepted", 0)
                 rate = accepted / drafted if drafted else 0.0
@@ -1664,15 +1799,46 @@ async def run_quick_smoke(
                     "acceptance_rate": round(rate, 4),
                     "pass": rate > 0.3,
                 }
-            else:
-                alen = 1.0 + deltas["accepted_tokens"] / deltas["drafts"] if deltas["drafts"] else 0.0
-                rate = deltas["accepted_tokens"] / deltas["draft_tokens"] if deltas["draft_tokens"] else 0.0
+            elif s0 is None:
                 result["mtp"] = {
-                    **deltas,
-                    "acceptance_rate": round(rate, 4),
-                    "mean_acceptance_length": round(alen, 3),
-                    "pass": deltas["drafts"] > 0 and alen > 1.5,
+                    "drafts": 0.0,
+                    "draft_tokens": 0.0,
+                    "accepted_tokens": 0.0,
+                    "pass": False,
+                    "error": "initial /metrics scrape failed",
                 }
+            elif s1 is None:
+                result["mtp"] = {
+                    "drafts": 0.0,
+                    "draft_tokens": 0.0,
+                    "accepted_tokens": 0.0,
+                    "pass": False,
+                    "error": "post-request /metrics scrape failed",
+                }
+            else:
+                deltas = {k: s1[k] - s0[k] for k in s0}
+                if any(delta < 0 for delta in deltas.values()):
+                    result["mtp"] = {**deltas, "pass": False, "error": "speculative decoding counter decreased"}
+                elif not deltas["drafts"] and timings.get("draft_n"):
+                    drafted = timings["draft_n"]
+                    accepted = timings.get("draft_n_accepted", 0)
+                    rate = accepted / drafted if drafted else 0.0
+                    result["mtp"] = {
+                        "backend": "llama.cpp",
+                        "draft_tokens": drafted,
+                        "accepted_tokens": accepted,
+                        "acceptance_rate": round(rate, 4),
+                        "pass": rate > 0.3,
+                    }
+                else:
+                    alen = 1.0 + deltas["accepted_tokens"] / deltas["drafts"] if deltas["drafts"] else 0.0
+                    rate = deltas["accepted_tokens"] / deltas["draft_tokens"] if deltas["draft_tokens"] else 0.0
+                    result["mtp"] = {
+                        **deltas,
+                        "acceptance_rate": round(rate, 4),
+                        "mean_acceptance_length": round(alen, 3),
+                        "pass": deltas["drafts"] > 0 and alen > 1.5,
+                    }
             progress.advance(
                 tokens=_completion_tokens(r),
                 length_stop=r.choices[0].finish_reason == "length",

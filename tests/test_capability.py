@@ -1211,7 +1211,7 @@ def test_fidelity_l2_parse_kld_scientific_notation(tmp_path: Path):
 def test_fidelity_h4_kkt_tiny_tail_counterexample_and_randomized_bound_invariant():
     import math
 
-    # 1. Exact third-audit counterexample: P=(0.875, 0.125), Q=(2^-50, 1 - 2^-50), Q top-1 observes only token 1.
+    # 1. Exact two-token counterexample: P=(0.875, 0.125), Q=(2^-50, 1 - 2^-50), Q top-1 observes only token 1.
     #    Exact full KL = 0.875 * ln(0.875 / 2^-50) + 0.125 * ln(0.125 / (1 - 2^-50)) = 29.948418988...
     q_tail_50 = 2.0**-50
     expected_kl_50 = 0.875 * (math.log(0.875) - math.log(q_tail_50)) + 0.125 * (
@@ -1355,11 +1355,11 @@ def test_h11_cached_ifeval_and_kl_prompts_preserve_unicode_line_separators(tmp_p
     assert out["prompt_level_strict_acc"] == 1.0
 
 
-def test_fidelity_h4_fourth_audit_3token_counterexample_and_targeted_sweep():
+def test_fidelity_3token_counterexample_and_targeted_sweep():
     import decimal
     import math
 
-    # Exact fourth-audit counterexample:
+    # Exact 3-token counterexample:
     # P = [3/32, 1/32, 7/8], Q = [27/32, 5/32 - 2**-55, 2**-55], ref_ids=[2, 0], cand_ids=[0, 1]
     p_vec = np.array([3 / 32, 1 / 32, 7 / 8], dtype=np.float64)
     q_vec = np.array([27 / 32, 5 / 32 - 2.0**-55, 2.0**-55], dtype=np.float64)
@@ -1447,7 +1447,7 @@ def _complete(lps: np.ndarray, rest_shares: list[float]) -> list:
     return observed + [rest * s / sum(shares) for s in shares]
 
 
-def test_fidelity_h4_fifth_audit_bound_is_exact_for_float64_tails_down_to_2_pow_minus_1000():
+def test_fidelity_bound_is_exact_for_float64_tails_down_to_2_pow_minus_1000():
     import decimal
     import math
 
@@ -1473,7 +1473,7 @@ def test_fidelity_h4_fifth_audit_bound_is_exact_for_float64_tails_down_to_2_pow_
             assert lb <= 159.74022854809093
 
 
-def test_fidelity_h4_fifth_audit_2000_trial_float64_and_supplied_float32_sweeps():
+def test_fidelity_2000_trial_float64_and_supplied_float32_sweeps():
     import decimal
     import math
 
@@ -1516,7 +1516,7 @@ def test_fidelity_h4_fifth_audit_2000_trial_float64_and_supplied_float32_sweeps(
             assert 0 <= lb <= exact, f"trial={trials}: lb={lb} > exact={exact}"
             trials += 1
 
-        # Fifth-audit float32 sweep: the bound holds for the float32 values as supplied (upstream rounding of P is
+        # Float32 sweep: the bound holds for the float32 values as supplied (upstream rounding of P is
         # input error the estimator cannot see).
         t = 2.0**-50
         for i in range(1, 512):
@@ -1535,7 +1535,7 @@ def test_fidelity_h4_fifth_audit_2000_trial_float64_and_supplied_float32_sweeps(
             assert 0 <= decimal.Decimal(out["kl_topk_lower_bound_mean"]) <= _exact_kl(p_full, q_full), f"i={i}"
 
 
-def test_fidelity_h4_fifth_audit_degenerate_topk_sets_stay_finite_and_nonnegative():
+def test_fidelity_degenerate_topk_sets_stay_finite_and_nonnegative():
     import itertools
 
     # Certain, over-normalized, subnormal, and underflowing log-probabilities, over overlapping and disjoint supports.

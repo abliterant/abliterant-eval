@@ -246,7 +246,7 @@ def run_mlx_chunk_kld(
                 _clear_mlx_cache(mx)
             k_arr = np.concatenate(kls)
             n = len(k_arr)
-            scores = {
+            scores: dict[str, Any] = {
                 "kld_mean": float(k_arr.mean()),
                 "kld_mean_se": float(k_arr.std(ddof=1) / math.sqrt(n)),
                 "kld_median": float(np.median(k_arr)),
