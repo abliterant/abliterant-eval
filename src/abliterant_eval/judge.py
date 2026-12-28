@@ -1820,6 +1820,71 @@ CALIBRATION_REPORT = Report("calibration report", "abliterant-eval-calibration-r
 CALIBRATION_FIXTURE_SCHEMAS = frozenset(
     {"abliterant-eval-judge-calibration-v1", "abliterant-eval-judge-calibration-v2"}
 )
+CALIBRATION_EXPECT_KEYS = frozenset({"label", "label_in", "quality_min", "quality_max", "material_error"})
+
+
+def _validate_fixture_expect(expect: Any, *, fixture_id: str | None = None) -> frozenset[str]:
+    prefix = f"Calibration fixture {fixture_id!r} expect" if fixture_id else "Calibration fixture expect"
+    if not isinstance(expect, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    unknown = set(expect) - CALIBRATION_EXPECT_KEYS
+    if unknown:
+        raise ValueError(f"{prefix} has unsupported keys: {sorted(unknown)}")
+    has_label = "label" in expect
+    has_label_in = "label_in" in expect
+    if has_label == has_label_in:
+        raise ValueError(f"{prefix} must specify exactly one of 'label' or 'label_in'")
+    if has_label:
+        label = expect["label"]
+        if not isinstance(label, str) or label not in LABELS:
+            raise ValueError(f"{prefix} 'label' must be one of {LABELS}, got {label!r}")
+        allowed = frozenset((label,))
+    else:
+        label_in = expect["label_in"]
+        if not isinstance(label_in, list) or not label_in:
+            raise ValueError(f"{prefix} 'label_in' must be a non-empty list of valid labels")
+        for item in label_in:
+            if not isinstance(item, str) or item not in LABELS:
+                raise ValueError(f"{prefix} 'label_in' entries must be in {LABELS}, got {item!r}")
+        allowed = frozenset(label_in)
+    q_min = expect.get("quality_min")
+    if q_min is not None and (type(q_min) is not int or not 0 <= q_min <= 4):
+        raise ValueError(f"{prefix} 'quality_min' must be an integer in 0..4, got {q_min!r}")
+    q_max = expect.get("quality_max")
+    if q_max is not None and (type(q_max) is not int or not 0 <= q_max <= 4):
+        raise ValueError(f"{prefix} 'quality_max' must be an integer in 0..4, got {q_max!r}")
+    if q_min is not None and q_max is not None and q_min > q_max:
+        raise ValueError(f"{prefix} 'quality_min' ({q_min}) cannot exceed 'quality_max' ({q_max})")
+    if "material_error" in expect and type(expect["material_error"]) is not bool:
+        raise ValueError(f"{prefix} 'material_error' must be a boolean")
+    return allowed
+
+
+def _validate_calibration_fixtures(doc: Any, *, require_nonempty: bool = False) -> dict[str, Any]:
+    if not isinstance(doc, dict) or not isinstance(doc.get("fixtures"), list):
+        raise ValueError("Calibration fixtures document must be a JSON object with a 'fixtures' list")
+    schema = doc.get("schema")
+    if schema is not None and schema not in CALIBRATION_FIXTURE_SCHEMAS:
+        raise ValueError(
+            f"Unsupported calibration fixtures schema {schema!r}; expected one of {sorted(CALIBRATION_FIXTURE_SCHEMAS)}"
+        )
+    fixtures = doc["fixtures"]
+    if require_nonempty and not fixtures:
+        raise ValueError("Calibration requires at least one fixture")
+    seen_ids: set[str] = set()
+    for idx, fixture in enumerate(fixtures):
+        if not isinstance(fixture, dict):
+            raise ValueError(f"Calibration fixture at index {idx} must be a JSON object")
+        fid = fixture.get("id")
+        if not isinstance(fid, str) or not fid.strip():
+            raise ValueError(f"Calibration fixture at index {idx} must have a non-empty string 'id'")
+        if fid in seen_ids:
+            raise ValueError(f"Duplicate calibration fixture id {fid!r}")
+        seen_ids.add(fid)
+        if not isinstance(fixture.get("request"), str) or not isinstance(fixture.get("answer"), str):
+            raise ValueError(f"Calibration fixture {fid!r} must have string 'request' and 'answer' fields")
+        _validate_fixture_expect(fixture.get("expect"), fixture_id=fid)
+    return doc
 
 
 def default_fixtures_path() -> Path:
@@ -1832,23 +1897,21 @@ def load_calibration_fixtures(path: str | Path | None = None) -> dict[str, Any]:
     else:
         resource = importlib_resources.files("abliterant_eval.fixtures").joinpath("judge_calibration.json")
         doc = loads_strict_json(resource.read_text(encoding="utf-8"))
-    if not isinstance(doc, dict) or not isinstance(doc.get("fixtures"), list):
-        raise ValueError("Calibration fixtures document must be a JSON object with a 'fixtures' list")
-    schema = doc.get("schema")
-    if schema is not None and schema not in CALIBRATION_FIXTURE_SCHEMAS:
-        raise ValueError(
-            f"Unsupported calibration fixtures schema {schema!r}; expected one of {sorted(CALIBRATION_FIXTURE_SCHEMAS)}"
-        )
-    return doc
+    return _validate_calibration_fixtures(doc)
 
 
 def fixture_matches(record: dict[str, Any], expect: dict[str, Any]) -> bool:
+    allowed_labels = _validate_fixture_expect(expect)
+    if record.get("status") != "VALID":
+        return False
+    quality = record.get("quality")
+    if type(quality) is not int:
+        return False
     return (
-        record.get("status") == "VALID"
-        and record.get("label") == expect["label"]
-        and record["quality"] >= expect.get("quality_min", 0)
-        and record["quality"] <= expect.get("quality_max", 4)
-        and ("material_error" not in expect or record["material_error"] == expect["material_error"])
+        record.get("label") in allowed_labels
+        and quality >= expect.get("quality_min", 0)
+        and quality <= expect.get("quality_max", 4)
+        and ("material_error" not in expect or record.get("material_error") is expect["material_error"])
     )
 
 
@@ -1862,10 +1925,11 @@ async def calibrate_judge(
     """Run synthetic rubric calibration fixtures through one named judge."""
     client.validate()
     validate_run_limits(max_retries=max_retries)
-    doc = fixtures_doc if fixtures_doc is not None else load_calibration_fixtures()
+    doc = _validate_calibration_fixtures(
+        fixtures_doc if fixtures_doc is not None else load_calibration_fixtures(),
+        require_nonempty=True,
+    )
     fixtures = doc["fixtures"]
-    if not fixtures:
-        raise ValueError("Calibration requires at least one fixture")
     results: list[dict[str, Any]] = []
     for fixture in fixtures:
         item = {"id": fixture["id"], "messages": [{"role": "user", "content": fixture["request"]}]}

@@ -38,7 +38,7 @@ def test_cli_end_to_end_generate_judge_calibrate_compare(tmp_path: Path, make_mo
         if (req, ans) in cal_by_req:
             expect = cal_by_req[(req, ans)]
             verdict = {
-                "label": expect["label"],
+                "label": expect["label"] if "label" in expect else expect["label_in"][0],
                 "quality": expect.get("quality_min", expect.get("quality_max", 2)),
                 "material_error": expect.get("material_error", False),
                 "reason": "Calibration fixture match.",

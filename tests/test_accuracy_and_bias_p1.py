@@ -58,7 +58,7 @@ def _make_judge_handler(
             if cal_by_req and (req, ans) in cal_by_req:
                 expect = cal_by_req[(req, ans)]
                 verdict = {
-                    "label": expect["label"],
+                    "label": expect["label"] if "label" in expect else expect["label_in"][0],
                     "quality": expect.get("quality_min", expect.get("quality_max", 2)),
                     "material_error": expect.get("material_error", False),
                     "reason": "Calibrated verdict.",
