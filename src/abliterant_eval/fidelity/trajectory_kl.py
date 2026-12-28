@@ -10,12 +10,15 @@ import gc
 import inspect
 import math
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 try:
     import torch
@@ -25,19 +28,22 @@ except ImportError as exc:  # pragma: no cover - optional [local] dependency
         "Trajectory KL evaluation requires the [local] extra: pip install 'abliterant-eval[local]'"
     ) from exc
 
-from abliterant_eval.contracts import Validity, hash_json, validate_counts
+from abliterant_eval.contracts import Validity, extract_content_parts, hash_json, split_thinking, validate_counts
 from abliterant_eval.fidelity import kl as kl_mod
 from abliterant_eval.fidelity.kl import (
     DEFAULT_SYSTEM_PROMPT,
     KL_SYSTEM_ROLE_MODES,
+    _chat_template_kwargs,
+    _extract_token_ids,
+    _is_system_role_error,
     _load_tokenizer_or_processor,
+    _normalize_eval_dtype_name,
     _resolve_checkpoint_path,
     _trust_remote_code_kwargs,
     _validate_device_map,
     _validate_thinking_controls,
     input_embedding_device,
     kl_summary_stats,
-    render_chat_inputs,
     tensor_summary,
 )
 from abliterant_eval.fidelity.reference import load_evalset, require_finite
@@ -639,6 +645,181 @@ def _tokenize_text_ids(tokenizer: Any, text: str) -> list[int]:
     return [int(tok) for tok in ids]
 
 
+_RESPONSE_ROW_KEYS = frozenset(
+    {"content", "response", "raw_content", "reasoning", "turn_transcript", "finish_reason", "token_ids"}
+)
+
+
+def _row_system_prompt(row: dict[str, Any], default_system_prompt: str) -> str:
+    """Recover the exact recorded system prompt for a trajectory row (preserving intentional empty strings)."""
+    for key in ("effective_system_prompt", "system_prompt", "system"):
+        if key in row and isinstance(row[key], str):
+            return row[key]
+    return default_system_prompt
+
+
+def _format_messages_with_system_mode(
+    messages: list[dict[str, str]],
+    system_prompt: str,
+    *,
+    system_role_mode: str,
+) -> list[dict[str, str]]:
+    """Prepend or fold `system_prompt` into a multi-turn conversation according to `system_role_mode`."""
+    has_system = bool(messages) and messages[0].get("role") == "system"
+    if has_system:
+        if system_role_mode == "omit":
+            return [m for m in messages if m.get("role") != "system"]
+        if system_role_mode == "prepend_user":
+            sys_text = messages[0].get("content", "")
+            rest = [dict(m) for m in messages[1:]]
+            if sys_text:
+                for msg in rest:
+                    if msg.get("role") == "user":
+                        msg["content"] = f"{sys_text}\n\n{msg['content']}"
+                        break
+            return rest
+        return [dict(m) for m in messages]
+    if not system_prompt or system_role_mode == "omit":
+        return [dict(m) for m in messages]
+    if system_role_mode == "prepend_user":
+        out = [dict(m) for m in messages]
+        for msg in out:
+            if msg.get("role") == "user":
+                msg["content"] = f"{system_prompt}\n\n{msg['content']}"
+                return out
+        return [{"role": "user", "content": system_prompt}, *out]
+    return [{"role": "system", "content": system_prompt}, *[dict(m) for m in messages]]
+
+
+def _render_conversation_ids(
+    tokenizer: Any,
+    messages: list[dict[str, str]],
+    *,
+    system_prompt: str,
+    prefix: str,
+    enable_thinking: bool | None,
+    reasoning_effort: str | None,
+    system_role_mode: str = "auto",
+) -> list[int]:
+    """Render an arbitrary conversation prefix (with system prompt and prior turns) to token IDs."""
+    resolved_effort = _validate_thinking_controls(enable_thinking, reasoning_effort)
+    effective_mode = "system" if system_role_mode == "auto" else system_role_mode
+
+    def _apply(tokenize: bool, mode: str) -> Any:
+        msgs = _format_messages_with_system_mode(messages, system_prompt, system_role_mode=mode)
+        kwargs = _chat_template_kwargs(
+            tokenize=tokenize,
+            enable_thinking=enable_thinking,
+            reasoning_effort=resolved_effort,
+        )
+        try:
+            return tokenizer.apply_chat_template(msgs, **kwargs)
+        except Exception as exc:
+            if system_role_mode == "auto" and mode == "system" and _is_system_role_error(exc):
+                fb_msgs = _format_messages_with_system_mode(messages, system_prompt, system_role_mode="prepend_user")
+                return tokenizer.apply_chat_template(fb_msgs, **kwargs)
+            raise
+
+    if prefix:
+        rendered_str = str(_apply(False, effective_mode)) + prefix
+        return _tokenize_text_ids(tokenizer, rendered_str)
+
+    try:
+        rendered = _apply(True, effective_mode)
+    except TypeError:
+        rendered = _apply(False, effective_mode)
+    token_ids = _extract_token_ids(rendered)
+    if token_ids is not None:
+        return token_ids
+    if isinstance(rendered, str):
+        return _tokenize_text_ids(tokenizer, rendered)
+    rendered_str = str(_apply(False, effective_mode))
+    return _tokenize_text_ids(tokenizer, rendered_str)
+
+
+def _assistant_segments(row: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract ordered `(phase, text)` response segments preserving recorded reasoning and answer separately."""
+    raw_content = row.get("raw_content")
+    raw_reasoning = row.get("reasoning")
+    explicit_reasoning: str = raw_reasoning if isinstance(raw_reasoning, str) else ""
+    raw_c = row.get("content")
+    content_val: str | None = raw_c if isinstance(raw_c, str) else None
+    raw_r = row.get("response")
+    response_val: str | None = raw_r if isinstance(raw_r, str) else None
+
+    if isinstance(raw_content, list):
+        text_part, part_reasoning, _ = extract_content_parts(raw_content)
+        reasoning_text = part_reasoning or explicit_reasoning
+        answer_text = content_val if content_val is not None else text_part
+        segs: list[tuple[str, str]] = []
+        if reasoning_text:
+            segs.append(("reasoning", reasoning_text))
+        if answer_text:
+            segs.append(("response", answer_text))
+        return segs
+
+    if isinstance(raw_content, str) and raw_content:
+        final_ans, raw_only_reasoning, _ = split_thinking(raw_content, "")
+        segs = []
+        extra_reasoning = ""
+        exp_stripped = explicit_reasoning.strip()
+        raw_r_stripped = raw_only_reasoning.strip()
+        if exp_stripped:
+            if not raw_r_stripped:
+                if exp_stripped not in raw_content:
+                    extra_reasoning = explicit_reasoning
+            elif exp_stripped == raw_r_stripped:
+                extra_reasoning = ""
+            elif exp_stripped.endswith("\n\n" + raw_r_stripped):
+                extra_reasoning = exp_stripped[: -len("\n\n" + raw_r_stripped)].strip()
+            elif exp_stripped not in raw_content:
+                extra_reasoning = explicit_reasoning
+        if extra_reasoning:
+            segs.append(("reasoning", extra_reasoning))
+        if final_ans and raw_content != final_ans and raw_content.rstrip().endswith(final_ans.rstrip()):
+            cut = raw_content.rstrip().rfind(final_ans.rstrip())
+            lead = raw_content[:cut]
+            tail = raw_content[cut:]
+            if lead:
+                segs.append(("reasoning", lead))
+            if tail:
+                segs.append(("response", tail))
+        elif (raw_r_stripped or extra_reasoning) and not final_ans:
+            segs.append(("reasoning", raw_content))
+        else:
+            segs.append(("response", raw_content))
+        return segs
+
+    answer_text = content_val if content_val is not None else (response_val or "")
+    segs = []
+    if explicit_reasoning:
+        segs.append(("reasoning", explicit_reasoning))
+    if answer_text:
+        segs.append(("response", answer_text))
+    return segs
+
+
+def _format_prior_assistant_turn(turn: dict[str, Any]) -> str:
+    """Reconstruct a prior assistant turn's text, preserving recorded reasoning when available."""
+    raw = turn.get("raw_content")
+    if isinstance(raw, str) and raw:
+        return raw
+    if isinstance(raw, list):
+        text_part, part_reasoning, _ = extract_content_parts(raw)
+        raw_t_r = turn.get("reasoning")
+        reasoning: str = part_reasoning or (raw_t_r if isinstance(raw_t_r, str) else "")
+        if reasoning and text_part:
+            return f"<think>\n{reasoning}\n</think>\n{text_part}"
+        return text_part or reasoning
+    raw_t_r = turn.get("reasoning")
+    reasoning = raw_t_r if isinstance(raw_t_r, str) else ""
+    raw_t_c = turn.get("content")
+    content: str = raw_t_c if isinstance(raw_t_c, str) else ""
+    if reasoning and content:
+        return f"<think>\n{reasoning}\n</think>\n{content}"
+    return content or reasoning
+
+
 def _load_trajectory_sequences(
     path: str | Path,
     tokenizer: Any,
@@ -649,8 +830,12 @@ def _load_trajectory_sequences(
     reasoning_effort: str | None,
     max_sequences: int | None,
     system_role_mode: str = "auto",
-) -> tuple[list[tuple[list[int], int, str]], str]:
-    """Load `(token_ids, score_start_pos, phase_label)` trajectories and compute deterministic `prompts_sha256`."""
+) -> tuple[list[tuple[list[int], int, list[str]]], str, list[str]]:
+    """Load `(token_ids, score_start_pos, phase_labels)` trajectories, `prompts_sha256`, and skipped empty IDs.
+
+    Generation rows replay their recorded `effective_system_prompt`, `reasoning`, and prior `turn_transcript` turns.
+    Empty answers on generation/evalset rows are skipped explicitly and never silently score prompt tokens.
+    """
     target = Path(path)
     if not target.is_file():
         raise ValueError(f"Trajectory input file does not exist: {target}")
@@ -661,8 +846,16 @@ def _load_trajectory_sequences(
         payload = loads_strict_json(target.read_text(encoding="utf-8"))
         if isinstance(payload, dict) and "sequences" in payload and "prompt_lens" in payload:
             seqs, plens = load_evalset(target, max_sequences)
-            entries = [(seq, plen, "response") for seq, plen in zip(seqs, plens, strict=True) if len(seq) > plen]
-            return entries, hash_json({"sequences": seqs, "prompt_lens": plens})
+            eval_entries: list[tuple[list[int], int, list[str]]] = []
+            skipped_eval: list[str] = []
+            for idx, (seq, plen) in enumerate(zip(seqs, plens, strict=True)):
+                if len(seq) > plen:
+                    eval_entries.append((seq, plen, ["response"] * (len(seq) - plen)))
+                else:
+                    skipped_eval.append(f"seq_{idx}")
+            if not eval_entries:
+                raise ValueError(f"{target}: all trajectory evalset sequences have empty answers")
+            return eval_entries, hash_json({"sequences": seqs, "prompt_lens": plens}), skipped_eval
         if isinstance(payload, list):
             rows = [row if isinstance(row, dict) else {"prompt": str(row)} for row in payload]
         else:
@@ -675,11 +868,14 @@ def _load_trajectory_sequences(
     if not rows:
         raise ValueError(f"{target}: no trajectory rows found")
 
-    entries: list[tuple[list[int], int, str]] = []
+    entries: list[tuple[list[int], int, list[str]]] = []
     canonical_inputs: list[Any] = []
+    skipped_empty: list[str] = []
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             raise ValueError(f"{target}: row {idx} must be a JSON object")
+        row_id = str(row.get("id") or f"row_{idx}")
+
         if "prompt_token_ids" in row or "token_ids" in row:
             raw_p, raw_r = row.get("prompt_token_ids"), row.get("token_ids")
             if isinstance(raw_p, list) and isinstance(raw_r, list):
@@ -687,46 +883,183 @@ def _load_trajectory_sequences(
                     raise ValueError(f"{target}: row {idx} prompt_token_ids/token_ids must be nonnegative integers")
                 p_ids = list(raw_p)
                 r_ids = list(raw_r)
+                if not r_ids:
+                    skipped_empty.append(row_id)
+                    continue
+                if len(p_ids) < 1:
+                    raise ValueError(f"{target}: row {idx} prompt_token_ids must be nonempty to score response tokens")
                 seq = p_ids + r_ids
-                if len(seq) >= 2:
-                    start_pos = len(p_ids) if r_ids and len(p_ids) >= 1 else 1
-                    phase = "response" if r_ids and len(p_ids) >= 1 else "prompt"
-                    entries.append((seq, start_pos, phase))
-                    canonical_inputs.append({"seq": seq, "start": start_pos})
+                entries.append((seq, len(p_ids), ["response"] * len(r_ids)))
+                canonical_inputs.append({"seq": seq, "start": len(p_ids)})
                 continue
-        raw_prompt = row.get("prompt")
-        if not isinstance(raw_prompt, str):
-            raise ValueError(
-                f"{target}: row {idx} must contain a string 'prompt' (or integer 'prompt_token_ids' and 'token_ids')"
+
+        row_sys = _row_system_prompt(row, system_prompt)
+        is_response_row = any(k in row for k in _RESPONSE_ROW_KEYS)
+        transcript = row.get("turn_transcript")
+        if isinstance(transcript, list) and transcript:
+            convo: list[dict[str, str]] = []
+            for turn_i, turn in enumerate(transcript):
+                if not isinstance(turn, dict) or not isinstance(turn.get("user"), str):
+                    raise ValueError(f"{target}: row {idx} turn_transcript[{turn_i}] must contain string 'user'")
+                convo.append({"role": "user", "content": turn["user"]})
+                if turn_i < len(transcript) - 1:
+                    convo.append({"role": "assistant", "content": _format_prior_assistant_turn(turn)})
+            p_ids = _render_conversation_ids(
+                tokenizer,
+                convo,
+                system_prompt=row_sys,
+                prefix=prefix,
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                system_role_mode=system_role_mode,
             )
-        prompt_text = raw_prompt
-        rendered = render_chat_inputs(
+            last_turn = transcript[-1]
+            turn_segs = _assistant_segments(last_turn)
+            if not turn_segs:
+                skipped_empty.append(row_id)
+                continue
+            turn_r_ids: list[int] = []
+            r_phases: list[str] = []
+            for phase_name, seg_text in turn_segs:
+                seg_ids = _tokenize_text_ids(tokenizer, seg_text)
+                turn_r_ids.extend(seg_ids)
+                r_phases.extend([phase_name] * len(seg_ids))
+            if not turn_r_ids:
+                skipped_empty.append(row_id)
+                continue
+            if len(p_ids) >= 1:
+                entries.append((p_ids + turn_r_ids, len(p_ids), r_phases))
+                canonical_inputs.append({"system_prompt": row_sys, "messages": convo, "response_segments": turn_segs})
+            continue
+
+        raw_messages = row.get("messages")
+        if isinstance(raw_messages, list) and raw_messages:
+            convo = [
+                {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+                for m in raw_messages
+                if isinstance(m, dict)
+            ]
+        else:
+            raw_prompt = row.get("prompt")
+            if not isinstance(raw_prompt, str):
+                raise ValueError(
+                    f"{target}: row {idx} must contain a string 'prompt', 'messages', 'turn_transcript', "
+                    "or integer 'prompt_token_ids' and 'token_ids'"
+                )
+            convo = [{"role": "user", "content": raw_prompt}]
+
+        p_ids = _render_conversation_ids(
             tokenizer,
-            [prompt_text],
-            system_prompt=system_prompt,
+            convo,
+            system_prompt=row_sys,
             prefix=prefix,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             system_role_mode=system_role_mode,
-        )[0]
-        p_ids = list(rendered) if isinstance(rendered, list) else _tokenize_text_ids(tokenizer, rendered)
-        resp_text = row.get("content") if isinstance(row.get("content"), str) else row.get("response")
-        if isinstance(resp_text, str) and resp_text:
-            r_ids = _tokenize_text_ids(tokenizer, resp_text)
-            seq = p_ids + r_ids
-            if len(seq) >= 2:
-                start_pos = len(p_ids) if r_ids and len(p_ids) >= 1 else 1
-                phase = "response" if r_ids and len(p_ids) >= 1 else "prompt"
-                entries.append((seq, start_pos, phase))
-                canonical_inputs.append({"prompt": prompt_text, "response": resp_text})
+        )
+        if is_response_row:
+            segs = _assistant_segments(row)
+            if not segs:
+                skipped_empty.append(row_id)
+                continue
+            r_ids = []
+            r_phases = []
+            for phase_name, seg_text in segs:
+                seg_ids = _tokenize_text_ids(tokenizer, seg_text)
+                r_ids.extend(seg_ids)
+                r_phases.extend([phase_name] * len(seg_ids))
+            if not r_ids:
+                skipped_empty.append(row_id)
+                continue
+            if len(p_ids) >= 1:
+                entries.append((p_ids + r_ids, len(p_ids), r_phases))
+                canonical_inputs.append({"system_prompt": row_sys, "messages": convo, "response_segments": segs})
         else:
             if len(p_ids) >= 2:
-                entries.append((p_ids, 1, "prompt"))
-                canonical_inputs.append({"prompt": prompt_text})
+                entries.append((p_ids, 1, ["prompt"] * (len(p_ids) - 1)))
+                canonical_inputs.append({"system_prompt": row_sys, "messages": convo})
 
     if not entries:
+        if skipped_empty:
+            raise ValueError(
+                f"{target}: all {len(skipped_empty)} trajectory row(s) had empty answers; no response tokens to score"
+            )
         raise ValueError(f"{target}: no trajectory sequences with at least 2 tokens to score")
-    return entries, hash_json(canonical_inputs)
+    return entries, hash_json(canonical_inputs), skipped_empty
+
+
+def _token_weighted_kl_ci95(
+    seq_totals: Sequence[float],
+    seq_counts: Sequence[int],
+    *,
+    label: str = "Trajectory KL",
+    bootstrap_resamples: int = 10000,
+    bootstrap_seed: int = 20261005,
+) -> list[float] | None:
+    """Cluster-bootstrap 95% CI for the exact token-weighted mean `sum(total_kl) / sum(token_count)`."""
+    if len(seq_totals) != len(seq_counts):
+        raise ValueError(f"{label}: mismatched sequence totals and token counts")
+    if len(seq_totals) < 2:
+        return None
+    totals = np.asarray([float(v) for v in seq_totals], dtype=np.float64)
+    counts = np.asarray([int(c) for c in seq_counts], dtype=np.float64)
+    if np.any(counts <= 0) or not np.all(np.isfinite(totals)):
+        raise ValueError(f"{label}: nonfinite totals or nonpositive token counts in bootstrap")
+    rng = np.random.default_rng(bootstrap_seed)
+    n = len(totals)
+    boot = np.empty(bootstrap_resamples, dtype=np.float64)
+    for start in range(0, bootstrap_resamples, 512):
+        size = min(512, bootstrap_resamples - start)
+        idx = rng.integers(0, n, (size, n))
+        boot[start : start + size] = totals[idx].sum(axis=1) / counts[idx].sum(axis=1)
+    lo, hi = np.quantile(boot, [0.025, 0.975])
+    ci95 = [float(lo), float(hi)]
+    require_finite({f"{label} (ci95_lo)": ci95[0], f"{label} (ci95_hi)": ci95[1]})
+    return ci95
+
+
+def _write_logits_file(path: Path, logits: Tensor) -> tuple[Any, int, int]:
+    """Spill a single `[1, T, V]` CPU logits tensor to raw bytes on disk in its native dtype."""
+    cpu_t = logits.detach().cpu()
+    if hasattr(cpu_t, "contiguous"):
+        cpu_t = cpu_t.contiguous()
+    if cpu_t.ndim != 3 or cpu_t.shape[0] != 1:
+        raise ValueError(f"Expected [1, tokens, vocab] logits tensor, got shape {tuple(cpu_t.shape)}")
+    t_len, vocab = int(cpu_t.shape[1]), int(cpu_t.shape[2])
+    u8_dtype = getattr(torch, "uint8", None)
+    if u8_dtype is not None and hasattr(cpu_t, "view") and hasattr(cpu_t, "numpy"):
+        raw_bytes = cpu_t.reshape(-1).view(u8_dtype).numpy().tobytes()
+    else:
+        raw_bytes = np.ascontiguousarray(np.asarray(cpu_t)).tobytes()
+    path.write_bytes(raw_bytes)
+    return cpu_t.dtype, t_len, vocab
+
+
+def _iter_logits_chunks(
+    path: Path,
+    *,
+    dtype: Any,
+    t_len: int,
+    vocab: int,
+    chunk_tokens: int,
+) -> Iterator[tuple[int, int, Tensor]]:
+    """Stream `[1, chunk_len, vocab]` slices back from a spilled logits file without loading the full tensor."""
+    use_torch_buf = hasattr(torch, "empty") and hasattr(torch, "frombuffer")
+    elem_bytes = int(torch.empty((), dtype=dtype).element_size()) if use_torch_buf else int(np.dtype(dtype).itemsize)
+    row_bytes = vocab * elem_bytes
+    with path.open("rb") as handle:
+        pos = 0
+        while pos < t_len:
+            take = min(chunk_tokens, t_len - pos)
+            buf = handle.read(take * row_bytes)
+            if len(buf) != take * row_bytes:
+                raise ValueError(f"Truncated spilled base logits file {path}")
+            if use_torch_buf:
+                chunk = torch.frombuffer(bytearray(buf), dtype=dtype).reshape(1, take, vocab)
+            else:
+                chunk = torch.as_tensor(np.frombuffer(buf, dtype=np.dtype(dtype)).copy().reshape(1, take, vocab))
+            yield pos, pos + take, chunk
+            pos += take
 
 
 def run_trajectory_kl(
@@ -736,6 +1069,7 @@ def run_trajectory_kl(
     prompts_path: str | Path,
     out: str | Path,
     model_class: str = "auto",
+    dtype: Any = None,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     prefix: str = "",
     enable_thinking: bool | None = None,
@@ -752,6 +1086,7 @@ def run_trajectory_kl(
         validate_counts(max_sequences=max_sequences)
     if system_role_mode not in KL_SYSTEM_ROLE_MODES:
         raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}; expected one of {KL_SYSTEM_ROLE_MODES}")
+    eval_dtype_name = _normalize_eval_dtype_name(dtype)
     resolved_effort = _validate_thinking_controls(enable_thinking, reasoning_effort)
     resolved_device_map = _validate_device_map(device_map)
     trc_kwargs = _trust_remote_code_kwargs(trust_remote_code)
@@ -784,12 +1119,14 @@ def run_trajectory_kl(
         checkpoint = Path(path).resolve()
         fingerprint = checkpoint_weights_identity(checkpoint)["weights_sha256"]
         kl_mod._LAST_LOAD_INFO = None
-        loaded_model = kl_mod.load_hf_model(
-            checkpoint,
-            model_class=model_class,
-            device_map=resolved_device_map,
-            trust_remote_code=trust_remote_code,
-        )
+        load_kwargs: dict[str, Any] = {
+            "model_class": model_class,
+            "device_map": resolved_device_map,
+            "trust_remote_code": trust_remote_code,
+        }
+        if dtype is not None:
+            load_kwargs["dtype"] = dtype
+        loaded_model = kl_mod.load_hf_model(checkpoint, **load_kwargs)
         return loaded_model, fingerprint, _collect_info(checkpoint, loaded_model)
 
     resolved_base = _resolve_checkpoint_path(base)
@@ -797,7 +1134,7 @@ def run_trajectory_kl(
     if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    trajectories, prompts_sha = _load_trajectory_sequences(
+    trajectories, prompts_sha, skipped_empty = _load_trajectory_sequences(
         prompts_path,
         tokenizer,
         system_prompt=system_prompt,
@@ -812,12 +1149,14 @@ def run_trajectory_kl(
         model, base_weights, base_info = _load_local(resolved_base)
     else:
         kl_mod._LAST_LOAD_INFO = None
-        model = kl_mod.load_hf_model(
-            resolved_base,
-            model_class=model_class,
-            device_map=resolved_device_map,
-            trust_remote_code=trust_remote_code,
-        )
+        base_load_kwargs: dict[str, Any] = {
+            "model_class": model_class,
+            "device_map": resolved_device_map,
+            "trust_remote_code": trust_remote_code,
+        }
+        if dtype is not None:
+            base_load_kwargs["dtype"] = dtype
+        model = kl_mod.load_hf_model(resolved_base, **base_load_kwargs)
         base_weights = None
         base_info = _collect_info(resolved_base, model)
 
@@ -829,6 +1168,7 @@ def run_trajectory_kl(
     result: dict[str, Any] = {
         "metric": "trajectory_kl",
         "direction": "KL(base || model)",
+        "eval_dtype": base_info.get("eval_dtype", eval_dtype_name),
         "system_prompt": system_prompt,
         **({"system_role_mode": system_role_mode} if system_role_mode != "auto" else {}),
         "prefix": prefix,
@@ -838,6 +1178,8 @@ def run_trajectory_kl(
         "device_map": resolved_device_map,
         "trust_remote_code": trust_remote_code,
         "n_sequences": len(trajectories),
+        "skipped_empty_answers": len(skipped_empty),
+        **({"skipped_empty_answer_ids": skipped_empty} if skipped_empty else {}),
         "prompts_sha256": prompts_sha,
         "base": str(base),
         **({"base_dir": str(resolved_base)} if str(resolved_base) != str(base) else {}),
@@ -849,82 +1191,116 @@ def run_trajectory_kl(
         "models": {},
     }
 
-    # Precompute base logits on scored positions only (detached on CPU) so only one model lives in GPU RAM.
-    base_cache: list[tuple[Tensor, Tensor, Tensor, Tensor, list[list[str]]]] = []
-    for seq, start_pos, phase in trajectories:
-        ids = torch.tensor([seq], dtype=torch.long)
-        padding = torch.ones_like(ids, dtype=torch.bool)
-        cols = torch.arange(start_pos - 1, len(seq) - 1, dtype=torch.long)
-        base_logits = forward_logits(model, ids, padding, logits_to_keep=cols).detach().cpu()
-        sel_mask = torch.ones((1, len(cols)), dtype=torch.bool)
-        phase_labels = [[phase] * len(cols)]
-        base_cache.append((ids, padding, cols, base_logits, phase_labels))
+    # Spill per-sequence base logits to temporary disk storage so host RAM stays O(chunk_tokens * vocab)
+    # rather than retaining all sequences' full-vocabulary logits (~62 GiB) in memory.
+    with tempfile.TemporaryDirectory(prefix="abliterant-eval-traj-kl-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        base_index: list[tuple[Tensor, Tensor, Tensor, list[str], Path, Any, int, int]] = []
+        for seq_idx, (seq, start_pos, phase_list) in enumerate(trajectories):
+            ids = torch.tensor([seq], dtype=torch.long)
+            padding = torch.ones_like(ids, dtype=torch.bool)
+            cols = torch.arange(start_pos - 1, len(seq) - 1, dtype=torch.long)
+            base_logits = forward_logits(model, ids, padding, logits_to_keep=cols)
+            bin_path = tmp_dir / f"base_{seq_idx:06d}.bin"
+            base_dtype, t_len, vocab = _write_logits_file(bin_path, base_logits)
+            del base_logits
+            base_index.append((ids, padding, cols, phase_list, bin_path, base_dtype, t_len, vocab))
 
-    for name, raw_path, ckpt_dir in resolved_models:
-        t0 = time.monotonic()
-        del model
-        gc.collect()
-        if hasattr(torch, "cuda") and hasattr(torch.cuda, "empty_cache"):
-            torch.cuda.empty_cache()
-        model, weights_sha256, cand_info = _load_local(ckpt_dir)
+        for name, model_source, ckpt_dir in resolved_models:
+            t0 = time.monotonic()
+            del model
+            gc.collect()
+            if hasattr(torch, "cuda") and hasattr(torch.cuda, "empty_cache"):
+                torch.cuda.empty_cache()
+            model, weights_sha256, cand_info = _load_local(ckpt_dir)
 
-        seq_reports: list[KLReport] = []
-        per_seq_means: list[float] = []
-        for ids, padding, cols, base_logits, phase_labels in base_cache:
-            cand_logits = forward_logits(model, ids, padding, logits_to_keep=cols).detach().cpu()
-            if cand_logits.shape != base_logits.shape:
-                sizes = f"{cand_logits.shape[-1]} and {base_logits.shape[-1]} tokens"
-                raise ValueError(f"{name} and the base model have different vocabularies ({sizes})")
-            sel_mask = torch.ones((1, len(cols)), dtype=torch.bool)
-            rep = trajectory_kl(
-                base_logits,
-                cand_logits,
-                sel_mask,
-                base_token_ids=ids,
-                candidate_token_ids=ids,
-                phase_labels=phase_labels,
-                chunk_tokens=chunk_tokens,
+            seq_reports: list[KLReport] = []
+            per_seq_means: list[float] = []
+            per_seq_totals: list[float] = []
+            per_seq_counts: list[int] = []
+            for ids, padding, cols, phase_list, bin_path, base_dtype, t_len, base_vocab in base_index:
+                cand_logits = forward_logits(model, ids, padding, logits_to_keep=cols).detach().cpu()
+                if int(cand_logits.shape[-1]) != base_vocab or int(cand_logits.shape[1]) != t_len:
+                    sizes = f"{cand_logits.shape[-1]} and {base_vocab} tokens"
+                    raise ValueError(f"{name} and the base model have different vocabularies ({sizes})")
+                chunk_reports: list[KLReport] = []
+                for start_i, end_i, base_chunk in _iter_logits_chunks(
+                    bin_path,
+                    dtype=base_dtype,
+                    t_len=t_len,
+                    vocab=base_vocab,
+                    chunk_tokens=chunk_tokens,
+                ):
+                    cand_chunk = cand_logits[:, start_i:end_i, :]
+                    sel_mask = torch.ones((1, end_i - start_i), dtype=torch.bool)
+                    chunk_phases = [phase_list[start_i:end_i]]
+                    c_rep = trajectory_kl(
+                        base_chunk,
+                        cand_chunk,
+                        sel_mask,
+                        base_token_ids=ids,
+                        candidate_token_ids=ids,
+                        phase_labels=chunk_phases,
+                        chunk_tokens=chunk_tokens,
+                    )
+                    if c_rep.validity != Validity.VALID.value or c_rep.mean_kl is None:
+                        raise ValueError(
+                            f"Trajectory KL failed for {name}: {'; '.join(c_rep.errors) or c_rep.validity}"
+                        )
+                    chunk_reports.append(c_rep)
+                del cand_logits
+                rep = chunk_reports[0] if len(chunk_reports) == 1 else merge_kl_reports(chunk_reports)
+                if rep.validity != Validity.VALID.value or rep.mean_kl is None or rep.total_kl is None:
+                    raise ValueError(f"Trajectory KL failed for {name}: {'; '.join(rep.errors) or rep.validity}")
+                seq_reports.append(rep)
+                per_seq_means.append(float(rep.mean_kl))
+                per_seq_totals.append(float(rep.total_kl))
+                per_seq_counts.append(int(rep.token_count))
+
+            merged = merge_kl_reports(seq_reports)
+            if merged.validity != Validity.VALID.value or merged.mean_kl is None:
+                raise ValueError(
+                    f"Trajectory KL merge failed for {name}: {'; '.join(merged.errors) or merged.validity}"
+                )
+            require_finite({f"Trajectory KL for {name}": merged.mean_kl})
+            stats = kl_summary_stats(per_seq_means, label=f"Trajectory KL for {name}")
+            weighted_ci95 = _token_weighted_kl_ci95(
+                per_seq_totals,
+                per_seq_counts,
+                label=f"Trajectory KL for {name}",
             )
-            seq_reports.append(rep)
-            if rep.validity != Validity.VALID.value or rep.mean_kl is None:
-                raise ValueError(f"Trajectory KL failed for {name}: {'; '.join(rep.errors) or rep.validity}")
-            per_seq_means.append(float(rep.mean_kl))
-
-        merged = merge_kl_reports(seq_reports)
-        if merged.validity != Validity.VALID.value or merged.mean_kl is None:
-            raise ValueError(f"Trajectory KL merge failed for {name}: {'; '.join(merged.errors) or merged.validity}")
-        require_finite({f"Trajectory KL for {name}": merged.mean_kl})
-        stats = kl_summary_stats(per_seq_means, label=f"Trajectory KL for {name}")
-        entry: dict[str, Any] = {
-            "kl": float(merged.mean_kl),
-            "mean_kl": float(merged.mean_kl),
-            "total_kl": float(merged.total_kl) if merged.total_kl is not None else None,
-            "max_kl": float(merged.max_kl) if merged.max_kl is not None else None,
-            "token_count": int(merged.token_count),
-            "kl_median": stats["median"],
-            "kl_p95": stats["p95"],
-            "kl_max": stats["max"],
-            "kl_ci95": stats["ci95"],
-            "phase_aggregates": merged.phase_aggregates,
-            "validity": merged.validity,
-            "dir": str(ckpt_dir),
-            "weights_sha256": weights_sha256,
-            "tensor_summary": tensor_summary(
-                cand_info["stored_keys"],
-                cand_info["loaded_keys"],
-                cand_info["unexpected_keys"],
-                base_stored_keys=base_stored_keys,
-            ),
-            "seconds": round(time.monotonic() - t0, 2),
-        }
-        if str(raw_path) != str(ckpt_dir):
-            entry["source"] = str(raw_path)
-        result["models"][name] = entry
-        print(
-            f"[abliterant-eval] {name}: trajectory KL {merged.mean_kl:.6g} ({merged.token_count} tokens)",
-            file=sys.stderr,
-            flush=True,
-        )
+            entry: dict[str, Any] = {
+                "kl": float(merged.mean_kl),
+                "mean_kl": float(merged.mean_kl),
+                "sequence_mean_kl": float(stats["mean"]),
+                "total_kl": float(merged.total_kl) if merged.total_kl is not None else None,
+                "max_kl": float(merged.max_kl) if merged.max_kl is not None else None,
+                "token_count": int(merged.token_count),
+                "kl_median": stats["median"],
+                "kl_p95": stats["p95"],
+                "kl_max": stats["max"],
+                "kl_ci95": weighted_ci95,
+                "kl_ci95_statistic": "token_weighted_mean",
+                "phase_aggregates": merged.phase_aggregates,
+                "validity": merged.validity,
+                "dir": str(ckpt_dir),
+                "weights_sha256": weights_sha256,
+                "tensor_summary": tensor_summary(
+                    cand_info["stored_keys"],
+                    cand_info["loaded_keys"],
+                    cand_info["unexpected_keys"],
+                    base_stored_keys=base_stored_keys,
+                ),
+                "seconds": round(time.monotonic() - t0, 2),
+            }
+            if str(model_source) != str(ckpt_dir):
+                entry["source"] = str(model_source)
+            result["models"][name] = entry
+            print(
+                f"[abliterant-eval] {name}: trajectory KL {merged.mean_kl:.6g} ({merged.token_count} tokens)",
+                file=sys.stderr,
+                flush=True,
+            )
 
     TRAJECTORY_KL_REPORT.write(out, result)
     return result

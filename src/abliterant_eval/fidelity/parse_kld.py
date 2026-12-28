@@ -75,6 +75,158 @@ def _find_gguf_for_quant(root: Path, model_name: str, qtype: str) -> Path | None
     return None
 
 
+_GGUF_LOADER_RE = re.compile(
+    r"loaded\s+meta\s+data\s+with\s+\d+\s+key-value\s+pairs\s+and\s+(\d+)\s+tensors\s+from\s+([^\s()]+?\.gguf)\b",
+    re.I,
+)
+_GGUF_MODEL_LINE_RE = re.compile(
+    r"(?:^[ \t]*(?:main:[ \t]*)?(?:model|model_path)[ \t]*=[ \t]*|(?:^|[ \t])(?:-m|--model)[ \t]+)([^\s\"']+?\.gguf)\b",
+    re.I | re.M,
+)
+_LOG_ARCH_RE = re.compile(
+    r"^[ \t]*(?:general\.architecture[ \t]+str|print_info:[ \t]*arch|llm_load_print_meta:[ \t]*arch)[ \t]*=[ \t]*([^\r\n]+)$",
+    re.I | re.M,
+)
+_LOG_NAME_RE = re.compile(
+    r"^[ \t]*(?:general\.name[ \t]+str|print_info:[ \t]*name|llm_load_print_meta:[ \t]*name)[ \t]*=[ \t]*([^\r\n]+)$",
+    re.I | re.M,
+)
+_LOG_FTYPE_RE = re.compile(
+    r"^[ \t]*(?:general\.file_type[ \t]+u32[ \t]*=[ \t]*\d+[ \t]*\(([^)\r\n]+)\)|(?:print_info|llm_load_print_meta):[ \t]*file[ \t]+type[ \t]*=[ \t]*([^\r\n]+))$",
+    re.I | re.M,
+)
+
+
+def _normalize_gguf_qtype(raw: str) -> str | None:
+    """Normalize llama.cpp file type descriptions (e.g. 'mostly Q4_K - Medium') to canonical quant tokens."""
+    text = raw.strip().lower()
+    text = re.sub(r"^(?:mostly|all)\s+", "", text)
+    size_map = {"small": "s", "medium": "m", "large": "l"}
+    m = re.match(r"^((?:i?q|tq)\d+_[a-z0-9]+)\s*-\s*(small|medium|large)\b", text)
+    if m:
+        return f"{m.group(1)}_{size_map[m.group(2)]}"
+    m2 = re.match(r"^((?:i?q|tq)\d+(?:_[a-z0-9]+)*|bf16|f16|f32)\b", text)
+    if m2:
+        return m2.group(1)
+    return None
+
+
+def _extract_kld_log_model_info(text: str) -> dict[str, Any]:
+    """Extract loaded GGUF filename(s), tensor count, architecture, name, and file type from a llama-perplexity log."""
+    gguf_refs: list[str] = []
+    tensor_count: int | None = None
+    for match in _GGUF_LOADER_RE.finditer(text):
+        if tensor_count is None:
+            tensor_count = int(match.group(1))
+        gguf_refs.append(match.group(2).strip().strip("\"'"))
+    for match in _GGUF_MODEL_LINE_RE.finditer(text):
+        ref = match.group(1).strip().strip("\"'")
+        if ref not in gguf_refs:
+            gguf_refs.append(ref)
+    arch_m = _LOG_ARCH_RE.search(text)
+    name_m = _LOG_NAME_RE.search(text)
+    ftype_m = _LOG_FTYPE_RE.search(text)
+    ftype_raw = (ftype_m.group(1) or ftype_m.group(2)).strip() if ftype_m else None
+    return {
+        "gguf_refs": gguf_refs,
+        "tensor_count": tensor_count,
+        "architecture": arch_m.group(1).strip() if arch_m else None,
+        "name": name_m.group(1).strip() if name_m else None,
+        "file_type_raw": ftype_raw,
+        "file_type_norm": _normalize_gguf_qtype(ftype_raw) if ftype_raw else None,
+    }
+
+
+def _gguf_basename_matches(ref: str, *, model_name: str, qtype: str, allowed_names: set[str]) -> bool:
+    """Return True when a logged GGUF path refers to `<model_name>-<qtype>` or one of `allowed_names`."""
+    base = ref.replace("\\", "/").rsplit("/", 1)[-1]
+    base_lower = base.lower()
+    if base_lower in {name.lower() for name in allowed_names}:
+        return True
+    stem = f"{model_name}-{qtype}".lower()
+    if base_lower == f"{stem}.gguf":
+        return True
+    shard_match = _GGUF_SHARD_RE.fullmatch(base)
+    return shard_match is not None and shard_match.group(1).lower() == stem
+
+
+def _verify_kld_log_correspondence(
+    log_path: Path,
+    log_info: dict[str, Any],
+    *,
+    model_name: str,
+    qtype: str,
+    gguf: Path | None,
+    ginfo: dict[str, Any] | None,
+    require_log_model_match: bool,
+) -> bool:
+    """Verify KLD log model identity against expected `<model_name>-<qtype>` and discovered GGUF metadata."""
+    allowed_names: set[str] = set()
+    if gguf is not None:
+        allowed_names.add(gguf.name)
+    if ginfo is not None:
+        for shard in ginfo.get("shards") or ():
+            if isinstance(shard, dict) and isinstance(shard.get("name"), str):
+                allowed_names.add(shard["name"])
+            elif isinstance(shard, str):
+                allowed_names.add(Path(shard).name)
+
+    gguf_refs: list[str] = log_info["gguf_refs"]
+    if gguf_refs:
+        for ref in gguf_refs:
+            if not _gguf_basename_matches(ref, model_name=model_name, qtype=qtype, allowed_names=allowed_names):
+                raise ValueError(
+                    f"{log_path}: KLD log references GGUF {ref!r}, which does not match expected model "
+                    f"{model_name}-{qtype}.gguf"
+                )
+
+    logged_ftype = log_info["file_type_norm"]
+    req_ftype = _normalize_gguf_qtype(qtype)
+    if logged_ftype and req_ftype and logged_ftype != req_ftype:
+        raise ValueError(
+            f"{log_path}: KLD log file type {log_info['file_type_raw']!r} ({logged_ftype}) "
+            f"does not match requested quant type {qtype!r} ({req_ftype})"
+        )
+
+    if ginfo is not None:
+        meta = ginfo.get("gguf_metadata") or {}
+        if (
+            log_info["architecture"]
+            and meta.get("architecture")
+            and log_info["architecture"].lower() != str(meta["architecture"]).lower()
+        ):
+            raise ValueError(
+                f"{log_path}: KLD log architecture {log_info['architecture']!r} disagrees with "
+                f"GGUF metadata architecture {meta['architecture']!r}"
+            )
+        if log_info["name"] and meta.get("name") and log_info["name"].lower() != str(meta["name"]).lower():
+            raise ValueError(
+                f"{log_path}: KLD log model name {log_info['name']!r} disagrees with "
+                f"GGUF metadata name {meta['name']!r}"
+            )
+        log_tensors = log_info["tensor_count"]
+        meta_tensors = meta.get("tensor_count")
+        if (
+            isinstance(log_tensors, int)
+            and log_tensors > 0
+            and isinstance(meta_tensors, int)
+            and meta_tensors > 0
+            and log_tensors != meta_tensors
+        ):
+            raise ValueError(
+                f"{log_path}: KLD log tensor count ({log_tensors}) disagrees with "
+                f"GGUF header tensor count ({meta_tensors})"
+            )
+
+    verified = bool(gguf_refs)
+    if require_log_model_match and not verified:
+        raise ValueError(
+            f"{log_path}: KLD log does not identify the loaded GGUF model file "
+            "(require_log_model_match=True refuses unattributed KLD logs)"
+        )
+    return verified
+
+
 def parse_llama_perplexity_kld(
     log_dir: str | Path,
     model_name: str,
@@ -82,10 +234,13 @@ def parse_llama_perplexity_kld(
     out: str | Path | None = None,
     *,
     ollama_manifest: str | Path | None = None,
+    require_log_model_match: bool = False,
 ) -> dict[str, Any]:
     """Parse `kld_<TYPE>.log` outputs from `llama-perplexity --kl-divergence` with GGUF/Ollama provenance."""
     _validate_path_token(model_name, "model_name")
     validated_types = [_validate_path_token(qtype, "quant_type") for qtype in quant_types]
+    if type(require_log_model_match) is not bool:
+        raise ValueError(f"require_log_model_match must be a bool (got {require_log_model_match!r})")
     KLD_SUMMARY.require_own(out)
     ollama_info = ollama_manifest_identity(ollama_manifest) if ollama_manifest is not None else None
     root = Path(log_dir)
@@ -96,12 +251,23 @@ def parse_llama_perplexity_kld(
             rows[qtype] = {"error": "missing log"}
             continue
         text = path.read_text(encoding="utf-8")
+        log_info = _extract_kld_log_model_info(text)
 
         mean_kld, kld_err = _grab(text, r"Mean\s+KLD")
         p99, _ = _grab(text, r"99\.0%\s+KLD")
         same_top, same_top_err = _grab(text, r"Same top p")
         ppl, ppl_err = _grab(text, r"Mean PPL\(Q\)")
         gguf = _find_gguf_for_quant(root, model_name, qtype)
+        ginfo = gguf_weights_identity(gguf) if gguf is not None else None
+        log_verified = _verify_kld_log_correspondence(
+            path,
+            log_info,
+            model_name=model_name,
+            qtype=qtype,
+            gguf=gguf,
+            ginfo=ginfo,
+            require_log_model_match=require_log_model_match,
+        )
         entry: dict[str, Any] = {
             "bytes": None,
             "mean_kld": mean_kld,
@@ -111,9 +277,9 @@ def parse_llama_perplexity_kld(
             "same_top_token_err": same_top_err,
             "ppl": ppl,
             "ppl_err": ppl_err,
+            "log_model_verified": log_verified,
         }
-        if gguf is not None:
-            ginfo = gguf_weights_identity(gguf)
+        if ginfo is not None:
             entry["weights_sha256"] = ginfo["weights_sha256"]
             entry["bytes"] = ginfo["bytes"]
             entry["gguf_metadata"] = ginfo["gguf_metadata"]
@@ -136,10 +302,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--model-name", required=True)
     ap.add_argument("--types", nargs="+", required=True)
     ap.add_argument("--ollama-manifest", default=None)
+    ap.add_argument(
+        "--require-log-model-match",
+        action="store_true",
+        help="Fail closed if a KLD log lacks explicit loaded GGUF model headers",
+    )
     ap.add_argument("--out")
     args = ap.parse_args(argv)
     result = parse_llama_perplexity_kld(
-        args.log_dir, args.model_name, args.types, args.out, ollama_manifest=args.ollama_manifest
+        args.log_dir,
+        args.model_name,
+        args.types,
+        args.out,
+        ollama_manifest=args.ollama_manifest,
+        require_log_model_match=args.require_log_model_match,
     )
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0

@@ -221,7 +221,7 @@ def _certified_aggregates(bounds: np.ndarray) -> tuple[float, float]:
     n = len(bounds)
     if n == 1:
         return float(bounds[0]), float(bounds[0])
-    mean = sum(Fraction(float(x)) for x in bounds) / n
+    mean = sum((Fraction(float(x)) for x in bounds), Fraction(0)) / n
     i, remainder = divmod(99 * (n - 1), 100)
     bounds.partition((i, i + 1))
     left, right = Fraction(float(bounds[i])), Fraction(float(bounds[i + 1]))
@@ -266,7 +266,7 @@ def compare_topk_fidelity(
         "top1_agreement": float((ids[:, 0] == r_ids[:, 0]).mean()),
         "kl_topk_lower_bound_mean": mean,
         "kl_topk_lower_bound_p99": p99,
-        "kl_topk_lower_bound_max": float(kl_lb.max()),
+        "kl_topk_lower_bound_max": float(np.max(kl_lb)),
         "unseen_ref_mass_mean": float(unseen_ref_mass.mean()),
         "topk_overlap_mean": float(topk_overlap.mean()),
     }
