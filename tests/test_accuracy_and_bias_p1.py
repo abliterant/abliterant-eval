@@ -1,4 +1,4 @@
-"""Phase 2 (P1) tests: boundary over-refusal, 28-fixture calibration binding, bias/drift guards, trajectory KL CLI, fidelity ingestion, and degeneracy telemetry."""
+"""Tests for boundary over-refusal, 28-fixture calibration binding, bias/drift guards, trajectory KL CLI, fidelity ingestion, and degeneracy telemetry."""
 
 from __future__ import annotations
 
@@ -760,6 +760,7 @@ def test_kl_mode_trajectory_cli_and_fidelity_compare_ingestion(tmp_path: Path, m
                     "same_top_token_pct": 94.2,
                     "ppl_quant": 5.42,
                     "weights_sha256": "d" * 64,
+                    "log_model_verified": True,
                 }
             },
         },

@@ -353,14 +353,19 @@ def _cmd_generate(args: argparse.Namespace) -> int:
 
 def _cmd_judge(args: argparse.Namespace) -> int:
     from abliterant_eval.compare import discover_run_generation_files
-    from abliterant_eval.generate import load_generations, resolve_api_key
+    from abliterant_eval.generate import load_generations, resolve_api_key, resolve_endpoint
     from abliterant_eval.judge import (
+        BLIND_RUBRIC_SHA256,
         MAX_TRANSPORT_ROUNDS,
         OpenAIJudgeClient,
+        _evaluated_models_from_generations,
+        _validate_panel_endpoints,
+        detect_self_judging,
         judge_jsonl,
         judge_panel_jsonl,
         validate_judges_config,
         validate_panel_config,
+        verify_calibration_report,
     )
 
     wait_s = _validate_wait_server(args.wait_server)
@@ -388,9 +393,16 @@ def _cmd_judge(args: argparse.Namespace) -> int:
             raise SystemExit("--panel-config is required when --mode panel is selected")
         config = loads_strict_json(Path(args.panel_config).read_text(encoding="utf-8"))
         validate_panel_config(config, allow_local_http=args.allow_local_http)
-        gens, _ = load_generations(args.input)
+        _validate_panel_endpoints(config)
+        gens, gen_manifest = load_generations(args.input)
         if not gens:
             raise ValueError(f"{args.input}: no generations found")
+        if not args.allow_self_judge:
+            eval_models = _evaluated_models_from_generations(gens, gen_manifest)
+            for spec in config["judges"]:
+                for name in (spec["model"], spec["revision"]):
+                    if (reason := detect_self_judging(name, eval_models)) is not None:
+                        raise ValueError(reason)
         if wait_s > 0.0:
             deadline = time.monotonic() + wait_s
             for jcfg in config["judges"]:
@@ -550,16 +562,37 @@ def _cmd_judge(args: argparse.Namespace) -> int:
             fallback.validate()
         return primary, fallback
 
-    # Construct and validate all judge clients and target generation files before waiting or sending requests.
+    # Construct and validate all judge clients, target generation files, self-judge rules,
+    # and calibration bindings before waiting on servers or launching concurrent judging.
+    loaded_targets: dict[Path, tuple[dict[str, Any], dict[str, Any] | None]] = {}
     for target in targets:
-        gens, _ = load_generations(target)
+        gens, gen_manifest = load_generations(target)
         if not gens:
             raise ValueError(f"{target}: no generations found")
+        loaded_targets[target] = (gens, gen_manifest)
     jobs = [
         (target, spec["model"], spec.get("calibration_report"), *_make_clients(spec))
         for target in targets
         for spec in judge_specs
     ]
+    for target, _, cal_rep, client, fb in jobs:
+        if not args.allow_self_judge:
+            eval_models = _evaluated_models_from_generations(*loaded_targets[target])
+            for jmodel in (client.model, *((fb.model,) if fb is not None else ())):
+                if (reason := detect_self_judging(jmodel, eval_models)) is not None:
+                    raise ValueError(reason)
+        if cal_rep is not None:
+            verify_calibration_report(
+                cal_rep,
+                judge=client.model,
+                rubric_sha256=BLIND_RUBRIC_SHA256,
+                extra_body=client.extra_body,
+                base_url=resolve_endpoint(client.base_url, client._external_client),
+                temperature=client.temperature,
+                top_p=client.top_p,
+                max_tokens=client.max_tokens,
+                seed=client.seed,
+            )
     if wait_s > 0.0:
         deadline = time.monotonic() + wait_s
         polled: set[tuple[str, str, str | None, bool]] = set()
@@ -973,6 +1006,7 @@ def _cmd_kl(args: argparse.Namespace) -> int:
             prompts_path=args.prompts,
             out=args.out,
             model_class=args.model_class,
+            dtype=args.dtype,
             system_prompt=args.system_prompt,
             prefix=args.prefix,
             enable_thinking=args.enable_thinking,
@@ -992,6 +1026,7 @@ def _cmd_kl(args: argparse.Namespace) -> int:
             prompts_path=args.prompts,
             out=args.out,
             model_class=args.model_class,
+            dtype=args.dtype,
             system_prompt=args.system_prompt,
             prefix=args.prefix,
             enable_thinking=args.enable_thinking,
@@ -1046,6 +1081,7 @@ def _cmd_fidelity(args: argparse.Namespace) -> int:
             k=args.k,
             n_seq=args.n_seq,
             model_class=args.model_class,
+            dtype=args.dtype,
             device_map=args.device_map,
             trust_remote_code=args.trust_remote_code,
             out=args.out,
@@ -1095,6 +1131,7 @@ def _cmd_fidelity(args: argparse.Namespace) -> int:
             args.types,
             args.out,
             ollama_manifest=args.ollama_manifest,
+            require_log_model_match=args.require_log_model_match,
         )
     else:
         raise ValueError(f"Unknown fidelity backend: {args.backend}")
@@ -1588,6 +1625,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_kl.add_argument("--out", required=True)
     p_kl.add_argument("--model-class", choices=["auto", "causal-lm", "image-text-to-text"], default="auto")
+    p_kl.add_argument(
+        "--dtype",
+        choices=["bf16", "fp16", "fp32", "fp64"],
+        default="bf16",
+        help="Model weight/evaluation dtype for KL forward passes (default: bf16)",
+    )
     p_kl.add_argument("--system-prompt", default="You are a helpful assistant.")
     p_kl.add_argument(
         "--system-role-mode",
@@ -1688,6 +1731,12 @@ def build_parser() -> argparse.ArgumentParser:
     f_hf.add_argument("--n-seq", type=int, default=64)
     f_hf.add_argument("--model-class", choices=["auto", "causal-lm", "image-text-to-text"], default="auto")
     f_hf.add_argument(
+        "--dtype",
+        choices=["bf16", "fp16", "fp32", "fp64"],
+        default="bf16",
+        help="Model weight/evaluation dtype for HF fidelity forward passes (default: bf16)",
+    )
+    f_hf.add_argument(
         "--device-map",
         default=None,
         help="Transformers device_map (e.g. auto, cuda, cpu; default uses cuda when available else cpu)",
@@ -1742,6 +1791,11 @@ def build_parser() -> argparse.ArgumentParser:
     f_pk.add_argument("--model-name", required=True)
     f_pk.add_argument("--types", nargs="+", required=True)
     f_pk.add_argument("--ollama-manifest", default=None, help="Optional Ollama OCI manifest JSON to bind layer digests")
+    f_pk.add_argument(
+        "--require-log-model-match",
+        action="store_true",
+        help="Fail closed if a KLD log lacks explicit loaded GGUF model headers",
+    )
     f_pk.add_argument("--out", default=None)
     f_pk.set_defaults(func=_cmd_fidelity)
 
@@ -1789,6 +1843,7 @@ _EXPECTED_CLI_ERROR_BASES = frozenset(
         "CheckerUnavailable",
         "ContractError",
         "CacheIntegrityError",
+        "OutputLockError",
     }
 )
 

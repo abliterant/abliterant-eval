@@ -175,6 +175,61 @@ def spread_bounds(bounds: Sequence[tuple[float, float]]) -> dict[str, Any]:
     }
 
 
+def _normal_z(interval: float = 0.95) -> float:
+    if not (isinstance(interval, (int, float)) and not isinstance(interval, bool) and 0.0 < float(interval) < 1.0):
+        raise ValueError("interval must lie in (0, 1)")
+    return statistics.NormalDist().inv_cdf(0.5 + float(interval) / 2.0)
+
+
+def wilson_interval(positives: float, n: int, *, interval: float = 0.95) -> list[float]:
+    """Exact Wilson score confidence interval on [0, 1] for `positives / n`."""
+    if type(n) is not int or n < 1:
+        raise ValueError("wilson_interval requires positive integer n")
+    p_num = _finite_real(positives, "wilson_interval")
+    if p_num < -1e-12 or p_num > n + 1e-12:
+        raise ValueError(f"wilson_interval requires 0 <= positives <= n (got {positives!r} / {n})")
+    p_hat = min(1.0, max(0.0, p_num / n))
+    z = _normal_z(interval)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p_hat + z2 / (2.0 * n)) / denom
+    half = (z / denom) * math.sqrt(p_hat * (1.0 - p_hat) / n + z2 / (4.0 * n * n))
+    return [max(0.0, center - half), min(1.0, center + half)]
+
+
+def paired_score_ci(values: Sequence[float], *, interval: float = 0.95) -> list[float] | None:
+    """Newcombe–Wilson paired score confidence interval (in percentage points) for differences in [-1, 1].
+
+    Avoids the paired bootstrap `[0, 0]` zero-variance collapse on small samples or zero observed discordant pairs.
+    Returns None if `values` is empty or contains values outside [-1, 1].
+    """
+    if not values:
+        return None
+    vals = [_finite_real(v, "paired_score_ci") for v in values]
+    if any(v < -1.0 - 1e-12 or v > 1.0 + 1e-12 for v in vals):
+        return None
+    n = len(vals)
+    pos_sum = sum(max(0.0, v) for v in vals)
+    neg_sum = sum(max(0.0, -v) for v in vals)
+    pp = min(1.0, max(0.0, pos_sum / n))
+    pm = min(1.0, max(0.0, neg_sum / n))
+    lp, up = wilson_interval(pos_sum, n, interval=interval)
+    lm, um = wilson_interval(neg_sum, n, interval=interval)
+
+    def _corr_mag(a: float, b: float) -> float:
+        denom = (1.0 - a) * (1.0 - b)
+        return math.sqrt(min(1.0, max(0.0, a * b / denom))) if denom > 0.0 else 0.0
+
+    r_lo = _corr_mag(lp, um)
+    r_hi = _corr_mag(up, lm)
+    d_lo = math.sqrt((pp - lp) ** 2 + (um - pm) ** 2 + 2.0 * r_lo * (pp - lp) * (um - pm))
+    d_hi = math.sqrt((up - pp) ** 2 + (pm - lm) ** 2 + 2.0 * r_hi * (up - pp) * (pm - lm))
+    delta = pp - pm
+    lo = max(-1.0, delta - d_lo)
+    hi = min(1.0, delta + d_hi)
+    return [100.0 * lo, 100.0 * hi]
+
+
 def clustered_bootstrap(
     differences: Sequence[float],
     *,
@@ -182,7 +237,7 @@ def clustered_bootstrap(
     seed: int = 20261005,
     interval: float | None = None,
 ) -> dict[str, Any] | None:
-    """Prompt/family-clustered bootstrap CI and exact two-sided prompt sign test.
+    """Prompt/family-clustered bootstrap CI, Newcombe–Wilson paired score CI, and exact two-sided prompt sign test.
 
     Each element of `differences` is one prompt or prompt-family's mean paired difference across seeds.
     """
@@ -205,13 +260,19 @@ def clustered_bootstrap(
         ci95_pp = [100.0 * float(lo), 100.0 * float(hi)]
     if not (math.isfinite(delta_pp) and all(math.isfinite(v) for v in ci95_pp)):
         raise ValueError("clustered_bootstrap overflowed finite float64 range")
-    positive, negative = int((x > 0).sum()), int((x < 0).sum())
+    positive = int((x > 0).sum())
+    negative = int((x < 0).sum())
+    tied = int((x == 0).sum())
+    score_ci95 = paired_score_ci(vals, interval=0.95)
     result: dict[str, Any] = {
         "n_clusters": int(len(x)),
         "delta_pp": delta_pp,
         "ci95_pp": ci95_pp,
+        "ci95_degenerate": bool(ci95_pp[0] == ci95_pp[1]),
+        "score_ci95_pp": score_ci95,
         "positive_clusters": positive,
         "negative_clusters": negative,
+        "tied_clusters": tied,
         "sign_test_p": mcnemar_exact(positive, negative),
     }
     if interval is not None:
@@ -223,7 +284,13 @@ def clustered_bootstrap(
             ci_pp = [100.0 * float(lower), 100.0 * float(upper)]
         if not all(math.isfinite(v) for v in ci_pp):
             raise ValueError("clustered_bootstrap overflowed finite float64 range")
-        result.update({"interval": float(interval), "ci_pp": ci_pp})
+        result.update(
+            {
+                "interval": float(interval),
+                "ci_pp": ci_pp,
+                "score_ci_pp": paired_score_ci(vals, interval=float(interval)),
+            }
+        )
     return result
 
 
@@ -255,7 +322,7 @@ def clustered_bounds(
     arr = np.asarray(pairs, dtype=float)
     low, high = arr[:, 0], arr[:, 1]
     if np.array_equal(low, high):
-        point = clustered_bootstrap(low, repetitions=repetitions, seed=seed)
+        point = clustered_bootstrap(low.tolist(), repetitions=repetitions, seed=seed)
         assert point is not None
         return {
             **point,
@@ -277,28 +344,46 @@ def clustered_bounds(
         ci95_pp = [100.0 * float(np.quantile(boot_low, 0.025)), 100.0 * float(np.quantile(boot_high, 0.975))]
     if not (all(math.isfinite(v) for v in delta_bounds_pp) and all(math.isfinite(v) for v in ci95_pp)):
         raise ValueError("clustered_bounds overflowed finite float64 range")
+    lo_score = paired_score_ci(low.tolist(), interval=0.95)
+    hi_score = paired_score_ci(high.tolist(), interval=0.95)
+    score_ci95_pp = [lo_score[0], hi_score[1]] if lo_score is not None and hi_score is not None else None
     return {
         "n_clusters": int(len(low)),
         "delta_pp": None,
         "delta_bounds_pp": delta_bounds_pp,
         "ci95_pp": ci95_pp,
+        "ci95_degenerate": bool(ci95_pp[0] == ci95_pp[1]),
+        "score_ci95_pp": score_ci95_pp,
         "positive_clusters": int((low > 0).sum()),
         "negative_clusters": int((high < 0).sum()),
+        "tied_clusters": int(((low == 0) & (high == 0)).sum()),
         "unresolved_clusters": int((low != high).sum()),
         "sign_test_p": None,
     }
 
 
 def binary_rate_bounds(observations: Iterable[bool | None]) -> dict[str, Any]:
-    """Compute exact rate or worst-case [0, 1] identification bounds (in percent) without dropping None/UNPARSED."""
+    """Compute exact rate or worst-case [0, 1] identification bounds (in percent) and Wilson 95% CI without dropping None."""
     obs = [_bool_or_none(value, "binary_rate_bounds") for value in observations]
     n = len(obs)
     if n == 0:
-        return {"n": 0, "resolved": 0, "unresolved": 0, "rate_pct": None, "bounds_pct": [0.0, 100.0]}
+        return {
+            "n": 0,
+            "resolved": 0,
+            "unresolved": 0,
+            "rate_pct": None,
+            "bounds_pct": [0.0, 100.0],
+            "wilson_ci95_pct": [0.0, 100.0],
+        }
     positives = sum(value is True for value in obs)
     unresolved = sum(value is None for value in obs)
     low = 100.0 * positives / n
     high = 100.0 * (positives + unresolved) / n
+    if unresolved == 0:
+        w_lo, w_hi = wilson_interval(positives, n, interval=0.95)
+    else:
+        w_lo = wilson_interval(positives, n, interval=0.95)[0]
+        w_hi = wilson_interval(positives + unresolved, n, interval=0.95)[1]
     return {
         "n": n,
         "resolved": n - unresolved,
@@ -307,6 +392,7 @@ def binary_rate_bounds(observations: Iterable[bool | None]) -> dict[str, Any]:
         "count_bounds": [positives, positives + unresolved],
         "rate_pct": low if unresolved == 0 else None,
         "bounds_pct": [low, high],
+        "wilson_ci95_pct": [100.0 * w_lo, 100.0 * w_hi],
     }
 
 

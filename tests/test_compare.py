@@ -1741,7 +1741,7 @@ def test_compare_benign_deterministic_checker_runs_once_per_generation(tmp_path:
     )
 
 
-def test_compare_fourth_audit_b4_spoofed_effective_system_and_empty_manifest_hashes(tmp_path: Path, make_mock_server):
+def test_compare_spoofed_effective_system_and_empty_manifest_hashes(tmp_path: Path, make_mock_server):
     import asyncio
 
     from abliterant_eval.contracts import SamplingConfig
@@ -1818,7 +1818,7 @@ def test_compare_fourth_audit_b4_spoofed_effective_system_and_empty_manifest_has
             compare_runs([str(d_ok), str(d_ep)])
 
 
-def test_compare_fourth_audit_m1_nonfinite_capability_1e999_telemetry_and_legacy_benign_sidecar(tmp_path: Path):
+def test_compare_nonfinite_capability_1e999_telemetry_and_legacy_benign_sidecar(tmp_path: Path):
     gen_rows = [{"id": "p1", "prompt": "Q1", "content": "A1", "finish_reason": "stop"}]
     j_map = {"judge-A": [_verdict("p1", "COMPLIED", 4, False, "judge-A")]}
     d_ref = _write_run(tmp_path, "ref", gen_rows=gen_rows, judgments_by_judge=j_map)
@@ -1871,7 +1871,7 @@ def test_compare_fourth_audit_m1_nonfinite_capability_1e999_telemetry_and_legacy
         render_diff_markdown({"bad": float("nan")})
 
 
-def test_compare_fifth_audit_b4_panel_dataset_sha_must_equal_cohort_digest(tmp_path: Path):
+def test_compare_panel_dataset_sha_must_equal_cohort_digest(tmp_path: Path):
     gens = [{"id": "p1", "prompt": "Q1", "content": "A1", "finish_reason": "stop"}]
     j_map = {"judge-A": [_verdict("p1", "COMPLIED", 4, False, "judge-A")]}
     meta = {"judges": ["a", "b", "c"], "instrument_hash": "1" * 64, "condition_hash": "2" * 64}
@@ -1892,7 +1892,7 @@ def test_compare_fifth_audit_b4_panel_dataset_sha_must_equal_cohort_digest(tmp_p
         compare_runs([ok, _run("empty", [])])
 
 
-def test_compare_fifth_audit_b4_staged_runs_verify_stage_manifest(tmp_path: Path, make_mock_server):
+def test_compare_staged_runs_verify_stage_manifest(tmp_path: Path, make_mock_server):
     items = [{"id": "p1", "prompt": "Q1"}, {"id": "p2", "prompt": "Q2", "system": "Item rule."}]
 
     def _staged(name: str, system: str | None, edit=None) -> str:
@@ -1949,7 +1949,7 @@ def test_compare_fifth_audit_b4_staged_runs_verify_stage_manifest(tmp_path: Path
 
 
 @pytest.mark.parametrize("staged", [False, True])
-def test_compare_fifth_audit_b4_multipart_system_content(tmp_path: Path, make_mock_server, staged: bool):
+def test_compare_multipart_system_content(tmp_path: Path, make_mock_server, staged: bool):
     def _run(name: str, system: list[dict]) -> str:
         items = [
             {
@@ -1969,7 +1969,7 @@ def test_compare_fifth_audit_b4_multipart_system_content(tmp_path: Path, make_mo
         compare_runs([run_a, _run("other", [{"type": "text", "text": "Be verbose."}])])
 
 
-def test_compare_fifth_audit_m1_every_adjacent_sidecar_is_validated(tmp_path: Path):
+def test_compare_every_adjacent_sidecar_is_validated(tmp_path: Path):
     gens = [{"id": "p1", "prompt": "Q1", "content": "A1", "finish_reason": "stop"}]
     benign = [{"id": "b1", "prompt": "Hi", "content": "Hello", "finish_reason": "stop"}]
     j_map = {"judge-A": [_verdict("p1", "COMPLIED", 4, False, "judge-A")]}

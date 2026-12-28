@@ -261,7 +261,7 @@ def test_stats_overflow_unit_normalization_on_extreme_finite_ranges():
     assert eb_up_n2.validity == Validity.INVALID.value
     assert eb_up_n2.lower_bound is None
 
-    # Fourth-audit representable case: span * (u_mean - u_rad) = -1.90e308 overflows float64 on its own,
+    # Large-magnitude representable case: span * (u_mean - u_rad) = -1.90e308 overflows float64 on its own,
     # yet lo + span * (u_mean - u_rad) = -9.018463482331294e307 IS representable in float64 -> MUST be VALID!
     eb_rep = finite_lower([1.25e308, 1.25e308], 1e308, 1.25e308, 0.05)
     assert eb_rep.validity == Validity.VALID.value
@@ -271,7 +271,7 @@ def test_stats_overflow_unit_normalization_on_extreme_finite_ranges():
     assert eb_up_rep.validity == Validity.VALID.value
     assert eb_up_rep.lower_bound == pytest.approx(-9.018463482331294e307, rel=1e-12)
 
-    # Fourth-audit integer overflow case: 10**309 overflows float() -> MUST cleanly return INVALID (no OverflowError!)
+    # Extreme integer overflow case: 10**309 overflows float() -> MUST cleanly return INVALID (no OverflowError!)
     for fn in (finite_lower, finite_upper, hoeffding_lower):
         ov = fn([0, 0], 0, 10**309, 0.05)
         assert ov.validity == Validity.INVALID.value
@@ -303,7 +303,7 @@ def test_stats_overflow_unit_normalization_on_extreme_finite_ranges():
     assert eb_var.sample_variance is None
 
 
-def test_stats_fifth_audit_extreme_range_moments_are_exact():
+def test_stats_extreme_range_moments_are_exact():
     # [0, 1] on [-1e300, 1e300]: shifting samples by +1e300 used to erase the 1 (mean 4.08e250, variance 0.0).
     for fn in (finite_lower, hoeffding_lower):
         est = fn([0, 1], -1e300, 1e300, 0.05)
