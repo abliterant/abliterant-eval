@@ -2,7 +2,7 @@
 
 Notable changes to `abliterant-eval`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-27
 
 Cryptographic provenance hardening, single-command `verify`, boundary over-refusal & behavioral diagnostic suites, 28-fixture judge calibration binding, anti-bias/drift controls, and multi-architecture hardening with a two-tier test matrix. Existing `v0.1.x` sealed manifests, `blind-rubric-v2` (`9f34a6405cfd`) and `blind-rubric-v3` (`f839c923b1bf`) digests, and `comparison.json` readers remain backward compatible unless `--strict-provenance` is explicitly enabled.
 
