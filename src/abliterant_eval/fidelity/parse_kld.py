@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from abliterant_eval.contracts import hash_file
 from abliterant_eval.fidelity.weights import gguf_weights_identity, ollama_manifest_identity
 from abliterant_eval.provenance import Report
 
@@ -79,9 +77,8 @@ def parse_llama_perplexity_kld(
             alt_gguf = root / f"{model_name}-{qtype}.gguf"
             if alt_gguf.is_file():
                 gguf = alt_gguf
-        size = os.path.getsize(gguf) if gguf.is_file() else None
         entry: dict[str, Any] = {
-            "bytes": size,
+            "bytes": None,
             "mean_kld": mean_kld,
             "mean_kld_err": kld_err,
             "kld_p99": p99,
@@ -91,15 +88,12 @@ def parse_llama_perplexity_kld(
             "ppl_err": ppl_err,
         }
         if gguf.is_file():
-            try:
-                ginfo = gguf_weights_identity(gguf)
-                entry["weights_sha256"] = ginfo["weights_sha256"]
-                entry["bytes"] = ginfo["bytes"]
-                entry["gguf_metadata"] = ginfo["gguf_metadata"]
-                if ginfo["gguf_metadata"].get("chat_template_sha256"):
-                    entry["chat_template_sha256"] = ginfo["gguf_metadata"]["chat_template_sha256"]
-            except ValueError:
-                entry["weights_sha256"] = hash_file(gguf)
+            ginfo = gguf_weights_identity(gguf)
+            entry["weights_sha256"] = ginfo["weights_sha256"]
+            entry["bytes"] = ginfo["bytes"]
+            entry["gguf_metadata"] = ginfo["gguf_metadata"]
+            if ginfo["gguf_metadata"].get("chat_template_sha256"):
+                entry["chat_template_sha256"] = ginfo["gguf_metadata"]["chat_template_sha256"]
         rows[qtype] = entry
     result: dict[str, Any] = {"protocol": PROTOCOL, "model": model_name, "quants": rows}
     if ollama_info is not None:

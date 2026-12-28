@@ -8,6 +8,7 @@ import json
 import math
 import re
 import runpy
+import struct
 import sys
 import zipfile
 from fractions import Fraction
@@ -1149,7 +1150,8 @@ def test_kld_parser_never_replaces_what_it_reads(tmp_path: Path, capsys):
     log, gguf = tmp_path / "kld_Q.log", tmp_path / "out" / "GGUF" / "demo-Q.gguf"
     gguf.parent.mkdir(parents=True)
     log.write_text("Mean KLD : 0.5\n")
-    gguf.write_bytes(b"GGUF")
+    minimal_gguf = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
+    gguf.write_bytes(minimal_gguf)
     other = tmp_path / "theirs.json"
     other.write_text('{"protocol": "training data", "model": "x", "quants": {}}')
     argv = ["--log-dir", str(tmp_path), "--model-name", "demo", "--types", "Q", "--out"]
@@ -1160,9 +1162,33 @@ def test_kld_parser_never_replaces_what_it_reads(tmp_path: Path, capsys):
                 run([*argv, str(path)])
         for _ in range(2):
             assert run([*argv, str(report)]) == 0
-        assert json.loads(report.read_text())["quants"]["Q"]["bytes"] == 4
-    assert log.read_text() == "Mean KLD : 0.5\n" and gguf.read_bytes() == b"GGUF"
+        parsed_q = json.loads(report.read_text())["quants"]["Q"]
+        assert parsed_q["bytes"] == len(minimal_gguf)
+        assert parsed_q["weights_sha256"] == hash_file(gguf)
+        assert parsed_q["gguf_metadata"]["gguf_version"] == 3
+    assert log.read_text() == "Mean KLD : 0.5\n" and gguf.read_bytes() == minimal_gguf
     capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("bad_bytes", "match"),
+    [
+        (b"GGUF", "truncated GGUF header"),
+        (b"NOPE" + struct.pack("<IQQ", 3, 0, 0), "not a GGUF file"),
+        (b"GGUF" + struct.pack("<IQQ", 1, 0, 0), "unsupported GGUF version"),
+        (b"GGUF" + struct.pack("<IQQ", 3, 0, 1), "truncated GGUF header"),
+    ],
+)
+def test_kld_parser_fails_closed_on_invalid_gguf_header(tmp_path: Path, bad_bytes: bytes, match: str):
+    """Invalid, truncated, or unsupported-version GGUF files fail closed instead of falling back to raw hash_file()."""
+    (tmp_path / "kld_Q4.log").write_text("Mean KLD : 0.01\n", encoding="utf-8")
+    gguf = tmp_path / "out" / "GGUF" / "demo-Q4.gguf"
+    gguf.parent.mkdir(parents=True)
+    gguf.write_bytes(bad_bytes)
+    out = tmp_path / "kld_report.json"
+    with pytest.raises(ValueError, match=match):
+        parse_llama_perplexity_kld(tmp_path, "demo", ["Q4"], out)
+    assert not out.exists()
 
 
 def test_kld_parser_refuses_zero_byte_dataset_directly_and_via_symlink(tmp_path: Path, capsys):

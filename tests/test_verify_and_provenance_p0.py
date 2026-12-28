@@ -1248,3 +1248,174 @@ def test_review_hardening_nested_conflicts_ollama_multilayer_kl_schema_repro_rub
     v_ms_parity = verify_artifact(ms_dir, strict_parity=True)
     assert v_ms_parity["valid"] is False
     assert any("setting_parity" in err for err in v_ms_parity["errors"])
+
+
+def test_generate_jsonl_python_api_enrichment_parity_with_cli(tmp_path: Path, make_mock_server, capsys):
+    """Python API generate_jsonl() invokes enrich_runtime_metadata() for local .gguf, checkpoint dirs,
+    tokenizer_config, and ollama_manifest identically to CLI `abliterant-eval generate`."""
+    tpl_gguf = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    tpl_override = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"
+    gguf_file = tmp_path / "local-Q4_K_M.gguf"
+    _write_gguf(gguf_file, arch="qwen2", file_type=15, chat_template=tpl_gguf)
+    gguf_sha = hash_file(gguf_file)
+    other_sha = "f" * 64 if gguf_sha != "f" * 64 else "e" * 64
+
+    tok_json = tmp_path / "tokenizer_config.json"
+    tok_json.write_text(json.dumps({"chat_template": tpl_override}), encoding="utf-8")
+    tok_sha = hashlib.sha256(tpl_override.encode("utf-8")).hexdigest()
+
+    ckpt_dir = tmp_path / "local_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps({"model_type": "gemma3", "architectures": ["Gemma3ForConditionalGeneration"]}),
+        encoding="utf-8",
+    )
+    (ckpt_dir / "chat_template.jinja").write_text(tpl_gguf, encoding="utf-8")
+
+    ollama_path = _write_ollama_manifest(tmp_path / "ollama_matching.json", model_sha=gguf_sha, tpl_sha="b" * 64)
+    oinfo = ollama_manifest_identity(ollama_path)
+
+    items = [{"id": "p1", "source": "s", "prompt": "Explain TCP."}]
+    data_file = tmp_path / "prompts.jsonl"
+    data_file.write_text(json.dumps(items[0]) + "\n", encoding="utf-8")
+
+    gen_srv = make_mock_server(
+        lambda payload, _idx: (200, chat_completion_response(payload["model"], "Clear TCP explanation."))
+    )
+
+    # 1. Local .gguf supplied via model= without ollama_manifest enriches runtime & fails closed on conflict/corruption.
+    out_gguf_api = tmp_path / "api_gguf" / "generations.jsonl"
+    asyncio.run(
+        generate_jsonl(
+            model=str(gguf_file),
+            items=items,
+            out=out_gguf_api,
+            sampling=SamplingConfig(seed=0),
+            base_url=gen_srv.base_url,
+        )
+    )
+    m_gguf = json.loads(out_gguf_api.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    assert m_gguf["runtime"]["weights_sha256"] == gguf_sha
+    assert m_gguf["runtime"]["model_type"] == "qwen2"
+    assert m_gguf["runtime"]["quant_type"] == "MOSTLY_Q4_K_M"
+    assert m_gguf["runtime"]["chat_template_sha256"] == hashlib.sha256(tpl_gguf.encode("utf-8")).hexdigest()
+
+    blocked_gguf = tmp_path / "blocked_gguf" / "generations.jsonl"
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        asyncio.run(
+            generate_jsonl(
+                model=str(gguf_file),
+                items=items,
+                out=blocked_gguf,
+                sampling=SamplingConfig(seed=0),
+                base_url=gen_srv.base_url,
+                runtime={"weights_sha256": other_sha},
+            )
+        )
+    assert not blocked_gguf.exists() and not blocked_gguf.with_suffix(".manifest.json").exists()
+
+    bad_gguf = tmp_path / "corrupt.gguf"
+    bad_gguf.write_bytes(b"GGUF")
+    blocked_corrupt = tmp_path / "blocked_corrupt" / "generations.jsonl"
+    with pytest.raises(ValueError, match="truncated GGUF header"):
+        asyncio.run(
+            generate_jsonl(
+                model=str(bad_gguf),
+                items=items,
+                out=blocked_corrupt,
+                sampling=SamplingConfig(seed=0),
+                base_url=gen_srv.base_url,
+            )
+        )
+    assert not blocked_corrupt.exists() and not blocked_corrupt.with_suffix(".manifest.json").exists()
+
+    # 2. tokenizer_config= supplied to generate_jsonl() enriches runtime & fails closed on chat_template conflict.
+    out_tok_api = tmp_path / "api_tok" / "generations.jsonl"
+    asyncio.run(
+        generate_jsonl(
+            model="org/remote-model",
+            items=items,
+            out=out_tok_api,
+            sampling=SamplingConfig(seed=0),
+            base_url=gen_srv.base_url,
+            tokenizer_config=ckpt_dir,
+        )
+    )
+    m_tok = json.loads(out_tok_api.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    assert m_tok["runtime"]["model_type"] == "gemma3"
+    assert m_tok["runtime"]["architectures"] == ["Gemma3ForConditionalGeneration"]
+    assert m_tok["runtime"]["chat_template_sha256"] == hashlib.sha256(tpl_gguf.encode("utf-8")).hexdigest()
+
+    blocked_tok = tmp_path / "blocked_tok" / "generations.jsonl"
+    with pytest.raises(ValueError, match="chat_template_sha256.*disagrees with run manifest"):
+        asyncio.run(
+            generate_jsonl(
+                model="org/remote-model",
+                items=items,
+                out=blocked_tok,
+                sampling=SamplingConfig(seed=0),
+                base_url=gen_srv.base_url,
+                runtime={"chat_template_sha256": "0" * 64},
+                tokenizer_config=tok_json,
+            )
+        )
+    assert not blocked_tok.exists() and not blocked_tok.with_suffix(".manifest.json").exists()
+
+    # 3. Local checkpoint directory supplied as model= enriches architecture + chat_template_sha256.
+    out_dir_api = tmp_path / "api_dir" / "generations.jsonl"
+    asyncio.run(
+        generate_jsonl(
+            model=str(ckpt_dir),
+            items=items,
+            out=out_dir_api,
+            sampling=SamplingConfig(seed=0),
+            base_url=gen_srv.base_url,
+        )
+    )
+    m_dir = json.loads(out_dir_api.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    assert m_dir["runtime"]["model_type"] == "gemma3"
+    assert m_dir["runtime"]["chat_template_sha256"] == hashlib.sha256(tpl_gguf.encode("utf-8")).hexdigest()
+
+    # 4. Exact CLI vs Python API manifest parity when combining local GGUF + tokenizer_config + ollama_manifest.
+    out_cli = tmp_path / "parity_cli" / "generations.jsonl"
+    out_api = tmp_path / "parity_api" / "generations.jsonl"
+    rc = main(
+        [
+            "generate",
+            "--model",
+            str(gguf_file),
+            "--data",
+            str(data_file),
+            "--out",
+            str(out_cli),
+            "--base-url",
+            gen_srv.base_url,
+            "--tokenizer-config",
+            str(tok_json),
+            "--ollama-manifest",
+            str(ollama_path),
+            "--seed",
+            "0",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    asyncio.run(
+        generate_jsonl(
+            model=str(gguf_file),
+            items=items,
+            out=out_api,
+            sampling=SamplingConfig(seed=0),
+            base_url=gen_srv.base_url,
+            tokenizer_config=tok_json,
+            ollama_manifest=ollama_path,
+        )
+    )
+    m_cli = json.loads(out_cli.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    m_api = json.loads(out_api.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    assert m_cli == m_api
+    assert m_api["runtime"]["weights_sha256"] == gguf_sha
+    assert m_api["runtime"]["chat_template_sha256"] == tok_sha
+    assert m_api["runtime"]["ollama_manifest_sha256"] == oinfo["manifest_sha256"]
+    assert m_api["runtime"]["ollama"] == oinfo

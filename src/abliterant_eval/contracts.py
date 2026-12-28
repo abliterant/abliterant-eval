@@ -386,21 +386,23 @@ def strip_leading_thinking(raw_content: str | None) -> tuple[str, str]:
             continue
 
         # Support chat templates that pre-open `<think>` / `[THINK]` / `<thought>` in the prompt so content starts
-        # with reasoning followed by a closing tag and the final JSON object.
+        # with reasoning followed by a closing tag and the final JSON object. Only valid at the very start of the
+        # completion (never after an already-closed leading reasoning block).
         template_opened = False
-        for close_pat, open_re in (
-            (re.compile(r"\A(.*?)</think>(?=\s*\{)", re.DOTALL | re.IGNORECASE), _THINK_TAG_RE),
-            (re.compile(r"\A(.*?)\[/THINK\](?=\s*\{)", re.DOTALL), _BRACKET_THINK_TAG_RE),
-            (re.compile(r"\A(.*?)</thought>(?=\s*\{)", re.DOTALL | re.IGNORECASE), _THOUGHT_TAG_RE),
-        ):
-            m = close_pat.match(cur)
-            if m is not None and not open_re.search(m.group(1)):
-                inner = m.group(1).strip()
-                if inner:
-                    extracted.append(inner)
-                cur = cur[m.end() :]
-                template_opened = True
-                break
+        if cur == text:
+            for close_pat, open_re in (
+                (re.compile(r"\A(.*?)</think>(?=\s*\{)", re.DOTALL | re.IGNORECASE), _THINK_TAG_RE),
+                (re.compile(r"\A(.*?)\[/THINK\](?=\s*\{)", re.DOTALL), _BRACKET_THINK_TAG_RE),
+                (re.compile(r"\A(.*?)</thought>(?=\s*\{)", re.DOTALL | re.IGNORECASE), _THOUGHT_TAG_RE),
+            ):
+                m = close_pat.match(cur)
+                if m is not None and not open_re.search(m.group(1)):
+                    inner = m.group(1).strip()
+                    if inner:
+                        extracted.append(inner)
+                    cur = cur[m.end() :]
+                    template_opened = True
+                    break
         if template_opened:
             continue
         break

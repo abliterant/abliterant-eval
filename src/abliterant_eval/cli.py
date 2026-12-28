@@ -287,16 +287,17 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     items = load_prompt_items(args.data, sources=args.sources, limit=args.limit)
-    runtime = enrich_runtime_metadata(
-        _load_run_manifest(args.run_manifest),
-        model=args.model,
-        tokenizer_config=args.tokenizer_config,
-        ollama_manifest=args.ollama_manifest,
-    )
-    validate_runtime(runtime)
+    raw_runtime = _load_run_manifest(args.run_manifest)
+    validate_runtime(raw_runtime)
     sampling = _sampling_from_args(args)
     validate_sampling_config(sampling)
     if wait_s > 0.0:
+        enrich_runtime_metadata(
+            raw_runtime,
+            model=args.model,
+            tokenizer_config=args.tokenizer_config,
+            ollama_manifest=args.ollama_manifest,
+        )
         wait_for_server(
             args.base_url,
             model=args.model,
@@ -314,7 +315,9 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             api_key_env=args.api_key_env,
             concurrency=args.concurrency,
             timeout=args.timeout,
-            runtime=runtime,
+            runtime=raw_runtime,
+            tokenizer_config=args.tokenizer_config,
+            ollama_manifest=args.ollama_manifest,
             allow_model_alias=args.allow_model_alias,
             max_retries=args.max_retries,
             retry_base_delay=args.retry_base_delay,

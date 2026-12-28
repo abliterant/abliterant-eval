@@ -1096,6 +1096,7 @@ async def generate_jsonl(
     concurrency: int = 32,
     timeout: float = 3600.0,
     runtime: dict[str, Any] | None = None,
+    tokenizer_config: str | Path | None = None,
     ollama_manifest: str | Path | None = None,
     allow_model_alias: bool = False,
     max_retries: int = 3,
@@ -1106,13 +1107,18 @@ async def generate_jsonl(
 ) -> dict[str, Any]:
     """Generate responses into a manifest-bound, resumable JSONL file with retry backoff and SIGINT hygiene.
 
-    `base_url` defaults to the endpoint of `client`, or to a local server without one.
+    `base_url` defaults to the endpoint of `client`, or to a local server without one. Local `.gguf`/checkpoint
+    `model` paths, `tokenizer_config`, and `ollama_manifest` are enriched via `enrich_runtime_metadata()` with
+    fail-closed conflict checks matching the CLI.
     """
     validate_sampling_config(sampling)
+    runtime = enrich_runtime_metadata(
+        runtime,
+        model=model,
+        tokenizer_config=tokenizer_config,
+        ollama_manifest=ollama_manifest,
+    )
     validate_runtime(runtime)
-    if ollama_manifest is not None:
-        runtime = enrich_runtime_metadata(runtime, model=model, ollama_manifest=ollama_manifest)
-        validate_runtime(runtime)
     base_url = resolve_endpoint(base_url, client)
     own_retries = client_retries(client)
     validate_run_limits(
