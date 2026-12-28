@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "openai>=1.40.0",
+    "openai>=1.55.3",
     "datasets>=2.19.0",
     "numpy>=1.26.0",
     "Pillow>=10.0.0",
@@ -53,6 +53,7 @@ onnx = [
 ]
 dev = [
     "build>=1.2.0",
+    "mypy>=1.11.0",
     "pytest>=8.0.0",
     "ruff>=0.6.0",
 ]
@@ -87,3 +88,35 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B", "SIM"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = [
+    "datasets",
+    "datasets.*",
+    "huggingface_hub",
+    "huggingface_hub.*",
+    "instruction_following_eval",
+    "instruction_following_eval.*",
+    "lm_eval",
+    "lm_eval.*",
+    "mlx",
+    "mlx.*",
+    "mlx_vlm",
+    "mlx_vlm.*",
+    "onnxruntime_genai",
+    "onnxruntime_genai.*",
+    "safetensors",
+    "safetensors.*",
+    "torch",
+    "torch.*",
+    "transformers",
+    "transformers.*",
+    "vllm",
+    "vllm.*",
+]
+ignore_missing_imports = true

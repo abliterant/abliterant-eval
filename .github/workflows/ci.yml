@@ -38,6 +38,9 @@ jobs:
       - name: Lint with ruff
         run: ruff check src tests
 
+      - name: Type-check with mypy
+        run: mypy src
+
       - name: Run unit test suite
         run: pytest -q
 

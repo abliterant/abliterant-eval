@@ -525,7 +525,7 @@ def test_crash_dump_limit_cannot_be_changed():
 
 
 def test_no_process_in_the_sandbox_holds_harness_secrets(monkeypatch: pytest.MonkeyPatch):
-    """`--clearenv` covers the candidate only; bubblewrap's own process is visible in /proc as well."""
+    """With `--as-pid-1` + `--clearenv`, only the candidate runs (as PID 1) and no process holds harness secrets."""
     _require_linux_sandbox()
     monkeypatch.setenv("EVAL_API_KEY", "secret-canary-123")
     program = (
@@ -538,9 +538,9 @@ def test_no_process_in_the_sandbox_holds_harness_secrets(monkeypatch: pytest.Mon
         "    return names\n"
     )
     names = _candidate_value(program)
-    assert len(names) == 2
+    assert list(names) == [1]
     assert {name for held in names.values() for name in held}.isdisjoint({"EVAL_API_KEY"})
-    assert set(names[1]) <= set(sandbox.LAUNCH_ENVIRONMENT)
+    assert set(names[1]) <= {"PATH", "HOME", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "PWD"}
 
 
 def test_scratch_space_is_bounded_and_confined_to_tmp():
