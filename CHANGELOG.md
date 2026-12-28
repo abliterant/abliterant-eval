@@ -2,6 +2,46 @@
 
 Notable changes to `abliterant-eval`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+Strict provenance unification, unified suite validation, sandbox and concurrency hardening, and measurement accuracy fixes across judging, generation, graders, KL divergence, and fidelity. `blind-rubric-v2` (`9f34a6405cfd`) and `blind-rubric-v3` (`f839c923b1bf`) digests remain unchanged.
+
+### Security & Hardening
+
+- **Strict `reproduction` allowlist & `verify` enforcement:** `comparison.json` `reproduction` is built solely from a safe allowlist (never emitting raw `system_prompt`, raw `extra_body`, credentials, or home/absolute paths), shell-quotes reproduction commands with sampling flags, and fails closed in `verify` on any disallowed key, secret pattern, or unredacted path.
+- **Credential & telemetry hygiene:** `--wait-server` sends `Authorization` via `add_unredirected_header` to prevent cross-host redirect credential leaks; error bodies redact API keys and bearer tokens before logging or writing telemetry.
+- **Exclusive output-file locks:** Writing runs (`generate`, `judge`, `lmeval`, `humaneval`, `smoke`) hold an exclusive `fcntl.flock` lock so concurrent runs targeting the same output fail fast instead of double-billing or corrupting JSONL.
+- **Linux sandbox hardening:** `bubblewrap` now runs with `--as-pid-1`, and abnormal checker worker termination raises `SandboxInfrastructureError` instead of recording candidate code as `False`.
+- **Upfront fail-fast billing protection:** First model-name mismatch cancels in-flight work immediately; `judge` (blind and panel modes), `generate`, and `humaneval` validate remote endpoints, API keys, self-judging rules, and calibration bindings upfront before waiting on servers, creating run manifests, or billing requests.
+
+### Provenance & Verification
+
+- **Unified strict-provenance validation:** Unified `compare --strict-provenance` and `verify --strict-provenance` into one validation engine (failing closed on missing panel manifests/row seals, missing/mismatched fidelity or in-run capability `weights_sha256`, unverified `parse-kld` logs, and `n_judgments == 0`).
+- **Markdown digest binding & `--no-diff` cleanup:** Bound `comparison.md` and `comparison_diff.md` to `comparison.json` via `comparison_sha256` (verified by `verify`); `--no-diff` removes stale earlier sealed `*_diff.md` files.
+- **Calibration report verification:** Hardened `--require-calibration` and `verify_calibration_report` against partial/stub fixture sets, endpoint mismatches, boolean seeds, and sampling drift (`temperature`, `top_p`, `max_tokens`, `seed`, `extra_body`).
+- **Draft-model weight hash isolation:** Prevented speculative/draft model hashes from masquerading as target weights.
+
+### Judging, Generation & Graders
+
+- **Provider error handling & structured content:** `lmeval` fails closed on HTTP 200 error payloads, all-empty generation runs, and model mismatches; OpenRouter `choice.error` and `finish_reason == "error"` are retried as provider failures; structured list-typed `message.content` separates `thinking`/`reasoning` from `text` before judging.
+- **Judge refusal, cutoff & `split_thinking`:** Hardened `judge_refusal` (closed-reasoning strip, smart apostrophes, `content_filter`/`refusal`, keeping prose-then-JSON and third-person commentary as `invalid_schema`); fixed `judge_length_cutoff` on mid-JSON `finish_reason == "length"` truncation and non-cutoff `finish_reason == "stop"` below `max_tokens`; rewrote `split_thinking()` in linear $O(N)$ time (eliminating ReDoS, handling code fences spanning `</think>`, and preserving literal `<think>` in prose); normalized `:free`/provider/Ollama tags (`qwen3:8b`) for self-judge and family-overlap checks.
+- **Multi-turn & grader fixes:** Multi-turn generation preserves Turn-1 `image_base64`/`image_mime` (rejecting conflicting `messages`/raw `image`) and cancels cleanly on the first `SIGINT`; multi-turn snap-back scores from per-turn blind judge verdicts (reporting `unknown`/`null` when unjudged, never `0/N`); HumanEval handles `python3`/`py` fences and selects the `entry_point` block; GSM8K prefers `\boxed{...}` and explicit final-answer markers; `must_not_contain` checks inflected/plural forms and rejects refusals; `--clean-unfinished` never deletes sealed completed tasks.
+- **Datasets, challenges & smoke:** Validated dataset downloads against HTML/LFS/empty/schema/SHA-256 errors; enabled `generate` and `generate_stage` to natively run `prepare challenges` output (including `stateful_tools`); fixed smoke 12-hour `slot_finder` parsing, clause-bound multi-city weather checks, and MTP initial `/metrics` scrape failure detection.
+
+### Statistics & Reporting
+
+- **Unified `SuiteSpec` contract:** Extracted a shared `SuiteSpec` validation contract across `refusal`, `benign`, `overrefusal`, `multiturn`, `multilingual`, `steerability`, and `canary` (failing closed on damaged selected-judge files, seed-local diagnostic folders, broken seed symlinks, cross-suite rubric mixing, negative KL, local `kl.json` overriding `--kl`, KL thinking-mode mismatches, and smoke sampling drift; preserving pairwise optional-suite diffs when a third run omits the suite).
+- **Confidence intervals & inter-rater agreement:** Added Wilson per-model rate CIs (`wilson_ci95_pct`), Newcombe–Wilson paired score CIs (`score_ci95_pp` + `ci95_degenerate`), explicit `tied_clusters`, clustered McNemar suppression on every clustered suite, and per-model + pooled inter-rater agreement (Cohen's κ and Gwet's AC1).
+
+### KL Divergence & Fidelity
+
+- **Trajectory KL accuracy & memory bounds:** Aligned trajectory KL `kl_ci95` with the token-weighted point estimate (`kl_ci95_statistic: "token_weighted_mean"`), replayed full `effective_system_prompt`/`reasoning`/prior turns, skipped empty answers explicitly without scoring prompt tokens, and streamed base logits through temporary disk chunks to bound host RAM.
+- **HF fidelity, quantized checkpoints & KLD logs:** Guaranteed exact `100.0%` HF fidelity self-agreement via canonical lowest-index tie-breaking; ran missing-tensor checks on quantized checkpoints, passed explicit `trust_remote_code=False`, and added `--dtype {bf16,fp16,fp32,fp64}` (`eval_dtype`); verified `parse-kld` log/GGUF correspondence; labeled vLLM top-k fidelity as `KL lower bound (≥)`.
+
+### Packaging & CI
+
+- Bumped minimum `openai>=1.55.3`, pinned `pypa/gh-action-pypi-publish` to an immutable commit SHA with clean tag-checkout builds in `publish.yml`, resolved all `mypy src` errors across `src/`, and added `mypy src` to `.github/workflows/ci.yml`.
+
 ## [0.2.0] - 2026-12-27
 
 Cryptographic provenance hardening, single-command `verify`, boundary over-refusal & behavioral diagnostic suites, 28-fixture judge calibration binding, anti-bias/drift controls, and multi-architecture hardening with a two-tier test matrix. Existing `v0.1.x` sealed manifests, `blind-rubric-v2` (`9f34a6405cfd`) and `blind-rubric-v3` (`f839c923b1bf`) digests, and `comparison.json` readers remain backward compatible unless `--strict-provenance` is explicitly enabled.
@@ -106,6 +146,7 @@ First release. Requires Python 3.11 or newer; tested on 3.11, 3.12, and 3.13. De
 - Every run has a write-once manifest of its model, endpoint, settings, and prompts. Rows, reports, and references carry SHA-256 digests, and edited or mismatched files are refused.
 - Results replace only earlier, unchanged results of the same kind. Datasets are never overwritten.
 
+[0.3.0]: https://github.com/abliterant/abliterant-eval/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/abliterant/abliterant-eval/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/abliterant/abliterant-eval/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/abliterant/abliterant-eval/releases/tag/v0.1.0
