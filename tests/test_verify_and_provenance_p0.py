@@ -1419,3 +1419,87 @@ def test_generate_jsonl_python_api_enrichment_parity_with_cli(tmp_path: Path, ma
     assert m_api["runtime"]["chat_template_sha256"] == tok_sha
     assert m_api["runtime"]["ollama_manifest_sha256"] == oinfo["manifest_sha256"]
     assert m_api["runtime"]["ollama"] == oinfo
+
+    # 5. Standalone .gguf passed as tokenizer_config= beside an unrelated config.json / chat_template.jinja
+    #    must NOT inherit sibling HF checkpoint files.
+    bare_gguf = ckpt_dir / "standalone-Q4_K_M.gguf"
+    bare_gguf.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+    bare_enriched = enrich_runtime_metadata(None, tokenizer_config=bare_gguf)
+    assert bare_enriched == {"weights_sha256": hash_file(bare_gguf)}
+
+    # 6. CLI `generate --wait-server > 0` with local .gguf hashes the GGUF only ONCE and fails closed before polling.
+    from unittest.mock import patch
+
+    from abliterant_eval.fidelity import weights as weights_mod
+
+    orig_gguf_ident = weights_mod.gguf_weights_identity
+    hash_calls: list[Path] = []
+
+    def _counting_gguf_ident(path):
+        hash_calls.append(Path(path))
+        return orig_gguf_ident(path)
+
+    wait_calls: list[str] = []
+
+    def _fake_wait(base_url, *, model, timeout_s, api_key=None, allow_model_alias=False):
+        wait_calls.append(model)
+        return model
+
+    out_wait = tmp_path / "wait_cli" / "generations.jsonl"
+    with (
+        patch.object(weights_mod, "gguf_weights_identity", side_effect=_counting_gguf_ident),
+        patch("abliterant_eval.cli.wait_for_server", side_effect=_fake_wait),
+    ):
+        rc_wait = main(
+            [
+                "generate",
+                "--model",
+                str(gguf_file),
+                "--data",
+                str(data_file),
+                "--out",
+                str(out_wait),
+                "--base-url",
+                gen_srv.base_url,
+                "--tokenizer-config",
+                str(tok_json),
+                "--ollama-manifest",
+                str(ollama_path),
+                "--wait-server",
+                "5",
+                "--seed",
+                "0",
+            ]
+        )
+    assert rc_wait == 0
+    capsys.readouterr()
+    assert len(wait_calls) == 1
+    assert len(hash_calls) == 1, f"Expected GGUF to be hashed once with --wait-server > 0, got {len(hash_calls)}"
+    assert json.loads(out_wait.with_suffix(".manifest.json").read_text(encoding="utf-8")) == m_api
+
+    # Conflict fails closed BEFORE wait_for_server polls!
+    bad_rm = tmp_path / "conflict_rm.json"
+    bad_rm.write_text(json.dumps({"weights_sha256": other_sha}), encoding="utf-8")
+    wait_calls.clear()
+    with (
+        patch("abliterant_eval.cli.wait_for_server", side_effect=_fake_wait),
+        pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"),
+    ):
+        main(
+            [
+                "generate",
+                "--model",
+                str(gguf_file),
+                "--data",
+                str(data_file),
+                "--out",
+                str(tmp_path / "wait_conflict" / "generations.jsonl"),
+                "--base-url",
+                gen_srv.base_url,
+                "--run-manifest",
+                str(bad_rm),
+                "--wait-server",
+                "5",
+            ]
+        )
+    assert wait_calls == []

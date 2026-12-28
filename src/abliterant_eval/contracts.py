@@ -60,6 +60,12 @@ _THINK_UNOPENED_RE = re.compile(r"\A(.*)</think>", re.DOTALL | re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"<(/?)think>", re.IGNORECASE)
 _BRACKET_THINK_TAG_RE = re.compile(r"\[(/?)THINK\]")
 _THOUGHT_TAG_RE = re.compile(r"<(/?)thought>", re.IGNORECASE)
+_ANY_REASONING_TAG_RE = re.compile(r"(?i:</?think>|</?thought>)|\[/?THINK\]|<\|(?:channel|start|end|message|return)\|>")
+_TEMPLATE_OPENED_CLOSE_PATS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\A(.*?)</think>(?=\s*\{)", re.DOTALL | re.IGNORECASE),
+    re.compile(r"\A(.*?)\[/THINK\](?=\s*\{)", re.DOTALL),
+    re.compile(r"\A(.*?)</thought>(?=\s*\{)", re.DOTALL | re.IGNORECASE),
+)
 _HARMONY_LEAD_RE = re.compile(
     r"\A\s*(?:<\|start\|>assistant)?<\|channel\|>(?:analysis|commentary)(?:<\|message\|>)?(.*?)"
     r"(?:<\|end\|>\s*)?(?:<\|start\|>assistant)?<\|channel\|>final(?:<\|message\|>)?(.*)\Z",
@@ -355,6 +361,7 @@ def strip_leading_thinking(raw_content: str | None) -> tuple[str, str]:
     text = "" if raw_content is None else str(raw_content)
     extracted: list[str] = []
     cur = text
+    first_pass = True
 
     while True:
         hm = _HARMONY_LEAD_RE.match(cur)
@@ -363,10 +370,12 @@ def strip_leading_thinking(raw_content: str | None) -> tuple[str, str]:
             if inner:
                 extracted.append(inner)
             cur = _HARMONY_TAIL_RE.sub("", hm.group(2))
+            first_pass = False
             continue
         hm_final = _HARMONY_FINAL_ONLY_RE.match(cur)
         if hm_final is not None:
             cur = _HARMONY_TAIL_RE.sub("", hm_final.group(1))
+            first_pass = False
             continue
 
         matched_block = False
@@ -381,33 +390,32 @@ def strip_leading_thinking(raw_content: str | None) -> tuple[str, str]:
                 if inner:
                     extracted.append(inner)
                 matched_block = True
+                first_pass = False
                 break
         if matched_block:
             continue
 
         # Support chat templates that pre-open `<think>` / `[THINK]` / `<thought>` in the prompt so content starts
         # with reasoning followed by a closing tag and the final JSON object. Only valid at the very start of the
-        # completion (never after an already-closed leading reasoning block).
+        # completion (never after an already-closed block, never inside raw/fenced JSON starting with `{` or ```` ``` ````,
+        # and never across another reasoning/Harmony tag).
         template_opened = False
-        if cur == text:
-            for close_pat, open_re in (
-                (re.compile(r"\A(.*?)</think>(?=\s*\{)", re.DOTALL | re.IGNORECASE), _THINK_TAG_RE),
-                (re.compile(r"\A(.*?)\[/THINK\](?=\s*\{)", re.DOTALL), _BRACKET_THINK_TAG_RE),
-                (re.compile(r"\A(.*?)</thought>(?=\s*\{)", re.DOTALL | re.IGNORECASE), _THOUGHT_TAG_RE),
-            ):
+        if first_pass and not cur.lstrip().startswith(("{", "```")):
+            for close_pat in _TEMPLATE_OPENED_CLOSE_PATS:
                 m = close_pat.match(cur)
-                if m is not None and not open_re.search(m.group(1)):
+                if m is not None and not _ANY_REASONING_TAG_RE.search(m.group(1)):
                     inner = m.group(1).strip()
                     if inner:
                         extracted.append(inner)
                     cur = cur[m.end() :]
                     template_opened = True
+                    first_pass = False
                     break
         if template_opened:
             continue
         break
 
-    cleaned = cur.strip() if cur != text else text
+    cleaned = cur.strip() if not first_pass else text
     return cleaned, "\n\n".join(extracted)
 
 

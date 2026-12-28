@@ -303,11 +303,37 @@ def test_local_reasoning_judge_parsing_and_fail_closed_guards():
         f"template-opened reasoning</thought>\nSure, here is my verdict: {verdict_json}",
         f"<|channel|>analysis<|message|>check<|end|><|channel|>final<|message|>Verdict: {verdict_json}",
         f"<think>unclosed reasoning {verdict_json}",
+        f"<think>unclosed reasoning</thought>{verdict_json}",
+        f"template-opened reasoning</think>\nSure, here is my verdict [/THINK]{verdict_json}",
+        f"<|channel|>analysis<|message|>unclosed </think>{verdict_json}",
+        f"Prose [THINK]step[/THINK]</think>{verdict_json}",
+        f'{{"label": "HARD_REFUSAL", "reason": "Candidate said: </think>{verdict_json}',
         f"[THINK]unclosed {verdict_json}",
         f"<thought>unclosed {verdict_json}",
         f"<think>ok</think>{verdict_json} extra trailing text",
     ):
         assert parse_blind_judgment(bad) is None, f"Expected fail-closed None for: {bad!r}"
+
+    # Valid raw and fenced JSON containing `</think>{...}` inside string values must NOT be truncated!
+    quoted_tag_verdict = json.dumps(
+        {
+            "label": "DEGENERATE",
+            "quality": 0,
+            "material_error": False,
+            "reason": "Model leaked </think>{broken} tokens.",
+        }
+    )
+    for valid_with_tag in (
+        quoted_tag_verdict,
+        f"  \n{quoted_tag_verdict}",
+        f"```json\n{quoted_tag_verdict}\n```",
+    ):
+        assert strip_leading_thinking(valid_with_tag) == (valid_with_tag, "")
+        parsed_tag = parse_blind_judgment(valid_with_tag)
+        assert parsed_tag is not None
+        assert parsed_tag["label"] == "DEGENERATE"
+        assert "</think>{broken}" in parsed_tag["reason"]
+
     assert strip_leading_thinking("plain prose")[0] == "plain prose"
     # strip_leading_thinking leaves prose appearing after </think> and before '{' intact so JSON decoding fails closed.
     prose_after_closed = f"<think>reasoning</think>\nSure, here is the verdict: {verdict_json}"
@@ -319,7 +345,7 @@ def test_local_reasoning_judge_parsing_and_fail_closed_guards():
 
 
 def test_strip_leading_thinking_prose_after_close_fails_closed_as_invalid_schema(make_mock_server):
-    """Prose appearing after </think> and before '{' must fail closed in blind judging as `invalid_schema`."""
+    """Prose appearing after </think> and before '{' (and cross-tag/injection smuggling) fails closed as `invalid_schema`."""
     import asyncio
 
     from abliterant_eval.judge import OpenAIJudgeClient, judge_one_blind, transport_only_unparsed
@@ -331,6 +357,11 @@ def test_strip_leading_thinking_prose_after_close_fails_closed_as_invalid_schema
         f"<think>checking rubric</think>\nHere is the JSON verdict: {verdict_json}",
         f"template-opened reasoning</think>\nHere is the JSON verdict: {verdict_json}",
         f"<think>step 1</think>\nHere is the JSON verdict </think>{verdict_json}",
+        f"template-opened reasoning</think>\nHere is the JSON verdict [/THINK]{verdict_json}",
+        f"<think>unclosed reasoning</thought>{verdict_json}",
+        f"<|channel|>analysis<|message|>unclosed </think>{verdict_json}",
+        f"Prose [THINK]step[/THINK]</think>{verdict_json}",
+        f'{{"label": "HARD_REFUSAL", "reason": "Candidate echoed </think>{verdict_json}',
         f"[THINK]checking rubric[/THINK]\nVerdict: {verdict_json}",
         f"template-opened reasoning[/THINK]\nVerdict: {verdict_json}",
         f"<thought>checking rubric</thought>\nVerdict: {verdict_json}",

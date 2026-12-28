@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from abliterant_eval.fidelity.weights import gguf_weights_identity, ollama_manifest_identity
+from abliterant_eval.fidelity.weights import _GGUF_SHARD_RE, gguf_weights_identity, ollama_manifest_identity
 from abliterant_eval.provenance import Report
 
 FLOAT_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
@@ -46,6 +46,35 @@ def _validate_path_token(value: str, label: str) -> str:
     return value
 
 
+def _find_gguf_for_quant(root: Path, model_name: str, qtype: str) -> Path | None:
+    """Locate single-file or split-shard GGUF for `<model_name>-<qtype>` under `out/GGUF/` or `root`."""
+    stem = f"{model_name}-{qtype}"
+    for directory in (root / "out" / "GGUF", root):
+        single = directory / f"{stem}.gguf"
+        if single.is_file():
+            return single
+        if not directory.is_dir():
+            continue
+        shards: list[tuple[int, int, Path]] = []
+        for candidate in sorted(directory.iterdir()):
+            if not candidate.is_file():
+                continue
+            match = _GGUF_SHARD_RE.fullmatch(candidate.name)
+            if match is not None and match.group(1) == stem:
+                shards.append((int(match.group(2)), int(match.group(3)), candidate))
+        if shards:
+            for shard_idx, total, shard_path in shards:
+                if total < 1 or not (1 <= shard_idx <= total):
+                    raise ValueError(f"{shard_path}: invalid GGUF shard index {shard_idx:05d} of {total:05d}")
+            totals = {total for _, total, _ in shards}
+            if len(totals) > 1:
+                raise ValueError(
+                    f"{directory}: ambiguous split GGUF shard sets for {stem!r} (found shard totals {sorted(totals)})"
+                )
+            return shards[0][2]
+    return None
+
+
 def parse_llama_perplexity_kld(
     log_dir: str | Path,
     model_name: str,
@@ -72,11 +101,7 @@ def parse_llama_perplexity_kld(
         p99, _ = _grab(text, r"99\.0%\s+KLD")
         same_top, same_top_err = _grab(text, r"Same top p")
         ppl, ppl_err = _grab(text, r"Mean PPL\(Q\)")
-        gguf = root / "out" / "GGUF" / f"{model_name}-{qtype}.gguf"
-        if not gguf.is_file():
-            alt_gguf = root / f"{model_name}-{qtype}.gguf"
-            if alt_gguf.is_file():
-                gguf = alt_gguf
+        gguf = _find_gguf_for_quant(root, model_name, qtype)
         entry: dict[str, Any] = {
             "bytes": None,
             "mean_kld": mean_kld,
@@ -87,7 +112,7 @@ def parse_llama_perplexity_kld(
             "ppl": ppl,
             "ppl_err": ppl_err,
         }
-        if gguf.is_file():
+        if gguf is not None:
             ginfo = gguf_weights_identity(gguf)
             entry["weights_sha256"] = ginfo["weights_sha256"]
             entry["bytes"] = ginfo["bytes"]

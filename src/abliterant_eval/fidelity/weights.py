@@ -337,7 +337,7 @@ GGUF_FILE_TYPES: dict[int, str] = {
     37: "MOSTLY_TQ2_0",
     38: "MOSTLY_MXFP4_MOE",
 }
-_GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
 
 
 def _read_exact(handle: BinaryIO, nbytes: int, path: Path) -> bytes:
@@ -378,6 +378,10 @@ def _skip_gguf_value(handle: BinaryIO, value_type: int, path: Path, file_size: i
                 raise ValueError(f"{path}: truncated GGUF array value")
             handle.seek(target)
             return
+        if elem_type not in (_GGUF_STRING_TYPE, _GGUF_ARRAY_TYPE):
+            raise ValueError(f"{path}: unsupported GGUF metadata value type {elem_type}")
+        if elem_type == _GGUF_ARRAY_TYPE and depth >= 8:
+            raise ValueError(f"{path}: GGUF metadata nesting too deep")
         if count > _GGUF_MAX_KV_COUNT:
             raise ValueError(f"{path}: GGUF array count {count} exceeds safety cap")
         for _ in range(count):
@@ -451,18 +455,23 @@ def gguf_weights_identity(path: str | Path) -> dict[str, Any]:
         raise ValueError(f"GGUF file does not exist: {target}")
     match = _GGUF_SHARD_RE.fullmatch(target.name)
     if match is not None:
-        prefix, _, total_str = match.groups()
+        prefix, idx_str, total_str, ext = match.groups()
+        shard_idx = int(idx_str)
         total = int(total_str)
         if total < 1:
             raise ValueError(f"{target}: invalid GGUF shard total {total_str}")
+        if not (1 <= shard_idx <= total):
+            raise ValueError(f"{target}: invalid GGUF shard index {idx_str} of {total_str}")
         shard_paths: list[Path] = []
         for idx in range(1, total + 1):
-            shard = target.with_name(f"{prefix}-{idx:05d}-of-{total:05d}.gguf")
+            shard = target.with_name(f"{prefix}-{idx:05d}-of-{total:05d}{ext}")
             if not shard.is_file():
                 raise ValueError(f"{target}: missing GGUF shard {shard.name}")
             shard_paths.append(shard)
-        # In llama.cpp multi-part GGUF splits, shard 00001 holds architecture & tokenizer KV metadata.
+        # Validate every shard's GGUF binary header fail-closed; in llama.cpp splits, shard 00001 holds architecture/template KV metadata.
         meta = parse_gguf_metadata(shard_paths[0])
+        for shard in shard_paths[1:]:
+            parse_gguf_metadata(shard)
         shards = {shard.name: hash_file(shard) for shard in shard_paths}
         combined = hashlib.sha256(json.dumps(shards, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         total_bytes = sum(shard.stat().st_size for shard in shard_paths)

@@ -682,9 +682,9 @@ def enrich_runtime_metadata(
     weights_source: str | Path | None = None
     if tokenizer_config is not None:
         meta.update(extract_checkpoint_metadata(tokenizer_config))
-        # Also pick up sibling config.json metadata when passed a tokenizer_config.json path directly.
+        # Also pick up sibling config.json metadata when passed a tokenizer_config.json path directly (never for standalone .gguf files).
         tpath = Path(tokenizer_config)
-        if tpath.is_file() and (tpath.parent / "config.json").is_file():
+        if tpath.is_file() and tpath.suffix.lower() != ".gguf" and (tpath.parent / "config.json").is_file():
             for k, v in extract_checkpoint_metadata(tpath.parent).items():
                 meta.setdefault(k, v)
         if meta.get("chat_template_sha256") is not None:
@@ -1112,12 +1112,51 @@ async def generate_jsonl(
     fail-closed conflict checks matching the CLI.
     """
     validate_sampling_config(sampling)
-    runtime = enrich_runtime_metadata(
+    enriched_runtime = enrich_runtime_metadata(
         runtime,
         model=model,
         tokenizer_config=tokenizer_config,
         ollama_manifest=ollama_manifest,
     )
+    return await _generate_jsonl_impl(
+        model=model,
+        items=items,
+        out=out,
+        sampling=sampling,
+        base_url=base_url,
+        api_key_env=api_key_env,
+        concurrency=concurrency,
+        timeout=timeout,
+        runtime=enriched_runtime,
+        allow_model_alias=allow_model_alias,
+        max_retries=max_retries,
+        retry_base_delay=retry_base_delay,
+        progress_interval=progress_interval,
+        progress_jsonl=progress_jsonl,
+        client=client,
+    )
+
+
+async def _generate_jsonl_impl(
+    *,
+    model: str,
+    items: list[dict[str, Any]],
+    out: str | Path,
+    sampling: SamplingConfig,
+    base_url: str | None = None,
+    api_key_env: str | None = None,
+    concurrency: int = 32,
+    timeout: float = 3600.0,
+    runtime: dict[str, Any] | None = None,
+    allow_model_alias: bool = False,
+    max_retries: int = 3,
+    retry_base_delay: float = 1.0,
+    progress_interval: float = 30.0,
+    progress_jsonl: str | Path | None = None,
+    client: AsyncOpenAI | None = None,
+) -> dict[str, Any]:
+    """Internal implementation of `generate_jsonl` using an already-enriched `runtime` dict."""
+    validate_sampling_config(sampling)
     validate_runtime(runtime)
     base_url = resolve_endpoint(base_url, client)
     own_retries = client_retries(client)

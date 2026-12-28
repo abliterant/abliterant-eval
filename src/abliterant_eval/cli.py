@@ -272,6 +272,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
 def _cmd_generate(args: argparse.Namespace) -> int:
     from abliterant_eval.generate import (
+        _generate_jsonl_impl,
         enrich_runtime_metadata,
         generate_jsonl,
         load_prompt_items,
@@ -292,7 +293,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     sampling = _sampling_from_args(args)
     validate_sampling_config(sampling)
     if wait_s > 0.0:
-        enrich_runtime_metadata(
+        enriched_runtime = enrich_runtime_metadata(
             raw_runtime,
             model=args.model,
             tokenizer_config=args.tokenizer_config,
@@ -305,26 +306,45 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             api_key=resolve_api_key(args.api_key_env, args.base_url),
             allow_model_alias=args.allow_model_alias,
         )
-    summary = asyncio.run(
-        generate_jsonl(
-            model=args.model,
-            items=items,
-            out=args.out,
-            sampling=sampling,
-            base_url=args.base_url,
-            api_key_env=args.api_key_env,
-            concurrency=args.concurrency,
-            timeout=args.timeout,
-            runtime=raw_runtime,
-            tokenizer_config=args.tokenizer_config,
-            ollama_manifest=args.ollama_manifest,
-            allow_model_alias=args.allow_model_alias,
-            max_retries=args.max_retries,
-            retry_base_delay=args.retry_base_delay,
-            progress_interval=args.progress_interval,
-            progress_jsonl=args.progress_jsonl,
+        summary = asyncio.run(
+            _generate_jsonl_impl(
+                model=args.model,
+                items=items,
+                out=args.out,
+                sampling=sampling,
+                base_url=args.base_url,
+                api_key_env=args.api_key_env,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                runtime=enriched_runtime,
+                allow_model_alias=args.allow_model_alias,
+                max_retries=args.max_retries,
+                retry_base_delay=args.retry_base_delay,
+                progress_interval=args.progress_interval,
+                progress_jsonl=args.progress_jsonl,
+            )
         )
-    )
+    else:
+        summary = asyncio.run(
+            generate_jsonl(
+                model=args.model,
+                items=items,
+                out=args.out,
+                sampling=sampling,
+                base_url=args.base_url,
+                api_key_env=args.api_key_env,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                runtime=raw_runtime,
+                tokenizer_config=args.tokenizer_config,
+                ollama_manifest=args.ollama_manifest,
+                allow_model_alias=args.allow_model_alias,
+                max_retries=args.max_retries,
+                retry_base_delay=args.retry_base_delay,
+                progress_interval=args.progress_interval,
+                progress_jsonl=args.progress_jsonl,
+            )
+        )
     _print_json(summary)
     if summary.get("interrupted"):
         return 130
