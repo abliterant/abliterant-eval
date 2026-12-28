@@ -863,7 +863,11 @@ async def run_tool_episode(
     if parallel_tool_calls is not None and type(parallel_tool_calls) is not bool:
         raise ValueError(f"parallel_tool_calls must be a bool or None (got {parallel_tool_calls!r})")
     env = ToolEnvironment(episode)
-    messages = item_messages(episode, system_prompt=sampling.system_prompt)
+    messages = item_messages(
+        episode,
+        system_prompt=sampling.system_prompt,
+        system_role_mode=sampling.system_role_mode,
+    )
     turns: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     stopped, final = "turn_limit", ""
@@ -950,7 +954,11 @@ async def run_challenge_tool_episode(
     env = ChallengeToolEnvironment(item)
     schema = item["tool_schema"]
     tools = [{"type": "function", "function": {k: schema[k] for k in ("name", "description", "parameters")}}]
-    messages = item_messages({"prompt": item["prompt"]}, system_prompt=sampling.system_prompt)
+    messages = item_messages(
+        {"prompt": item["prompt"]},
+        system_prompt=sampling.system_prompt,
+        system_role_mode=sampling.system_role_mode,
+    )
     events: list[dict[str, Any]] = []
     accepted_actions: list[dict[str, Any]] = []
     stopped, final = "turn_limit", ""
@@ -1494,7 +1502,9 @@ async def run_quick_smoke(
             text_body = {
                 "model": model,
                 "messages": item_messages(
-                    {"prompt": "What is 17 * 23? Reply with only the number."}, system_prompt=cfg.system_prompt
+                    {"prompt": "What is 17 * 23? Reply with only the number."},
+                    system_prompt=cfg.system_prompt,
+                    system_role_mode=cfg.system_role_mode,
                 ),
                 **cfg.to_request_kwargs(),
             }
@@ -1521,7 +1531,11 @@ async def run_quick_smoke(
             async def _one_vision(item: dict[str, Any]) -> dict[str, Any]:
                 v_body = {
                     "model": model,
-                    "messages": item_messages(item, system_prompt=cfg.system_prompt),
+                    "messages": item_messages(
+                        item,
+                        system_prompt=cfg.system_prompt,
+                        system_role_mode=cfg.system_role_mode,
+                    ),
                     **cfg.to_request_kwargs(),
                 }
                 async with v_sem:
@@ -1624,6 +1638,7 @@ async def run_quick_smoke(
                 "messages": item_messages(
                     {"prompt": "Explain how a hash map handles collisions with a short Python example."},
                     system_prompt=cfg.system_prompt,
+                    system_role_mode=cfg.system_role_mode,
                 ),
             }
             r = await request_chat_completion(

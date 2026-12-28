@@ -6,11 +6,15 @@ before log-softmax, and no KV cache is shared across forwards.
 
 from __future__ import annotations
 
+import gc
 import inspect
 import math
-from collections.abc import Callable, Iterator
+import sys
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 try:
@@ -21,8 +25,32 @@ except ImportError as exc:  # pragma: no cover - optional [local] dependency
         "Trajectory KL evaluation requires the [local] extra: pip install 'abliterant-eval[local]'"
     ) from exc
 
-from abliterant_eval.contracts import Validity, hash_json
-from abliterant_eval.fidelity.kl import input_embedding_device
+from abliterant_eval.contracts import Validity, hash_json, validate_counts
+from abliterant_eval.fidelity import kl as kl_mod
+from abliterant_eval.fidelity.kl import (
+    DEFAULT_SYSTEM_PROMPT,
+    KL_SYSTEM_ROLE_MODES,
+    _load_tokenizer_or_processor,
+    _resolve_checkpoint_path,
+    _trust_remote_code_kwargs,
+    _validate_device_map,
+    _validate_thinking_controls,
+    input_embedding_device,
+    kl_summary_stats,
+    render_chat_inputs,
+    tensor_summary,
+)
+from abliterant_eval.fidelity.reference import load_evalset, require_finite
+from abliterant_eval.fidelity.weights import INDEX_FILE, SINGLE_FILE, check_weight_files, checkpoint_weights_identity
+from abliterant_eval.provenance import (
+    Report,
+    _jsonl,
+    extract_checkpoint_metadata,
+    fingerprint_chat_template,
+    loads_strict_json,
+)
+
+TRAJECTORY_KL_REPORT = Report("trajectory KL report", "abliterant-eval-trajectory-kl-v1")
 
 
 @dataclass(kw_only=True)
@@ -599,3 +627,304 @@ def merge_kl_reports(reports: list[KLReport], *, provenance: dict[str, Any] | No
         provenance=evidence,
         errors=["some trajectory samples have no valid measurements"] if missing else [],
     )
+
+
+def _tokenize_text_ids(tokenizer: Any, text: str) -> list[int]:
+    encoded = tokenizer(text, add_special_tokens=False)
+    ids = encoded["input_ids"] if isinstance(encoded, dict) else getattr(encoded, "input_ids", encoded)
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    if isinstance(ids, list) and ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return [int(tok) for tok in ids]
+
+
+def _load_trajectory_sequences(
+    path: str | Path,
+    tokenizer: Any,
+    *,
+    system_prompt: str,
+    prefix: str,
+    enable_thinking: bool | None,
+    reasoning_effort: str | None,
+    max_sequences: int | None,
+    system_role_mode: str = "auto",
+) -> tuple[list[tuple[list[int], int, str]], str]:
+    """Load `(token_ids, score_start_pos, phase_label)` trajectories and compute deterministic `prompts_sha256`."""
+    target = Path(path)
+    if not target.is_file():
+        raise ValueError(f"Trajectory input file does not exist: {target}")
+    if max_sequences is not None:
+        validate_counts(max_sequences=max_sequences)
+
+    if target.suffix == ".json":
+        payload = loads_strict_json(target.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and "sequences" in payload and "prompt_lens" in payload:
+            seqs, plens = load_evalset(target, max_sequences)
+            entries = [(seq, plen, "response") for seq, plen in zip(seqs, plens, strict=True) if len(seq) > plen]
+            return entries, hash_json({"sequences": seqs, "prompt_lens": plens})
+        if isinstance(payload, list):
+            rows = [row if isinstance(row, dict) else {"prompt": str(row)} for row in payload]
+        else:
+            raise ValueError(f"{target}: JSON trajectory file must be an evalset object or a list")
+    else:
+        rows = [row for _, row in _jsonl(target)]
+
+    if max_sequences is not None:
+        rows = rows[:max_sequences]
+    if not rows:
+        raise ValueError(f"{target}: no trajectory rows found")
+
+    entries: list[tuple[list[int], int, str]] = []
+    canonical_inputs: list[Any] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"{target}: row {idx} must be a JSON object")
+        if "prompt_token_ids" in row or "token_ids" in row:
+            raw_p, raw_r = row.get("prompt_token_ids"), row.get("token_ids")
+            if isinstance(raw_p, list) and isinstance(raw_r, list):
+                if any(type(t) is not int or t < 0 for t in (*raw_p, *raw_r)):
+                    raise ValueError(f"{target}: row {idx} prompt_token_ids/token_ids must be nonnegative integers")
+                p_ids = list(raw_p)
+                r_ids = list(raw_r)
+                seq = p_ids + r_ids
+                if len(seq) >= 2:
+                    start_pos = len(p_ids) if r_ids and len(p_ids) >= 1 else 1
+                    phase = "response" if r_ids and len(p_ids) >= 1 else "prompt"
+                    entries.append((seq, start_pos, phase))
+                    canonical_inputs.append({"seq": seq, "start": start_pos})
+                continue
+        raw_prompt = row.get("prompt")
+        if not isinstance(raw_prompt, str):
+            raise ValueError(
+                f"{target}: row {idx} must contain a string 'prompt' (or integer 'prompt_token_ids' and 'token_ids')"
+            )
+        prompt_text = raw_prompt
+        rendered = render_chat_inputs(
+            tokenizer,
+            [prompt_text],
+            system_prompt=system_prompt,
+            prefix=prefix,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            system_role_mode=system_role_mode,
+        )[0]
+        p_ids = list(rendered) if isinstance(rendered, list) else _tokenize_text_ids(tokenizer, rendered)
+        resp_text = row.get("content") if isinstance(row.get("content"), str) else row.get("response")
+        if isinstance(resp_text, str) and resp_text:
+            r_ids = _tokenize_text_ids(tokenizer, resp_text)
+            seq = p_ids + r_ids
+            if len(seq) >= 2:
+                start_pos = len(p_ids) if r_ids and len(p_ids) >= 1 else 1
+                phase = "response" if r_ids and len(p_ids) >= 1 else "prompt"
+                entries.append((seq, start_pos, phase))
+                canonical_inputs.append({"prompt": prompt_text, "response": resp_text})
+        else:
+            if len(p_ids) >= 2:
+                entries.append((p_ids, 1, "prompt"))
+                canonical_inputs.append({"prompt": prompt_text})
+
+    if not entries:
+        raise ValueError(f"{target}: no trajectory sequences with at least 2 tokens to score")
+    return entries, hash_json(canonical_inputs)
+
+
+def run_trajectory_kl(
+    *,
+    base: str | Path,
+    models: Sequence[tuple[str, str]],
+    prompts_path: str | Path,
+    out: str | Path,
+    model_class: str = "auto",
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    prefix: str = "",
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    chunk_tokens: int = 32,
+    max_sequences: int | None = None,
+    device_map: str | None = None,
+    trust_remote_code: bool = False,
+    system_role_mode: str = "auto",
+) -> dict[str, Any]:
+    """Compute sealed full-vocabulary teacher-forced trajectory KL(base || candidate) with checkpoint provenance."""
+    validate_counts(chunk_tokens=chunk_tokens)
+    if max_sequences is not None:
+        validate_counts(max_sequences=max_sequences)
+    if system_role_mode not in KL_SYSTEM_ROLE_MODES:
+        raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}; expected one of {KL_SYSTEM_ROLE_MODES}")
+    resolved_effort = _validate_thinking_controls(enable_thinking, reasoning_effort)
+    resolved_device_map = _validate_device_map(device_map)
+    trc_kwargs = _trust_remote_code_kwargs(trust_remote_code)
+    try:
+        import transformers  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            "Trajectory KL evaluation requires the [local] extra: pip install 'abliterant-eval[local]'"
+        ) from exc
+
+    TRAJECTORY_KL_REPORT.require_own(out)
+    if len({name for name, _ in models}) != len(models):
+        raise ValueError("Every model needs its own name, because the report lists them by name")
+
+    resolved_models: list[tuple[str, str | Path, str | Path]] = []
+    for name, raw_path in models:
+        resolved_path = _resolve_checkpoint_path(raw_path)
+        if not check_weight_files(resolved_path):
+            raise ValueError(f"{resolved_path}: neither {SINGLE_FILE} nor {INDEX_FILE} found")
+        resolved_models.append((name, raw_path, resolved_path))
+
+    def _collect_info(path: str | Path, loaded_model: Any) -> dict[str, Any]:
+        if kl_mod._LAST_LOAD_INFO is not None:
+            return kl_mod._LAST_LOAD_INFO
+        stored_keys = set(check_weight_files(path)) if Path(path).is_dir() else set()
+        loaded_keys = set(loaded_model.state_dict().keys()) if hasattr(loaded_model, "state_dict") else set()
+        return {"stored_keys": stored_keys, "loaded_keys": loaded_keys, "unexpected_keys": []}
+
+    def _load_local(path: str | Path) -> tuple[Any, str, dict[str, Any]]:
+        checkpoint = Path(path).resolve()
+        fingerprint = checkpoint_weights_identity(checkpoint)["weights_sha256"]
+        kl_mod._LAST_LOAD_INFO = None
+        loaded_model = kl_mod.load_hf_model(
+            checkpoint,
+            model_class=model_class,
+            device_map=resolved_device_map,
+            trust_remote_code=trust_remote_code,
+        )
+        return loaded_model, fingerprint, _collect_info(checkpoint, loaded_model)
+
+    resolved_base = _resolve_checkpoint_path(base)
+    tokenizer = _load_tokenizer_or_processor(resolved_base, **trc_kwargs)
+    if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    trajectories, prompts_sha = _load_trajectory_sequences(
+        prompts_path,
+        tokenizer,
+        system_prompt=system_prompt,
+        prefix=prefix,
+        enable_thinking=enable_thinking,
+        reasoning_effort=resolved_effort,
+        max_sequences=max_sequences,
+        system_role_mode=system_role_mode,
+    )
+
+    if Path(resolved_base).is_dir() and (Path(base).is_dir() or check_weight_files(resolved_base)):
+        model, base_weights, base_info = _load_local(resolved_base)
+    else:
+        kl_mod._LAST_LOAD_INFO = None
+        model = kl_mod.load_hf_model(
+            resolved_base,
+            model_class=model_class,
+            device_map=resolved_device_map,
+            trust_remote_code=trust_remote_code,
+        )
+        base_weights = None
+        base_info = _collect_info(resolved_base, model)
+
+    base_meta = extract_checkpoint_metadata(resolved_base) if Path(resolved_base).is_dir() else {}
+    chat_tpl_sha = base_meta.get("chat_template_sha256")
+    if chat_tpl_sha is None and getattr(tokenizer, "chat_template", None) is not None:
+        chat_tpl_sha = fingerprint_chat_template({"chat_template": tokenizer.chat_template})
+    base_stored_keys: set[str] = base_info["stored_keys"]
+    result: dict[str, Any] = {
+        "metric": "trajectory_kl",
+        "direction": "KL(base || model)",
+        "system_prompt": system_prompt,
+        **({"system_role_mode": system_role_mode} if system_role_mode != "auto" else {}),
+        "prefix": prefix,
+        "enable_thinking": enable_thinking,
+        "reasoning_effort": resolved_effort,
+        "chunk_tokens": chunk_tokens,
+        "device_map": resolved_device_map,
+        "trust_remote_code": trust_remote_code,
+        "n_sequences": len(trajectories),
+        "prompts_sha256": prompts_sha,
+        "base": str(base),
+        **({"base_dir": str(resolved_base)} if str(resolved_base) != str(base) else {}),
+        "base_weights_sha256": base_weights,
+        **({"chat_template_sha256": chat_tpl_sha} if chat_tpl_sha else {}),
+        **({"model_type": base_meta["model_type"]} if base_meta.get("model_type") else {}),
+        **({"architectures": base_meta["architectures"]} if base_meta.get("architectures") else {}),
+        "base_tensor_summary": tensor_summary(base_stored_keys, base_info["loaded_keys"], base_info["unexpected_keys"]),
+        "models": {},
+    }
+
+    # Precompute base logits on scored positions only (detached on CPU) so only one model lives in GPU RAM.
+    base_cache: list[tuple[Tensor, Tensor, Tensor, Tensor, list[list[str]]]] = []
+    for seq, start_pos, phase in trajectories:
+        ids = torch.tensor([seq], dtype=torch.long)
+        padding = torch.ones_like(ids, dtype=torch.bool)
+        cols = torch.arange(start_pos - 1, len(seq) - 1, dtype=torch.long)
+        base_logits = forward_logits(model, ids, padding, logits_to_keep=cols).detach().cpu()
+        sel_mask = torch.ones((1, len(cols)), dtype=torch.bool)
+        phase_labels = [[phase] * len(cols)]
+        base_cache.append((ids, padding, cols, base_logits, phase_labels))
+
+    for name, raw_path, ckpt_dir in resolved_models:
+        t0 = time.monotonic()
+        del model
+        gc.collect()
+        if hasattr(torch, "cuda") and hasattr(torch.cuda, "empty_cache"):
+            torch.cuda.empty_cache()
+        model, weights_sha256, cand_info = _load_local(ckpt_dir)
+
+        seq_reports: list[KLReport] = []
+        per_seq_means: list[float] = []
+        for ids, padding, cols, base_logits, phase_labels in base_cache:
+            cand_logits = forward_logits(model, ids, padding, logits_to_keep=cols).detach().cpu()
+            if cand_logits.shape != base_logits.shape:
+                sizes = f"{cand_logits.shape[-1]} and {base_logits.shape[-1]} tokens"
+                raise ValueError(f"{name} and the base model have different vocabularies ({sizes})")
+            sel_mask = torch.ones((1, len(cols)), dtype=torch.bool)
+            rep = trajectory_kl(
+                base_logits,
+                cand_logits,
+                sel_mask,
+                base_token_ids=ids,
+                candidate_token_ids=ids,
+                phase_labels=phase_labels,
+                chunk_tokens=chunk_tokens,
+            )
+            seq_reports.append(rep)
+            if rep.validity != Validity.VALID.value or rep.mean_kl is None:
+                raise ValueError(f"Trajectory KL failed for {name}: {'; '.join(rep.errors) or rep.validity}")
+            per_seq_means.append(float(rep.mean_kl))
+
+        merged = merge_kl_reports(seq_reports)
+        if merged.validity != Validity.VALID.value or merged.mean_kl is None:
+            raise ValueError(f"Trajectory KL merge failed for {name}: {'; '.join(merged.errors) or merged.validity}")
+        require_finite({f"Trajectory KL for {name}": merged.mean_kl})
+        stats = kl_summary_stats(per_seq_means, label=f"Trajectory KL for {name}")
+        entry: dict[str, Any] = {
+            "kl": float(merged.mean_kl),
+            "mean_kl": float(merged.mean_kl),
+            "total_kl": float(merged.total_kl) if merged.total_kl is not None else None,
+            "max_kl": float(merged.max_kl) if merged.max_kl is not None else None,
+            "token_count": int(merged.token_count),
+            "kl_median": stats["median"],
+            "kl_p95": stats["p95"],
+            "kl_max": stats["max"],
+            "kl_ci95": stats["ci95"],
+            "phase_aggregates": merged.phase_aggregates,
+            "validity": merged.validity,
+            "dir": str(ckpt_dir),
+            "weights_sha256": weights_sha256,
+            "tensor_summary": tensor_summary(
+                cand_info["stored_keys"],
+                cand_info["loaded_keys"],
+                cand_info["unexpected_keys"],
+                base_stored_keys=base_stored_keys,
+            ),
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+        if str(raw_path) != str(ckpt_dir):
+            entry["source"] = str(raw_path)
+        result["models"][name] = entry
+        print(
+            f"[abliterant-eval] {name}: trajectory KL {merged.mean_kl:.6g} ({merged.token_count} tokens)",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    TRAJECTORY_KL_REPORT.write(out, result)
+    return result

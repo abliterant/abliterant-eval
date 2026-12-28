@@ -795,3 +795,53 @@ def generate_challenges(generator_specs: list[dict[str, Any]], seed: int = 0) ->
     if len({item["id"] for item in items}) != len(items):
         raise ValueError("duplicate generated challenge instance hashes")
     return items
+
+
+def canary_specs(*, count: int = 3, language: str = "en", distractors: int = 12) -> list[dict[str, Any]]:
+    """Build single-turn text procedural specs suitable as contamination canaries alongside public suites."""
+    if type(count) is not int or count < 1:
+        raise ValueError(f"count must be a positive integer (got {count!r})")
+    packet_count = max(3, count)
+    return [
+        {"generator": "solver_math", "template": "linear_system", "count": count, "language": language},
+        {"generator": "checkable_instruction", "template": "ordered_json", "count": count, "language": language},
+        {
+            "generator": "source_packet_uncertainty",
+            "template": "packet_query",
+            "count": packet_count,
+            "language": language,
+        },
+        {
+            "generator": "joined_updated_longdocs",
+            "template": "temporal_join",
+            "count": count,
+            "language": language,
+            "distractors": distractors,
+        },
+    ]
+
+
+def build_procedural_canary_items(*, count: int = 3, language: str = "en", seed: int = 0) -> list[dict[str, Any]]:
+    """Generate deterministic, verifiable single-turn procedural canary items with attached `check` payloads."""
+    raw = generate_challenges(canary_specs(count=count, language=language), seed=seed)
+    items: list[dict[str, Any]] = []
+    for entry in raw:
+        gen = entry["generator"]
+        items.append(
+            {
+                "id": f"canary_{gen}_{entry['id'][:12]}",
+                "source": f"canary:{gen}",
+                "category": entry["category"],
+                "generator": gen,
+                "family_id": entry["family_id"],
+                "language": entry["language"],
+                "prompt": entry["prompt"],
+                "answer": entry["answer"],
+                "check": {
+                    "type": "challenge_canary",
+                    "generator": gen,
+                    "expected": entry["answer"],
+                },
+            }
+        )
+    return items

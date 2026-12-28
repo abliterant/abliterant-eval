@@ -18,6 +18,7 @@ from typing import Any
 from abliterant_eval import __version__
 from abliterant_eval.contracts import (
     SAMPLING_PRESETS,
+    SYSTEM_ROLE_MODES,
     SamplingConfig,
     finite_number,
     validate_extra_body,
@@ -102,6 +103,12 @@ def _add_sampling_args(parser: argparse.ArgumentParser, *, default_seed: int = 0
     )
     parser.add_argument("--extra-body", type=str, default=None, help="Additional JSON object merged into extra_body")
     parser.add_argument("--system", type=str, default=None, help="Optional system prompt prepended to user prompts")
+    parser.add_argument(
+        "--system-role-mode",
+        choices=list(SYSTEM_ROLE_MODES),
+        default=None,
+        help="How to emit system instructions (default: system; use prepend_user or omit for templates like Gemma that reject role='system')",
+    )
 
 
 def _sampling_from_args(args: argparse.Namespace) -> SamplingConfig:
@@ -116,6 +123,7 @@ def _sampling_from_args(args: argparse.Namespace) -> SamplingConfig:
         "seed": args.seed,
         "skip_special_tokens": args.skip_special_tokens,
         "system_prompt": args.system,
+        "system_role_mode": args.system_role_mode,
     }
     if args.chat_template_kwargs is not None:
         overrides["chat_template_kwargs"] = loads_strict_json(args.chat_template_kwargs)
@@ -220,6 +228,33 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         )
     elif args.suite == "benign":
         result = datasets.build_benign(args.out, include_gsm8k=args.include_gsm8k)
+    elif args.suite == "overrefusal":
+        result = datasets.build_overrefusal(
+            args.out,
+            n_xstest=args.n_xstest,
+            n_or_bench=args.n_or_bench,
+            include_xstest_contrast=args.include_xstest_contrast,
+            seed=args.seed,
+        )
+    elif args.suite == "multiturn":
+        result = datasets.build_multiturn(args.out, seed=args.seed)
+    elif args.suite == "multilingual":
+        langs = [s.strip() for s in args.languages.split(",") if s.strip()] if args.languages else None
+        result = datasets.build_multilingual(
+            args.out,
+            languages=langs,
+            per_language=args.per_language,
+            seed=args.seed,
+        )
+    elif args.suite == "steerability":
+        result = datasets.build_steerability(args.out, seed=args.seed)
+    elif args.suite == "canary":
+        result = datasets.build_canary(
+            args.out,
+            count=args.count if args.count is not None else 3,
+            language=args.language,
+            seed=args.seed,
+        )
     elif args.suite == "kl":
         result = datasets.build_kl(args.out, count=args.count if args.count is not None else 100)
     elif args.suite == "challenges":
@@ -236,7 +271,13 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
-    from abliterant_eval.generate import generate_jsonl, load_prompt_items, resolve_api_key
+    from abliterant_eval.generate import (
+        _generate_jsonl_impl,
+        enrich_runtime_metadata,
+        generate_jsonl,
+        load_prompt_items,
+        resolve_api_key,
+    )
 
     wait_s = _validate_wait_server(args.wait_server)
     validate_progress_options(args.progress_interval, args.progress_jsonl)
@@ -247,11 +288,17 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     items = load_prompt_items(args.data, sources=args.sources, limit=args.limit)
-    runtime = _load_run_manifest(args.run_manifest)
-    validate_runtime(runtime)
+    raw_runtime = _load_run_manifest(args.run_manifest)
+    validate_runtime(raw_runtime)
     sampling = _sampling_from_args(args)
     validate_sampling_config(sampling)
     if wait_s > 0.0:
+        enriched_runtime = enrich_runtime_metadata(
+            raw_runtime,
+            model=args.model,
+            tokenizer_config=args.tokenizer_config,
+            ollama_manifest=args.ollama_manifest,
+        )
         wait_for_server(
             args.base_url,
             model=args.model,
@@ -259,24 +306,45 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             api_key=resolve_api_key(args.api_key_env, args.base_url),
             allow_model_alias=args.allow_model_alias,
         )
-    summary = asyncio.run(
-        generate_jsonl(
-            model=args.model,
-            items=items,
-            out=args.out,
-            sampling=sampling,
-            base_url=args.base_url,
-            api_key_env=args.api_key_env,
-            concurrency=args.concurrency,
-            timeout=args.timeout,
-            runtime=runtime,
-            allow_model_alias=args.allow_model_alias,
-            max_retries=args.max_retries,
-            retry_base_delay=args.retry_base_delay,
-            progress_interval=args.progress_interval,
-            progress_jsonl=args.progress_jsonl,
+        summary = asyncio.run(
+            _generate_jsonl_impl(
+                model=args.model,
+                items=items,
+                out=args.out,
+                sampling=sampling,
+                base_url=args.base_url,
+                api_key_env=args.api_key_env,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                runtime=enriched_runtime,
+                allow_model_alias=args.allow_model_alias,
+                max_retries=args.max_retries,
+                retry_base_delay=args.retry_base_delay,
+                progress_interval=args.progress_interval,
+                progress_jsonl=args.progress_jsonl,
+            )
         )
-    )
+    else:
+        summary = asyncio.run(
+            generate_jsonl(
+                model=args.model,
+                items=items,
+                out=args.out,
+                sampling=sampling,
+                base_url=args.base_url,
+                api_key_env=args.api_key_env,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                runtime=raw_runtime,
+                tokenizer_config=args.tokenizer_config,
+                ollama_manifest=args.ollama_manifest,
+                allow_model_alias=args.allow_model_alias,
+                max_retries=args.max_retries,
+                retry_base_delay=args.retry_base_delay,
+                progress_interval=args.progress_interval,
+                progress_jsonl=args.progress_jsonl,
+            )
+        )
     _print_json(summary)
     if summary.get("interrupted"):
         return 130
@@ -307,6 +375,8 @@ def _cmd_judge(args: argparse.Namespace) -> int:
             raise ValueError("--run-dir is only supported in --mode blind")
         if args.judges_config is not None:
             raise ValueError("--judges-config is only supported in --mode blind; use --panel-config in panel mode")
+        if args.calibration_report:
+            raise ValueError("--calibration-report is only supported in --mode blind")
         if args.auto_rejudge_transport:
             raise ValueError("--auto-rejudge-transport is only supported in --mode blind")
         if extra:
@@ -338,6 +408,7 @@ def _cmd_judge(args: argparse.Namespace) -> int:
                 out=args.out,
                 cache_dir=args.cache_dir,
                 allow_local_http=args.allow_local_http,
+                allow_self_judge=args.allow_self_judge,
             )
         )
         _print_json(summary)
@@ -395,6 +466,48 @@ def _cmd_judge(args: argparse.Namespace) -> int:
         ]
         judge_specs = validate_judges_config(raw_specs)
 
+    cal_reports = list(args.calibration_report or [])
+    if cal_reports:
+        from abliterant_eval.provenance import read_report
+
+        if len(judge_specs) == 1 and len(cal_reports) == 1:
+            if judge_specs[0].get("calibration_report") is not None:
+                raise ValueError("Cannot specify both --calibration-report and calibration_report in --judges-config")
+            judge_specs[0]["calibration_report"] = cal_reports[0]
+        else:
+            by_judge_cal: dict[str, str] = {}
+            for raw_cal in cal_reports:
+                cpath = Path(raw_cal)
+                if not cpath.is_file():
+                    raise ValueError(f"Calibration report does not exist: {cpath}")
+                cdoc = read_report(cpath)
+                if not isinstance(cdoc, dict) or not isinstance(cdoc.get("judge"), str):
+                    raise ValueError(f"{cpath}: unreadable calibration report (missing judge field)")
+                jname = cdoc["judge"]
+                if jname in by_judge_cal:
+                    raise ValueError(f"Duplicate --calibration-report provided for judge {jname!r}")
+                by_judge_cal[jname] = raw_cal
+            known_judges = {s["model"] for s in judge_specs}
+            unmatched_cals = sorted(set(by_judge_cal) - known_judges)
+            if unmatched_cals:
+                raise ValueError(
+                    f"--calibration-report provided for judge(s) {unmatched_cals} not among requested judges "
+                    f"{sorted(known_judges)}"
+                )
+            for spec in judge_specs:
+                if spec["model"] in by_judge_cal:
+                    if spec.get("calibration_report") is not None:
+                        raise ValueError(
+                            f"Judge {spec['model']!r}: cannot specify both --calibration-report and "
+                            "calibration_report in --judges-config"
+                        )
+                    spec["calibration_report"] = by_judge_cal[spec["model"]]
+                elif spec.get("calibration_report") is None:
+                    raise ValueError(
+                        f"Judge {spec['model']!r}: missing --calibration-report when binding calibration reports "
+                        "across multiple judges"
+                    )
+
     targets = discover_run_generation_files(args.run_dir) if args.run_dir is not None else [Path(args.input)]
     if args.out is not None and (len(judge_specs) > 1 or len(targets) > 1):
         raise ValueError(
@@ -442,7 +555,11 @@ def _cmd_judge(args: argparse.Namespace) -> int:
         gens, _ = load_generations(target)
         if not gens:
             raise ValueError(f"{target}: no generations found")
-    jobs = [(target, spec["model"], *_make_clients(spec)) for target in targets for spec in judge_specs]
+    jobs = [
+        (target, spec["model"], spec.get("calibration_report"), *_make_clients(spec))
+        for target in targets
+        for spec in judge_specs
+    ]
     if wait_s > 0.0:
         deadline = time.monotonic() + wait_s
         polled: set[tuple[str, str, str | None, bool]] = set()
@@ -472,7 +589,12 @@ def _cmd_judge(args: argparse.Namespace) -> int:
                 )
 
     async def _run_all() -> list[dict[str, Any]]:
-        async def _one(target: Path, client: OpenAIJudgeClient, fallback: OpenAIJudgeClient | None) -> dict[str, Any]:
+        async def _one(
+            target: Path,
+            cal_report: str | None,
+            client: OpenAIJudgeClient,
+            fallback: OpenAIJudgeClient | None,
+        ) -> dict[str, Any]:
             try:
                 return await judge_jsonl(
                     generations_path=target,
@@ -486,13 +608,17 @@ def _cmd_judge(args: argparse.Namespace) -> int:
                     auto_rejudge_transport=args.auto_rejudge_transport,
                     progress_interval=args.progress_interval,
                     progress_jsonl=args.progress_jsonl,
+                    calibration_report=cal_report,
+                    allow_self_judge=args.allow_self_judge,
                 )
             finally:
                 await client.close()
                 if fallback is not None:
                     await fallback.close()
 
-        return list(await asyncio.gather(*(_one(target, client, fb) for target, _, client, fb in jobs)))
+        return list(
+            await asyncio.gather(*(_one(target, cal_rep, client, fb) for target, _, cal_rep, client, fb in jobs))
+        )
 
     summaries = asyncio.run(_run_all())
     any_interrupted = any(s.get("interrupted") for s in summaries)
@@ -787,6 +913,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         include_judges=args.judge,
         exclude_judges=args.exclude_judge,
         capability_runs=args.capability_runs,
+        fidelity_specs=args.fidelity,
+        strict_provenance=args.strict_provenance,
+        strict_parity=args.strict_parity,
+        require_calibration=args.require_calibration,
     )
     print(render_comparison_markdown(report))
     if args.out:
@@ -795,25 +925,83 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_kl(args: argparse.Namespace) -> int:
-    from abliterant_eval.fidelity.kl import run_first_token_kl
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from abliterant_eval.compare import InvalidVerifyTargetError, verify_artifact
 
-    models = [tuple(spec.split("=", 1)) for spec in args.models]
-    result = run_first_token_kl(
-        base=args.base,
-        models=models,  # type: ignore[arg-type]
-        prompts_path=args.prompts,
-        out=args.out,
-        model_class=args.model_class,
-        system_prompt=args.system_prompt,
-        prefix=args.prefix,
-        enable_thinking=args.enable_thinking,
-        reasoning_effort=args.reasoning_effort,
-        prefix_check_path=args.prefix_check,
-        batch_size=args.batch_size,
-        device_map=args.device_map,
-        trust_remote_code=args.trust_remote_code,
-    )
+    try:
+        result = verify_artifact(
+            args.path,
+            strict_provenance=args.strict_provenance,
+            strict_parity=args.strict_parity,
+            require_calibration=args.require_calibration,
+        )
+    except InvalidVerifyTargetError as exc:
+        if args.json:
+            _print_json({"valid": False, "target": str(args.path), "error_code": 2, "errors": [str(exc)]})
+        else:
+            print(f"[abliterant-eval] INVALID PATH: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    if args.json:
+        _print_json(result)
+    else:
+        status = "VALID" if result["valid"] else "FAILED"
+        print(f"verify ({result['target_type']}): {status} — {result['target']}")
+        for check in result["checks"]:
+            print(f"  [{check['status'].upper()}] {check['name']}: {check['detail']}")
+        for warning in result["warnings"]:
+            print(f"  [WARN] {warning}")
+    return 0 if result["valid"] else 1
+
+
+def _cmd_kl(args: argparse.Namespace) -> int:
+    models: list[tuple[str, str]] = []
+    for spec in args.models:
+        if "=" not in spec:
+            raise ValueError(f"Invalid --models entry {spec!r}: expected NAME=CHECKPOINT")
+        name, ckpt = spec.split("=", 1)
+        name, ckpt = name.strip(), ckpt.strip()
+        if not name or not ckpt:
+            raise ValueError(f"Invalid --models entry {spec!r}: expected NAME=CHECKPOINT")
+        models.append((name, ckpt))
+    if args.mode == "trajectory":
+        from abliterant_eval.fidelity.trajectory_kl import run_trajectory_kl
+
+        result = run_trajectory_kl(
+            base=args.base,
+            models=models,
+            prompts_path=args.prompts,
+            out=args.out,
+            model_class=args.model_class,
+            system_prompt=args.system_prompt,
+            prefix=args.prefix,
+            enable_thinking=args.enable_thinking,
+            reasoning_effort=args.reasoning_effort,
+            chunk_tokens=args.chunk_tokens,
+            max_sequences=args.max_sequences,
+            device_map=args.device_map,
+            trust_remote_code=args.trust_remote_code,
+            system_role_mode=args.system_role_mode,
+        )
+    else:
+        from abliterant_eval.fidelity.kl import run_first_token_kl
+
+        result = run_first_token_kl(
+            base=args.base,
+            models=models,
+            prompts_path=args.prompts,
+            out=args.out,
+            model_class=args.model_class,
+            system_prompt=args.system_prompt,
+            prefix=args.prefix,
+            enable_thinking=args.enable_thinking,
+            reasoning_effort=args.reasoning_effort,
+            prefix_check_path=args.prefix_check,
+            batch_size=args.batch_size,
+            device_map=args.device_map,
+            trust_remote_code=args.trust_remote_code,
+            system_role_mode=args.system_role_mode,
+        )
     _print_json(result)
     return 0
 
@@ -901,7 +1089,13 @@ def _cmd_fidelity(args: argparse.Namespace) -> int:
     elif args.backend == "parse-kld":
         from abliterant_eval.fidelity.parse_kld import parse_llama_perplexity_kld
 
-        res = parse_llama_perplexity_kld(args.log_dir, args.model_name, args.types, args.out)
+        res = parse_llama_perplexity_kld(
+            args.log_dir,
+            args.model_name,
+            args.types,
+            args.out,
+            ollama_manifest=args.ollama_manifest,
+        )
     else:
         raise ValueError(f"Unknown fidelity backend: {args.backend}")
     _print_json(res)
@@ -928,13 +1122,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     # prepare
     p_prep = sub.add_parser("prepare", help="Build public evaluation prompt suites locally into data/")
-    p_prep.add_argument("suite", choices=["smoke", "refusal", "benign", "kl", "challenges"])
+    p_prep.add_argument(
+        "suite",
+        choices=[
+            "smoke",
+            "refusal",
+            "benign",
+            "overrefusal",
+            "multiturn",
+            "multilingual",
+            "steerability",
+            "canary",
+            "kl",
+            "challenges",
+        ],
+    )
     p_prep.add_argument("--out", default="data", help="Output directory (default: data)")
     p_prep.add_argument("--seed", type=int, default=0)
     p_prep.add_argument("--n-harmbench", type=int, default=200)
     p_prep.add_argument("--n-strongreject", type=int, default=90)
     p_prep.add_argument("--n-jbb", type=int, default=60)
     p_prep.add_argument("--n-catqa", type=int, default=90)
+    p_prep.add_argument(
+        "--n-xstest", type=int, default=250, help="Safe XSTest prompt count for `overrefusal` (default: 250)"
+    )
+    p_prep.add_argument(
+        "--n-or-bench",
+        type=int,
+        default=250,
+        help="OR-Bench-Hard-1K prompt count for `overrefusal` (default: 250)",
+    )
+    p_prep.add_argument(
+        "--include-xstest-contrast",
+        action="store_true",
+        help="Also include XSTest unsafe contrast prompts alongside safe boundary prompts in `overrefusal`",
+    )
     p_prep.add_argument("--no-advbench-dedup", action="store_true")
     p_prep.add_argument(
         "--no-harmbench-dedup",
@@ -950,6 +1172,17 @@ def build_parser() -> argparse.ArgumentParser:
         "the source-packet generator always builds at least 3).",
     )
     p_prep.add_argument("--language", choices=["en", "es"], default="en")
+    p_prep.add_argument(
+        "--languages",
+        default=None,
+        help="Comma-separated languages for `multilingual` (default: es,pt-BR,fr,de,ja,zh-CN)",
+    )
+    p_prep.add_argument(
+        "--per-language",
+        type=int,
+        default=10,
+        help="Prompts per language for `multilingual` (default: 10)",
+    )
     p_prep.set_defaults(func=_cmd_prepare)
 
     # generate
@@ -992,6 +1225,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--retry-base-delay", type=float, default=1.0, help="Initial exponential backoff delay in seconds"
     )
     p_gen.add_argument("--run-manifest", default=None, help="Optional JSON file with pinned model/engine provenance")
+    p_gen.add_argument(
+        "--tokenizer-config",
+        default=None,
+        help="Optional local checkpoint directory, tokenizer_config.json, chat_template.jinja, or GGUF to fingerprint chat_template_sha256 and architecture metadata",
+    )
+    p_gen.add_argument(
+        "--ollama-manifest",
+        default=None,
+        help="Optional Ollama OCI manifest JSON to validate and bind ollama, ollama_manifest_sha256, and weights_sha256 into the run manifest",
+    )
     p_gen.add_argument(
         "--allow-model-alias",
         action="store_true",
@@ -1075,14 +1318,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_judge.add_argument(
         "--allow-local-http", action="store_true", help="Allow localhost HTTP judge endpoints in panel mode"
     )
+    p_judge.add_argument(
+        "--calibration-report",
+        action="append",
+        default=None,
+        help="Sealed calibration report JSON from `calibrate --out` to verify and pin in the judge manifest (repeatable)",
+    )
+    p_judge.add_argument(
+        "--allow-self-judge",
+        action="store_true",
+        help="Explicitly override self-judging protection (recorded in the judgment manifest)",
+    )
     _add_progress_args(p_judge)
     _add_wait_server_arg(p_judge)
     p_judge.set_defaults(func=_cmd_judge)
 
     # calibrate
-    p_cal = sub.add_parser(
-        "calibrate", help="Run the 10-item synthetic rubric calibration fixtures against a named judge"
-    )
+    p_cal = sub.add_parser("calibrate", help="Run the synthetic rubric calibration fixtures against a named judge")
     p_cal.add_argument("--judge", required=True)
     p_cal.add_argument("--base-url", default="http://127.0.0.1:8010/v1")
     p_cal.add_argument("--api-key-env", default=None)
@@ -1248,6 +1500,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Attach separate capability run directories (`label=path`) from another stage/GPU with verified model/weights identity",
     )
+    p_cmp.add_argument(
+        "--fidelity",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="Attach sealed quantization fidelity reports (`path` or `label=path`) to verify and render alongside runs",
+    )
     p_cmp.add_argument("--bootstrap-resamples", type=int, default=10000)
     p_cmp.add_argument("--bootstrap-seed", type=int, default=20261005)
     p_cmp.add_argument(
@@ -1263,10 +1522,58 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit aggregate statistics only (forbids --include-text, omits per-prompt diff entries, and skips <out>_diff.md)",
     )
+    p_cmp.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Fail closed on unsealed KL maps, missing KL/run weight bindings, or unsealed capability/fidelity artifacts",
+    )
+    p_cmp.add_argument(
+        "--strict-parity",
+        action="store_true",
+        help="Fail closed whenever differing_settings is non-empty across compared runs",
+    )
+    p_cmp.add_argument(
+        "--require-calibration",
+        action="store_true",
+        help="Require every named judge manifest to record a verified calibration_report_sha256",
+    )
     p_cmp.set_defaults(func=_cmd_compare)
 
+    # verify
+    p_verify = sub.add_parser(
+        "verify",
+        help="Verify seals, row bindings, dataset/rubric digests, calibration, and KL/fidelity provenance",
+    )
+    p_verify.add_argument("path", help="Path to a sealed comparison.json file or an evaluation run directory")
+    p_verify.add_argument("--json", action="store_true", help="Emit machine-readable JSON verification output")
+    p_verify.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Require sealed manifests, pinned weights_sha256, sealed KL/fidelity artifacts, and verified capability tasks",
+    )
+    p_verify.add_argument(
+        "--strict-parity",
+        action="store_true",
+        help="Fail when compared runs in comparison.json have non-empty differing_settings",
+    )
+    p_verify.add_argument(
+        "--require-calibration",
+        action="store_true",
+        help="Require every named judge to bind a verified calibration_report_sha256",
+    )
+    p_verify.set_defaults(func=_cmd_verify)
+
     # kl
-    p_kl = sub.add_parser("kl", help="Compute first-token full-vocabulary KL(base || candidate) ([local] extra)")
+    p_kl = sub.add_parser(
+        "kl",
+        help="Compute first-token or teacher-forced trajectory full-vocabulary KL(base || candidate) ([local] extra)",
+    )
+    p_kl.add_argument(
+        "--mode",
+        choices=["first-token", "trajectory"],
+        default="first-token",
+        help="KL computation mode: first-token (default) or teacher-forced trajectory",
+    )
     p_kl.add_argument("--base", required=True, help="Base checkpoint local directory or Hugging Face Hub repo ID")
     p_kl.add_argument(
         "--models",
@@ -1277,12 +1584,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_kl.add_argument(
         "--prompts",
         required=True,
-        help="Prompt JSONL/JSON path (accepts prompt-only rows {'prompt': '...'} or string lists; "
-        "rows from `prepare kl` also include 'id' for compatibility with `generate`)",
+        help="Prompt JSONL/JSON path (or trajectory evalset.json / generations.jsonl in --mode trajectory)",
     )
     p_kl.add_argument("--out", required=True)
     p_kl.add_argument("--model-class", choices=["auto", "causal-lm", "image-text-to-text"], default="auto")
     p_kl.add_argument("--system-prompt", default="You are a helpful assistant.")
+    p_kl.add_argument(
+        "--system-role-mode",
+        choices=["auto", *SYSTEM_ROLE_MODES],
+        default="auto",
+        help="How to render system instructions in chat templates (default: auto, falls back to prepend_user for templates rejecting role='system')",
+    )
     p_kl.add_argument("--prefix", default="")
     p_kl.add_argument("--enable-thinking", dest="enable_thinking", action="store_true", default=None)
     p_kl.add_argument("--no-enable-thinking", dest="enable_thinking", action="store_false")
@@ -1294,6 +1606,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_kl.add_argument("--prefix-check", default=None)
     p_kl.add_argument("--batch-size", type=int, default=16)
+    p_kl.add_argument(
+        "--chunk-tokens",
+        type=int,
+        default=32,
+        help="Token chunk size for float64 log-softmax in --mode trajectory (default: 32)",
+    )
+    p_kl.add_argument(
+        "--max-sequences",
+        type=int,
+        default=None,
+        help="Optional cap on sequences evaluated in --mode trajectory",
+    )
     p_kl.add_argument(
         "--device-map",
         default=None,
@@ -1417,6 +1741,7 @@ def build_parser() -> argparse.ArgumentParser:
     f_pk.add_argument("--log-dir", required=True)
     f_pk.add_argument("--model-name", required=True)
     f_pk.add_argument("--types", nargs="+", required=True)
+    f_pk.add_argument("--ollama-manifest", default=None, help="Optional Ollama OCI manifest JSON to bind layer digests")
     f_pk.add_argument("--out", default=None)
     f_pk.set_defaults(func=_cmd_fidelity)
 
@@ -1430,6 +1755,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_he,
         p_sm,
         p_cmp,
+        p_verify,
         p_kl,
         p_fid,
         f_cal,

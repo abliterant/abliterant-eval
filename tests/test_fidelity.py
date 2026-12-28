@@ -8,6 +8,7 @@ import json
 import math
 import re
 import runpy
+import struct
 import sys
 import zipfile
 from fractions import Fraction
@@ -1149,7 +1150,8 @@ def test_kld_parser_never_replaces_what_it_reads(tmp_path: Path, capsys):
     log, gguf = tmp_path / "kld_Q.log", tmp_path / "out" / "GGUF" / "demo-Q.gguf"
     gguf.parent.mkdir(parents=True)
     log.write_text("Mean KLD : 0.5\n")
-    gguf.write_bytes(b"GGUF")
+    minimal_gguf = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
+    gguf.write_bytes(minimal_gguf)
     other = tmp_path / "theirs.json"
     other.write_text('{"protocol": "training data", "model": "x", "quants": {}}')
     argv = ["--log-dir", str(tmp_path), "--model-name", "demo", "--types", "Q", "--out"]
@@ -1160,9 +1162,113 @@ def test_kld_parser_never_replaces_what_it_reads(tmp_path: Path, capsys):
                 run([*argv, str(path)])
         for _ in range(2):
             assert run([*argv, str(report)]) == 0
-        assert json.loads(report.read_text())["quants"]["Q"]["bytes"] == 4
-    assert log.read_text() == "Mean KLD : 0.5\n" and gguf.read_bytes() == b"GGUF"
+        parsed_q = json.loads(report.read_text())["quants"]["Q"]
+        assert parsed_q["bytes"] == len(minimal_gguf)
+        assert parsed_q["weights_sha256"] == hash_file(gguf)
+        assert parsed_q["gguf_metadata"]["gguf_version"] == 3
+    assert log.read_text() == "Mean KLD : 0.5\n" and gguf.read_bytes() == minimal_gguf
     capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("bad_bytes", "match"),
+    [
+        (b"GGUF", "truncated GGUF header"),
+        (b"NOPE" + struct.pack("<IQQ", 3, 0, 0), "not a GGUF file"),
+        (b"GGUF" + struct.pack("<IQQ", 1, 0, 0), "unsupported GGUF version"),
+        (b"GGUF" + struct.pack("<IQQ", 3, 0, 1), "truncated GGUF header"),
+    ],
+)
+def test_kld_parser_fails_closed_on_invalid_gguf_header(tmp_path: Path, bad_bytes: bytes, match: str):
+    """Invalid, truncated, or unsupported-version GGUF files fail closed instead of falling back to raw hash_file()."""
+    (tmp_path / "kld_Q4.log").write_text("Mean KLD : 0.01\n", encoding="utf-8")
+    gguf = tmp_path / "out" / "GGUF" / "demo-Q4.gguf"
+    gguf.parent.mkdir(parents=True)
+    gguf.write_bytes(bad_bytes)
+    out = tmp_path / "kld_report.json"
+    with pytest.raises(ValueError, match=match):
+        parse_llama_perplexity_kld(tmp_path, "demo", ["Q4"], out)
+    assert not out.exists()
+
+
+def test_gguf_split_shard_validation_and_parse_kld_discovery(tmp_path: Path):
+    """Split GGUF shards validate all shard headers fail-closed, reject bad indices/types, and work in parse-kld."""
+    from abliterant_eval.fidelity.weights import gguf_weights_identity, parse_gguf_metadata
+
+    valid_hdr = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
+
+    # 1. Corrupt secondary shard fails closed (whether caller passes shard 1 or shard 2).
+    bad_dir = tmp_path / "corrupt_shard2"
+    bad_dir.mkdir()
+    s1 = bad_dir / "m-00001-of-00002.gguf"
+    s2 = bad_dir / "m-00002-of-00002.gguf"
+    s1.write_bytes(valid_hdr)
+    s2.write_bytes(b"NOT_A_GGUF_CORRUPT")
+    with pytest.raises(ValueError, match="not a GGUF file"):
+        gguf_weights_identity(s1)
+    with pytest.raises(ValueError, match="not a GGUF file"):
+        gguf_weights_identity(s2)
+
+    # 2. Out-of-range shard indices (00000 / 00003 of 00002) fail closed.
+    s2.write_bytes(valid_hdr)
+    for bad_name in ("m-00000-of-00002.gguf", "m-00003-of-00002.gguf"):
+        bad_idx = bad_dir / bad_name
+        bad_idx.write_bytes(valid_hdr)
+        with pytest.raises(ValueError, match="invalid GGUF shard index"):
+            gguf_weights_identity(bad_idx)
+        bad_idx.unlink()
+
+    # 3. Uppercase .GGUF multi-part shards resolve cleanly.
+    upper_dir = tmp_path / "upper"
+    upper_dir.mkdir()
+    u1 = upper_dir / "u-00001-of-00002.GGUF"
+    u2 = upper_dir / "u-00002-of-00002.GGUF"
+    u1.write_bytes(valid_hdr)
+    u2.write_bytes(valid_hdr)
+    uinfo = gguf_weights_identity(u1)
+    assert len(uinfo["shards"]) == 2
+    assert uinfo["bytes"] == 2 * len(valid_hdr)
+
+    # 4. Empty GGUF array with invalid element type fails closed.
+    bad_arr = tmp_path / "bad_empty_array.gguf"
+    key = b"custom.empty_bad_arr"
+    buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 0, 1))
+    buf.extend(struct.pack("<Q", len(key)) + key)
+    buf.extend(struct.pack("<I", 9))  # ARRAY
+    buf.extend(struct.pack("<IQ", 999, 0))  # invalid elem_type=999, count=0
+    bad_arr.write_bytes(bytes(buf))
+    with pytest.raises(ValueError, match="unsupported GGUF metadata value type 999"):
+        parse_gguf_metadata(bad_arr)
+
+    # 5. parse_llama_perplexity_kld auto-discovers split GGUF shards and fails closed on corrupt/missing/ambiguous sets.
+    kld_dir = tmp_path / "kld_split"
+    gguf_dir = kld_dir / "out" / "GGUF"
+    gguf_dir.mkdir(parents=True)
+    (kld_dir / "kld_Q4_K_M.log").write_text("Mean KLD : 0.02\n", encoding="utf-8")
+    p1 = gguf_dir / "BigModel-Q4_K_M-00001-of-00002.gguf"
+    p2 = gguf_dir / "BigModel-Q4_K_M-00002-of-00002.gguf"
+    p1.write_bytes(valid_hdr)
+    # Missing shard 2 -> fails closed before writing output.
+    out_split = kld_dir / "report.json"
+    with pytest.raises(ValueError, match="missing GGUF shard"):
+        parse_llama_perplexity_kld(kld_dir, "BigModel", ["Q4_K_M"], out_split)
+    assert not out_split.exists()
+    # Corrupt shard 2 -> fails closed before writing output.
+    p2.write_bytes(b"GGUF")
+    with pytest.raises(ValueError, match="truncated GGUF header"):
+        parse_llama_perplexity_kld(kld_dir, "BigModel", ["Q4_K_M"], out_split)
+    assert not out_split.exists()
+    # Valid shard 2 -> succeeds with combined multi-shard identity.
+    p2.write_bytes(valid_hdr)
+    parsed = parse_llama_perplexity_kld(kld_dir, "BigModel", ["Q4_K_M"], out_split)
+    expected_split = gguf_weights_identity(p1)
+    assert parsed["quants"]["Q4_K_M"]["weights_sha256"] == expected_split["weights_sha256"]
+    assert parsed["quants"]["Q4_K_M"]["bytes"] == expected_split["bytes"]
+    # Ambiguous shard totals -> fails closed.
+    p_ambig = gguf_dir / "BigModel-Q4_K_M-00001-of-00004.gguf"
+    p_ambig.write_bytes(valid_hdr)
+    with pytest.raises(ValueError, match="ambiguous split GGUF shard sets"):
+        parse_llama_perplexity_kld(kld_dir, "BigModel", ["Q4_K_M"])
 
 
 def test_kld_parser_refuses_zero_byte_dataset_directly_and_via_symlink(tmp_path: Path, capsys):

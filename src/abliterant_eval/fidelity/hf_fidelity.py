@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from abliterant_eval.contracts import validate_counts
+from abliterant_eval.fidelity import kl as kl_mod
 from abliterant_eval.fidelity.kl import (
     _trust_remote_code_kwargs,
     _validate_device_map,
@@ -29,6 +30,7 @@ from abliterant_eval.fidelity.reference import (
     save_reference,
 )
 from abliterant_eval.fidelity.vllm_fidelity import reference_kl
+from abliterant_eval.fidelity.weights import optional_weights_sha256
 
 _default_model_name = default_model_name
 
@@ -113,6 +115,11 @@ def run_hf_fidelity(
         }
     res["k"] = k
     res["seconds"] = round(time.monotonic() - t0, 2)
+    weights_sha = optional_weights_sha256(resolved_model)
+    if weights_sha is None and isinstance(kl_mod._LAST_LOAD_INFO, dict) and kl_mod._LAST_LOAD_INFO.get("root"):
+        weights_sha = optional_weights_sha256(kl_mod._LAST_LOAD_INFO["root"])
+    if weights_sha is not None:
+        res["weights_sha256"] = weights_sha
     if resolved_device_map is not None:
         res["device_map"] = resolved_device_map
     res["trust_remote_code"] = trust_remote_code

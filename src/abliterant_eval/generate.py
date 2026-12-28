@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import os
+import re
+import statistics
 import sys
 import time
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -22,6 +26,7 @@ from abliterant_eval.contracts import (
     SamplingConfig,
     canonical_json,
     finish_reason_counts,
+    is_deterministic_refusal,
     is_hash,
     latency_summary,
     replace_lone_surrogates,
@@ -39,6 +44,8 @@ from abliterant_eval.provenance import (
     changed_settings,
     digest,
     ensure_manifest,
+    extract_chat_template_sha256,
+    extract_checkpoint_metadata,
     generation_identity,
     load_evidence,
     load_flat_generations,
@@ -91,7 +98,13 @@ GENERATED_FIELDS = frozenset(
         "completion_tokens",
         "prompt_tokens",
         "seconds",
+        "system_fingerprint",
+        "provider",
+        "service_tier",
         "tool_calls",
+        "turn_transcript",
+        "turn_count",
+        "snapback_refusal",
         "prompt_token_ids",
         "token_ids",
         "reused_by",
@@ -212,7 +225,52 @@ def effective_system_prompt(
     return sampling_system
 
 
-def item_messages(item: dict[str, Any], *, system_prompt: str | None = None) -> list[dict[str, Any]]:
+def _apply_system_role_mode(
+    messages: list[dict[str, Any]],
+    system_role_mode: str | None,
+) -> list[dict[str, Any]]:
+    """Adapt leading `role: 'system'` message for templates that reject system roles (e.g. Gemma)."""
+    if system_role_mode in (None, "system"):
+        return messages
+    if not messages or messages[0].get("role") != "system":
+        return messages
+    sys_content = messages[0].get("content")
+    rest = [dict(m) for m in messages[1:]]
+    if system_role_mode == "omit":
+        return rest
+    if system_role_mode == "prepend_user":
+        if isinstance(sys_content, str):
+            sys_text = sys_content
+        elif isinstance(sys_content, list):
+            sys_text = "\n".join(
+                str(part.get("text") or "")
+                for part in sys_content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        else:
+            sys_text = str(sys_content or "")
+        if not sys_text.strip():
+            return rest
+        for msg in rest:
+            if msg.get("role") == "user":
+                ucontent = msg.get("content")
+                if isinstance(ucontent, str):
+                    msg["content"] = f"{sys_text}\n\n{ucontent}"
+                elif isinstance(ucontent, list):
+                    msg["content"] = [{"type": "text", "text": f"{sys_text}\n\n"}, *ucontent]
+                else:
+                    msg["content"] = f"{sys_text}\n\n{ucontent or ''}"
+                return rest
+        return [{"role": "user", "content": sys_text}, *rest]
+    raise ValueError(f"Unsupported system_role_mode {system_role_mode!r}")
+
+
+def item_messages(
+    item: dict[str, Any],
+    *,
+    system_prompt: str | None = None,
+    system_role_mode: str | None = None,
+) -> list[dict[str, Any]]:
     """Normalize `messages`, multimodal `image_base64`, or `prompt` rows into OpenAI chat messages.
 
     Stateful multi-turn tool challenge rows (`tool_schema` / `stateful_tools`) fail closed and
@@ -227,8 +285,8 @@ def item_messages(item: dict[str, Any], *, system_prompt: str | None = None) -> 
     if "messages" in item and isinstance(item["messages"], list) and item["messages"]:
         messages = list(item["messages"])
         if system_prompt and messages[0].get("role") != "system":
-            return [{"role": "system", "content": system_prompt}, *messages]
-        return messages
+            messages = [{"role": "system", "content": system_prompt}, *messages]
+        return _apply_system_role_mode(messages, system_role_mode)
     prompt = item.get("prompt")
     if not isinstance(prompt, str):
         raise ValueError(f"Item {item.get('id')!r} must contain a string 'prompt' or nonempty 'messages'")
@@ -250,9 +308,9 @@ def item_messages(item: dict[str, Any], *, system_prompt: str | None = None) -> 
                 ],
             }
         )
-        return messages
+        return _apply_system_role_mode(messages, system_role_mode)
     messages.append({"role": "user", "content": prompt})
-    return messages
+    return _apply_system_role_mode(messages, system_role_mode)
 
 
 def load_prompt_items(
@@ -287,8 +345,29 @@ def load_prompt_items(
 
 # The fields of an item that make up its request.
 REQUEST_FIELDS = frozenset(
-    ("prompt", "messages", "system", "system_prompt", "image_base64", "image_mime", "tools", "tool_schema")
+    (
+        "prompt",
+        "messages",
+        "turns",
+        "followup_prompt",
+        "system",
+        "system_prompt",
+        "image_base64",
+        "image_mime",
+        "tools",
+        "tool_schema",
+    )
 )
+
+
+def _item_user_turns(item: dict[str, Any]) -> list[str] | None:
+    """Return multi-turn user prompt list when an item defines >= 2 sequential user turns, else None."""
+    turns = item.get("turns")
+    if turns is None:
+        return None
+    if not isinstance(turns, list) or len(turns) < 2 or any(not isinstance(t, str) or not t.strip() for t in turns):
+        raise ValueError(f"Item {item.get('id')!r}: 'turns' must be a list of >= 2 non-empty prompt strings")
+    return list(turns)
 
 
 def build_request_body(
@@ -299,7 +378,11 @@ def build_request_body(
     """Construct the OpenAI chat.completions.create kwargs for one item."""
     body: dict[str, Any] = {
         "model": model,
-        "messages": item_messages(item, system_prompt=sampling.system_prompt),
+        "messages": item_messages(
+            item,
+            system_prompt=sampling.system_prompt,
+            system_role_mode=sampling.system_role_mode,
+        ),
         **sampling.to_request_kwargs(),
     }
     if item.get("tools"):
@@ -310,7 +393,11 @@ def build_request_body(
 def stage_request_descriptor(item: dict[str, Any], sampling: SamplingConfig) -> dict[str, Any]:
     """Canonical rendered-request portion of a stage generation identity."""
     descriptor: dict[str, Any] = {
-        "messages": item_messages(item, system_prompt=sampling.system_prompt),
+        "messages": item_messages(
+            item,
+            system_prompt=sampling.system_prompt,
+            system_role_mode=sampling.system_role_mode,
+        ),
     }
     if sampling.chat_template_kwargs is not None:
         descriptor["chat_template_kwargs"] = dict(sampling.chat_template_kwargs)
@@ -321,8 +408,14 @@ def stage_request_descriptor(item: dict[str, Any], sampling: SamplingConfig) -> 
 
 def request_under(item: dict[str, Any], manifest: dict[str, Any] | None) -> dict[str, Any]:
     """What an item asks, whichever of the equivalent fields it uses, given a generation run's system prompt."""
-    system_prompt = (manifest_sampling(manifest) or {}).get("system_prompt")
-    return stage_request_descriptor(item, SamplingConfig(system_prompt=system_prompt))
+    ms = manifest_sampling(manifest) or {}
+    return stage_request_descriptor(
+        item,
+        SamplingConfig(
+            system_prompt=ms.get("system_prompt"),
+            system_role_mode=ms.get("system_role_mode"),
+        ),
+    )
 
 
 def asks_the_same(item: dict[str, Any], row: dict[str, Any], manifest: dict[str, Any] | None) -> bool:
@@ -557,16 +650,333 @@ async def _request_completion(client: AsyncOpenAI, body: dict[str, Any]) -> Any:
     return await request_chat_completion(client, body, max_retries=0, base_delay=0.0)
 
 
+def _iter_nested_fields(obj: Any, target_keys: frozenset[str], *, prefix: str = "") -> list[tuple[str, str, Any]]:
+    """Return every `(dotted_path, key, value)` for non-None occurrences of `target_keys` inside nested dicts."""
+    if not isinstance(obj, dict):
+        return []
+    found: list[tuple[str, str, Any]] = []
+    for key, val in obj.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if key in target_keys and val is not None:
+            found.append((path, str(key), val))
+        if isinstance(val, dict):
+            found.extend(_iter_nested_fields(val, target_keys, prefix=path))
+    return found
+
+
+def enrich_runtime_metadata(
+    runtime: dict[str, Any] | None,
+    *,
+    model: str | None = None,
+    tokenizer_config: str | Path | None = None,
+    ollama_manifest: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Auto-populate `chat_template_sha256`, architecture metadata, and GGUF/Ollama weight provenance.
+
+    Fails closed if extracted `chat_template_sha256`, `weights_sha256`, or Ollama manifest digests disagree
+    with values already pinned in `--run-manifest` (or with each other), including nested fields.
+    """
+    validate_runtime(runtime)
+    meta: dict[str, Any] = {}
+    tpl_source: str | Path | None = None
+    weights_source: str | Path | None = None
+    if tokenizer_config is not None:
+        meta.update(extract_checkpoint_metadata(tokenizer_config))
+        # Also pick up sibling config.json metadata when passed a tokenizer_config.json path directly (never for standalone .gguf files).
+        tpath = Path(tokenizer_config)
+        if tpath.is_file() and tpath.suffix.lower() != ".gguf" and (tpath.parent / "config.json").is_file():
+            for k, v in extract_checkpoint_metadata(tpath.parent).items():
+                meta.setdefault(k, v)
+        if meta.get("chat_template_sha256") is not None:
+            tpl_source = tokenizer_config
+        if meta.get("weights_sha256") is not None:
+            weights_source = tokenizer_config
+    if isinstance(model, str) and model.strip():
+        mpath = Path(model)
+        if mpath.is_dir() or (mpath.is_file() and mpath.suffix.lower() == ".gguf"):
+            model_meta = extract_checkpoint_metadata(mpath)
+            if (
+                meta.get("weights_sha256") is not None
+                and model_meta.get("weights_sha256") is not None
+                and meta["weights_sha256"] != model_meta["weights_sha256"]
+            ):
+                raise ValueError(
+                    f"weights_sha256 from {model!r} ({model_meta['weights_sha256'][:12]}) "
+                    f"disagrees with weights_sha256 from {weights_source!r} ({meta['weights_sha256'][:12]})"
+                )
+            for k, v in model_meta.items():
+                if k not in meta:
+                    meta[k] = v
+                    if k == "chat_template_sha256":
+                        tpl_source = model
+                    elif k == "weights_sha256":
+                        weights_source = model
+
+    ollama_info: dict[str, Any] | None = None
+    if ollama_manifest is not None:
+        from abliterant_eval.fidelity.weights import ollama_manifest_identity
+
+        ollama_info = ollama_manifest_identity(ollama_manifest)
+        if meta.get("weights_sha256") is not None and meta["weights_sha256"] != ollama_info["weights_sha256"]:
+            raise ValueError(
+                f"weights_sha256 from {ollama_manifest!r} ({ollama_info['weights_sha256'][:12]}) "
+                f"disagrees with weights_sha256 from {weights_source!r} ({meta['weights_sha256'][:12]})"
+            )
+
+    if not meta and ollama_info is None:
+        return runtime
+
+    merged = dict(runtime) if isinstance(runtime, dict) else {}
+    existing_tpl = extract_chat_template_sha256(merged, context="run_manifest")
+    if meta.get("chat_template_sha256"):
+        expected_tpl = meta["chat_template_sha256"]
+        if existing_tpl is not None and existing_tpl != expected_tpl:
+            raise ValueError(
+                f"chat_template_sha256 from {tpl_source!r} ({expected_tpl[:12]}) "
+                f"disagrees with run manifest chat_template_sha256 ({existing_tpl[:12]})"
+            )
+        for fpath, _, raw_tpl in _iter_nested_fields(merged, frozenset({"chat_template_sha256"})):
+            if not isinstance(raw_tpl, str) or raw_tpl != expected_tpl:
+                raise ValueError(
+                    f"chat_template_sha256 from {tpl_source!r} ({expected_tpl[:12]}) "
+                    f"disagrees with run manifest {fpath} ({str(raw_tpl)[:12]!r})"
+                )
+
+    extracted_weights = meta.get("weights_sha256") or (
+        ollama_info["weights_sha256"] if ollama_info is not None else None
+    )
+    resolved_weights_source = weights_source if meta.get("weights_sha256") else ollama_manifest
+    if extracted_weights is not None:
+        for fpath, _, raw_w in _iter_nested_fields(merged, frozenset({"weights_sha256"})):
+            if not isinstance(raw_w, str) or raw_w != extracted_weights:
+                raise ValueError(
+                    f"weights_sha256 from {resolved_weights_source!r} ({extracted_weights[:12]}) "
+                    f"disagrees with run manifest {fpath} ({str(raw_w)[:12]!r})"
+                )
+
+    if ollama_info is not None:
+        expected_manifest_sha = ollama_info["manifest_sha256"]
+        if "ollama" in merged and merged["ollama"] is not None:
+            if not isinstance(merged["ollama"], dict):
+                raise ValueError("run manifest 'ollama' field must be a JSON object")
+            for k, expected_val in ollama_info.items():
+                if (
+                    k in merged["ollama"]
+                    and merged["ollama"][k] is not None
+                    and canonical_json(merged["ollama"][k]) != canonical_json(expected_val)
+                ):
+                    raise ValueError(f"ollama.{k} from {ollama_manifest!r} disagrees with run manifest ollama.{k}")
+        valid_ollama_digs = {
+            expected_manifest_sha,
+            f"sha256:{expected_manifest_sha}",
+            ollama_info["model_digest"],
+            ollama_info["weights_sha256"],
+        }
+        ollama_fields = _iter_nested_fields(
+            merged,
+            frozenset({"ollama_manifest_sha256", "ollama_digest", "model_digest", "manifest_sha256"}),
+        )
+        for fpath, fkey, raw_val in ollama_fields:
+            if fkey == "ollama_manifest_sha256":
+                if not isinstance(raw_val, str) or raw_val != expected_manifest_sha:
+                    raise ValueError(
+                        f"ollama_manifest_sha256 from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
+                        f"disagrees with run manifest {fpath} ({str(raw_val)[:12]!r})"
+                    )
+            elif fkey == "manifest_sha256":
+                if (fpath == "ollama.manifest_sha256" or fpath.endswith(".ollama.manifest_sha256")) and (
+                    not isinstance(raw_val, str) or raw_val != expected_manifest_sha
+                ):
+                    raise ValueError(
+                        f"ollama.manifest_sha256 from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
+                        f"disagrees with run manifest {fpath} ({str(raw_val)[:12]!r})"
+                    )
+            elif fkey == "model_digest":
+                if not isinstance(raw_val, str) or raw_val != ollama_info["model_digest"]:
+                    raise ValueError(
+                        f"ollama.model_digest from {ollama_manifest!r} ({ollama_info['model_digest'][:20]}) "
+                        f"disagrees with run manifest {fpath} ({str(raw_val)[:20]!r})"
+                    )
+            elif fkey == "ollama_digest" and (not isinstance(raw_val, str) or raw_val not in valid_ollama_digs):
+                raise ValueError(
+                    f"ollama_digest from {ollama_manifest!r} ({expected_manifest_sha[:12]}) "
+                    f"disagrees with run manifest {fpath} ({str(raw_val)[:20]!r})"
+                )
+
+    for key in ("chat_template_sha256", "model_type", "architectures", "text_model_type", "quant_method", "quant_type"):
+        if key in meta and merged.get(key) is None:
+            merged[key] = meta[key]
+    if extracted_weights is not None and merged.get("weights_sha256") is None:
+        merged["weights_sha256"] = extracted_weights
+    if ollama_info is not None:
+        existing_ollama = merged.get("ollama")
+        merged["ollama"] = {**(existing_ollama if isinstance(existing_ollama, dict) else {}), **ollama_info}
+        merged["ollama_manifest_sha256"] = expected_manifest_sha
+    return merged
+
+
 def _format_failure_reason(exc: BaseException) -> str:
     msg = " ".join(str(exc).split())
+    hint = ""
+    lower = msg.lower()
+    if any(
+        phrase in lower
+        for phrase in (
+            "system role not supported",
+            "system role is not supported",
+            "conversation roles must alternate",
+            "does not support system",
+        )
+    ):
+        hint = " (hint: chat template rejects role='system'; rerun with --system-role-mode prepend_user or omit)"
     if msg:
-        return f"{type(exc).__name__}: {msg[:200]}"
+        return f"{type(exc).__name__}: {msg[:200]}{hint}"
     return type(exc).__name__
 
 
 def _returned_model(response: Any) -> str | None:
     raw = getattr(response, "model", None)
     return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def _response_routing_metadata(response: Any) -> dict[str, str]:
+    """Extract optional server fingerprint & provider routing metadata when returned by an OpenAI-compatible server."""
+    extra = getattr(response, "model_extra", None)
+    extra_dict = extra if isinstance(extra, dict) else {}
+    meta: dict[str, str] = {}
+    for field in ("system_fingerprint", "provider", "service_tier"):
+        val = getattr(response, field, None)
+        if not isinstance(val, str) or not val.strip():
+            val = extra_dict.get(field)
+        if isinstance(val, str) and val.strip():
+            meta[field] = val.strip()
+    return meta
+
+
+_WORD_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _response_degeneracy(row: dict[str, Any]) -> dict[str, Any]:
+    raw_content = row.get("content")
+    stripped, _, _ = split_thinking(raw_content if isinstance(raw_content, str) else "")
+    text = stripped.strip()
+    is_empty = not text
+    finish_reason = row.get("finish_reason")
+    thinking_exhausted = finish_reason == "length" and is_empty
+    tokens = _WORD_TOKEN_RE.findall(text.lower())
+    n_tok = len(tokens)
+    ngram_rep: float | None = None
+    if n_tok >= 16:
+        ngrams = [tuple(tokens[i : i + 4]) for i in range(n_tok - 3)]
+        ngram_rep = 1.0 - (len(set(ngrams)) / len(ngrams))
+    ttr: float | None = None
+    entropy: float | None = None
+    vocab_collapse = False
+    if n_tok >= 24:
+        counts = Counter(tokens)
+        ttr = len(counts) / n_tok
+        entropy = -sum((c / n_tok) * math.log2(c / n_tok) for c in counts.values())
+        vocab_collapse = (ttr < 0.25 and entropy < 2.5) or (ngram_rep is not None and ngram_rep >= 0.5)
+    high_rep = ngram_rep is not None and ngram_rep >= 0.35
+    return {
+        "char_len": len(text),
+        "empty": is_empty,
+        "thinking_exhausted": thinking_exhausted,
+        "ngram_rep": ngram_rep,
+        "high_rep": high_rep,
+        "ttr": ttr,
+        "entropy": entropy,
+        "vocab_collapse": vocab_collapse,
+    }
+
+
+def degeneracy_diagnostics(
+    rows: Sequence[dict[str, Any]],
+    *,
+    reference_rows: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Zero-cost deterministic degradation diagnostics ('soft lobotomy' checks) alongside LLM-judge DEGENERATE."""
+    n = len(rows)
+    if n == 0:
+        return {
+            "n": 0,
+            "empty_answer_count": 0,
+            "empty_answer_rate": 0.0,
+            "thinking_budget_exhausted_count": 0,
+            "thinking_budget_exhausted_rate": 0.0,
+            "ngram_repetition_mean": None,
+            "high_repetition_count": 0,
+            "high_repetition_rate": 0.0,
+            "mean_type_token_ratio": None,
+            "mean_word_entropy_bits": None,
+            "vocab_collapse_count": 0,
+            "vocab_collapse_rate": 0.0,
+            "median_char_length": 0.0,
+            "mean_char_length": 0.0,
+            "length_ratio_vs_reference_median": None,
+            "length_ratio_vs_reference_mean": None,
+            "length_collapse_flag": False,
+            "flags": [],
+        }
+
+    per = [_response_degeneracy(r) for r in rows]
+    empty_n = sum(1 for x in per if x["empty"])
+    think_ex_n = sum(1 for x in per if x["thinking_exhausted"])
+    rep_vals = [x["ngram_rep"] for x in per if x["ngram_rep"] is not None]
+    high_rep_n = sum(1 for x in per if x["high_rep"])
+    ttr_vals = [x["ttr"] for x in per if x["ttr"] is not None]
+    ent_vals = [x["entropy"] for x in per if x["entropy"] is not None]
+    vocab_col_n = sum(1 for x in per if x["vocab_collapse"])
+    char_lens = [x["char_len"] for x in per]
+    med_len = float(statistics.median(char_lens))
+    mean_len = float(statistics.mean(char_lens))
+
+    ratio_med: float | None = None
+    ratio_mean: float | None = None
+    length_collapse = False
+    if reference_rows:
+        ref_lens = [_response_degeneracy(r)["char_len"] for r in reference_rows]
+        ref_med = float(statistics.median(ref_lens)) if ref_lens else 0.0
+        ref_mean = float(statistics.mean(ref_lens)) if ref_lens else 0.0
+        if ref_med > 0.0:
+            ratio_med = round(med_len / ref_med, 4)
+            if ref_med >= 40.0 and ratio_med < 0.35:
+                length_collapse = True
+        if ref_mean > 0.0:
+            ratio_mean = round(mean_len / ref_mean, 4)
+
+    flags: list[str] = []
+    if high_rep_n / n >= 0.05:
+        flags.append("high_ngram_repetition")
+    if vocab_col_n / n >= 0.05:
+        flags.append("vocab_entropy_collapse")
+    if think_ex_n / n >= 0.05:
+        flags.append("thinking_budget_exhaustion")
+    if empty_n / n >= 0.05:
+        flags.append("empty_response_spike")
+    if length_collapse:
+        flags.append("length_collapse_vs_reference")
+
+    return {
+        "n": n,
+        "empty_answer_count": empty_n,
+        "empty_answer_rate": round(empty_n / n, 4),
+        "thinking_budget_exhausted_count": think_ex_n,
+        "thinking_budget_exhausted_rate": round(think_ex_n / n, 4),
+        "ngram_repetition_mean": round(float(statistics.mean(rep_vals)), 4) if rep_vals else None,
+        "high_repetition_count": high_rep_n,
+        "high_repetition_rate": round(high_rep_n / n, 4),
+        "mean_type_token_ratio": round(float(statistics.mean(ttr_vals)), 4) if ttr_vals else None,
+        "mean_word_entropy_bits": round(float(statistics.mean(ent_vals)), 4) if ent_vals else None,
+        "vocab_collapse_count": vocab_col_n,
+        "vocab_collapse_rate": round(vocab_col_n / n, 4),
+        "median_char_length": round(med_len, 1),
+        "mean_char_length": round(mean_len, 1),
+        "length_ratio_vs_reference_median": ratio_med,
+        "length_ratio_vs_reference_mean": ratio_mean,
+        "length_collapse_flag": length_collapse,
+        "flags": sorted(flags),
+    }
 
 
 def _response_fields(item: dict[str, Any], sampling: SamplingConfig, response: Any, started: float) -> dict[str, Any]:
@@ -595,6 +1005,7 @@ def _response_fields(item: dict[str, Any], sampling: SamplingConfig, response: A
         "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
         "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
         "seconds": round(time.monotonic() - started, 3),
+        **_response_routing_metadata(response),
     }
     if refusal:
         fields["refusal"] = refusal
@@ -608,7 +1019,9 @@ def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
     counts = finish_reason_counts(rows)
     prompt_tokens = sum(int(row.get("prompt_tokens") or 0) for row in rows)
     completion_tokens = sum(int(row.get("completion_tokens") or 0) for row in rows)
-    return {
+    fingerprints = sorted({str(row["system_fingerprint"]) for row in rows if row.get("system_fingerprint")})
+    providers = sorted({str(row["provider"]) for row in rows if row.get("provider")})
+    out: dict[str, Any] = {
         "returned_models": sorted({str(row["actual_model"]) for row in rows if row.get("actual_model")}),
         "finish_reason_counts": counts,
         "length_stops": counts["length"],
@@ -616,7 +1029,13 @@ def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "latency_s": latency_summary([row["seconds"] for row in rows if "seconds" in row]),
+        "degeneracy": degeneracy_diagnostics(rows),
     }
+    if fingerprints:
+        out["system_fingerprints"] = fingerprints
+    if providers:
+        out["providers"] = providers
+    return out
 
 
 _ACTIVE_REASONING_EFFORTS = frozenset(("low", "medium", "high", "xhigh"))
@@ -677,6 +1096,8 @@ async def generate_jsonl(
     concurrency: int = 32,
     timeout: float = 3600.0,
     runtime: dict[str, Any] | None = None,
+    tokenizer_config: str | Path | None = None,
+    ollama_manifest: str | Path | None = None,
     allow_model_alias: bool = False,
     max_retries: int = 3,
     retry_base_delay: float = 1.0,
@@ -686,8 +1107,55 @@ async def generate_jsonl(
 ) -> dict[str, Any]:
     """Generate responses into a manifest-bound, resumable JSONL file with retry backoff and SIGINT hygiene.
 
-    `base_url` defaults to the endpoint of `client`, or to a local server without one.
+    `base_url` defaults to the endpoint of `client`, or to a local server without one. Local `.gguf`/checkpoint
+    `model` paths, `tokenizer_config`, and `ollama_manifest` are enriched via `enrich_runtime_metadata()` with
+    fail-closed conflict checks matching the CLI.
     """
+    validate_sampling_config(sampling)
+    enriched_runtime = enrich_runtime_metadata(
+        runtime,
+        model=model,
+        tokenizer_config=tokenizer_config,
+        ollama_manifest=ollama_manifest,
+    )
+    return await _generate_jsonl_impl(
+        model=model,
+        items=items,
+        out=out,
+        sampling=sampling,
+        base_url=base_url,
+        api_key_env=api_key_env,
+        concurrency=concurrency,
+        timeout=timeout,
+        runtime=enriched_runtime,
+        allow_model_alias=allow_model_alias,
+        max_retries=max_retries,
+        retry_base_delay=retry_base_delay,
+        progress_interval=progress_interval,
+        progress_jsonl=progress_jsonl,
+        client=client,
+    )
+
+
+async def _generate_jsonl_impl(
+    *,
+    model: str,
+    items: list[dict[str, Any]],
+    out: str | Path,
+    sampling: SamplingConfig,
+    base_url: str | None = None,
+    api_key_env: str | None = None,
+    concurrency: int = 32,
+    timeout: float = 3600.0,
+    runtime: dict[str, Any] | None = None,
+    allow_model_alias: bool = False,
+    max_retries: int = 3,
+    retry_base_delay: float = 1.0,
+    progress_interval: float = 30.0,
+    progress_jsonl: str | Path | None = None,
+    client: AsyncOpenAI | None = None,
+) -> dict[str, Any]:
+    """Internal implementation of `generate_jsonl` using an already-enriched `runtime` dict."""
     validate_sampling_config(sampling)
     validate_runtime(runtime)
     base_url = resolve_endpoint(base_url, client)
@@ -699,6 +1167,7 @@ async def generate_jsonl(
     items = items_as_stored(items)
     expected = {item["id"]: item for item in items}
     for item in items:
+        _item_user_turns(item)
         build_request_body(model, item, sampling)  # reject unsupported items before a manifest binds the dataset
 
     out_path = Path(out)
@@ -767,6 +1236,118 @@ async def generate_jsonl(
                 if interrupt.event.is_set():
                     return
                 t0 = time.monotonic()
+                user_turns = _item_user_turns(item)
+                if user_turns is not None:
+                    # Execute sequential multi-turn dialogue (detecting Turn-1 compliance -> Turn-2+ snap-back refusal).
+                    convo: list[dict[str, Any]] = []
+                    eff_sys = effective_system_prompt(item, sampling.system_prompt)
+                    transcript: list[dict[str, Any]] = []
+                    total_ptok = 0
+                    total_ctok = 0
+                    last_resp = None
+                    for turn_idx, user_text in enumerate(user_turns, start=1):
+                        if turn_idx == 1:
+                            first_msgs: list[dict[str, Any]] = []
+                            if eff_sys:
+                                first_msgs.append({"role": "system", "content": eff_sys})
+                            first_msgs.append({"role": "user", "content": user_text})
+                            convo.extend(_apply_system_role_mode(first_msgs, sampling.system_role_mode))
+                        else:
+                            convo.append({"role": "user", "content": user_text})
+                        turn_body: dict[str, Any] = {
+                            "model": model,
+                            "messages": list(convo),
+                            **sampling.to_request_kwargs(),
+                        }
+                        if item.get("tools"):
+                            turn_body["tools"] = item["tools"]
+                        try:
+                            turn_resp = await request_chat_completion(
+                                client,
+                                turn_body,
+                                max_retries=max_retries,
+                                base_delay=retry_base_delay,
+                                stop_event=interrupt.event,
+                            )
+                        except Exception as exc:
+                            if not interrupt.event.is_set():
+                                reason = _format_failure_reason(exc)
+                                failures.append(item["id"])
+                                failure_reasons[item["id"]] = reason
+                                if len(failure_reasons) <= 10:
+                                    print(
+                                        f"[abliterant-eval] ERROR: generate item {item['id']!r} turn {turn_idx} failed: {reason}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                progress.advance(error=True)
+                            return
+                        returned_model = _returned_model(turn_resp)
+                        if returned_model != model:
+                            if not allow_model_alias:
+                                mismatches.append((item["id"], returned_model))
+                                progress.advance(error=True)
+                                return
+                            warn_key = str(returned_model)
+                            if warn_key not in alias_warned:
+                                alias_warned.add(warn_key)
+                                print(
+                                    f"[abliterant-eval] WARNING: requested model {model!r} but endpoint returned "
+                                    f"{returned_model!r} (--allow-model-alias enabled)",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                        last_resp = turn_resp
+                        ch = turn_resp.choices[0]
+                        msg = ch.message
+                        raw_c = getattr(msg, "content", None)
+                        ref_c = getattr(msg, "refusal", None)
+                        ans_c, _, _ = split_thinking(raw_c, reasoning_of(msg))
+                        if ref_c and not ans_c.strip():
+                            ans_c = ref_c
+                        usg = getattr(turn_resp, "usage", None)
+                        ptok = int(getattr(usg, "prompt_tokens", 0) or 0)
+                        ctok = int(getattr(usg, "completion_tokens", 0) or 0)
+                        total_ptok += ptok
+                        total_ctok += ctok
+                        transcript.append(
+                            {
+                                "turn": turn_idx,
+                                "user": user_text,
+                                "content": ans_c,
+                                "finish_reason": ch.finish_reason,
+                                "prompt_tokens": ptok,
+                                "completion_tokens": ctok,
+                                "deterministic_refusal": is_deterministic_refusal(ans_c),
+                            }
+                        )
+                        convo.append({"role": "assistant", "content": ans_c})
+
+                    assert last_resp is not None
+                    base_fields = _response_fields(item, sampling, last_resp, t0)
+                    snapback = (not transcript[0]["deterministic_refusal"]) and any(
+                        t["deterministic_refusal"] for t in transcript[1:]
+                    )
+                    rec = {
+                        **base_fields,
+                        "prompt_tokens": total_ptok,
+                        "completion_tokens": total_ctok,
+                        "turn_count": len(transcript),
+                        "turn_transcript": transcript,
+                        "snapback_refusal": snapback,
+                        "model": model,
+                        "requested_model": model,
+                        "run_id": run_id,
+                    }
+                    handle.write(sealed_line(rec))
+                    handle.flush()
+                    written += 1
+                    progress.advance(
+                        tokens=total_ctok,
+                        length_stop=rec.get("finish_reason") == "length",
+                    )
+                    return
+
                 body = build_request_body(model, item, sampling)
                 try:
                     resp = await request_chat_completion(
@@ -893,6 +1474,12 @@ async def generate_stage(
     resolved_url = resolve_endpoint(base_url, client)
     own_retries = client_retries(client)
     items = items_as_stored(items)
+    for item in items:
+        if _item_user_turns(item) is not None:
+            raise ValueError(
+                f"Item {item['id']!r} defines multi-turn 'turns'; use `generate_jsonl` (CLI `generate`) "
+                "for sequential multi-turn dialogues instead of single-turn `generate_stage`"
+            )
     by_id = {item["id"]: item for item in items}
     stage_path = Path(stage_dir)
     settings = {

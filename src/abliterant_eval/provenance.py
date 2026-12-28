@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import errno
+import hashlib
 import json
 import math
 import os
@@ -1105,3 +1106,192 @@ def reuse_declarations(stage_dirs: Iterable[str | Path]) -> list[dict[str, str]]
         }
         for directory in stage_dirs
     ]
+
+
+# --------------------------------------------------------------------------- weights, template & reproduction provenance
+
+_ABS_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_SECRET_LIKE_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,}"
+    r"|gh[pous]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+\S+|https?://[^/\s:@]+:[^/\s@]+@)",
+    re.IGNORECASE,
+)
+
+
+def extract_weights_sha256(obj: Any) -> str | None:
+    """Recursively locate a nonempty `weights_sha256` inside a run-manifest or provenance object."""
+    if not isinstance(obj, dict):
+        return None
+    val = obj.get("weights_sha256")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    for inner in obj.values():
+        if isinstance(inner, dict):
+            found = extract_weights_sha256(inner)
+            if found is not None:
+                return found
+    return None
+
+
+def extract_chat_template_sha256(obj: Any, *, context: str = "manifest") -> str | None:
+    """Recursively locate `chat_template_sha256` inside a manifest/runtime dict and validate it as SHA-256."""
+    if not isinstance(obj, dict):
+        return None
+    if "chat_template_sha256" in obj and obj["chat_template_sha256"] is not None:
+        return require_hash(context, "chat_template_sha256", obj["chat_template_sha256"])
+    for key in ("runtime", "settings", "model", "gguf_metadata"):
+        inner = obj.get(key)
+        if isinstance(inner, dict):
+            found = extract_chat_template_sha256(inner, context=context)
+            if found is not None:
+                return found
+    return None
+
+
+def extract_ollama_digest(obj: Any) -> str | None:
+    """Locate an Ollama manifest or model layer digest recorded inside a run manifest."""
+    if not isinstance(obj, dict):
+        return None
+    for key in ("ollama_digest", "ollama_manifest_sha256", "model_digest"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for key in ("ollama", "runtime", "settings"):
+        inner = obj.get(key)
+        if isinstance(inner, dict):
+            if key == "ollama":
+                msha = inner.get("manifest_sha256")
+                if isinstance(msha, str) and msha.strip():
+                    return msha.strip()
+            found = extract_ollama_digest(inner)
+            if found is not None:
+                return found
+    return None
+
+
+def _hash_chat_template_value(value: Any) -> str | None:
+    if isinstance(value, str) and value:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    if isinstance(value, (list, dict)) and value:
+        return hash_json(value)
+    return None
+
+
+def fingerprint_chat_template(source: str | Path | dict[str, Any]) -> str | None:
+    """Compute SHA-256 of a chat template from a checkpoint directory, tokenizer config, Jinja file, or GGUF."""
+    if isinstance(source, dict):
+        return _hash_chat_template_value(source.get("chat_template"))
+    target = Path(source)
+    if target.is_dir():
+        jinja_file = target / "chat_template.jinja"
+        if jinja_file.is_file():
+            return _hash_chat_template_value(jinja_file.read_text(encoding="utf-8"))
+        ct_json = target / "chat_template.json"
+        if ct_json.is_file():
+            doc = read_json_object(ct_json)
+            if doc is not None and doc.get("chat_template") is not None:
+                return _hash_chat_template_value(doc["chat_template"])
+        tok_cfg = target / "tokenizer_config.json"
+        if tok_cfg.is_file():
+            doc = read_json_object(tok_cfg)
+            if doc is not None and doc.get("chat_template") is not None:
+                return _hash_chat_template_value(doc["chat_template"])
+        return None
+    if not target.is_file():
+        raise ValueError(f"Chat template / tokenizer config path does not exist: {target}")
+    if target.suffix.lower() == ".gguf":
+        from abliterant_eval.fidelity.weights import parse_gguf_metadata
+
+        return parse_gguf_metadata(target).get("chat_template_sha256")
+    if target.suffix.lower() == ".json":
+        doc = read_json_object(target)
+        return _hash_chat_template_value(doc.get("chat_template")) if doc is not None else None
+    return _hash_chat_template_value(target.read_text(encoding="utf-8"))
+
+
+def extract_checkpoint_metadata(source: str | Path) -> dict[str, Any]:
+    """Extract pure-Python architecture metadata (`model_type`, `architectures`) and `chat_template_sha256`."""
+    target = Path(source)
+    meta: dict[str, Any] = {}
+    if target.is_file() and target.suffix.lower() == ".gguf":
+        from abliterant_eval.fidelity.weights import gguf_weights_identity
+
+        ginfo = gguf_weights_identity(target)
+        gmeta = ginfo["gguf_metadata"]
+        meta["weights_sha256"] = ginfo["weights_sha256"]
+        if gmeta.get("architecture"):
+            meta["model_type"] = gmeta["architecture"]
+        if gmeta.get("chat_template_sha256"):
+            meta["chat_template_sha256"] = gmeta["chat_template_sha256"]
+        if gmeta.get("quant_type"):
+            meta["quant_type"] = gmeta["quant_type"]
+        return meta
+    if target.is_dir():
+        cfg_path = target / "config.json"
+        if cfg_path.is_file():
+            cfg = read_json_object(cfg_path)
+            if cfg is not None:
+                if isinstance(cfg.get("model_type"), str) and cfg["model_type"].strip():
+                    meta["model_type"] = cfg["model_type"].strip()
+                archs = cfg.get("architectures")
+                if isinstance(archs, list) and all(isinstance(a, str) and a.strip() for a in archs) and archs:
+                    meta["architectures"] = [a.strip() for a in archs]
+                text_cfg = cfg.get("text_config")
+                if (
+                    isinstance(text_cfg, dict)
+                    and isinstance(text_cfg.get("model_type"), str)
+                    and text_cfg["model_type"].strip()
+                ):
+                    meta["text_model_type"] = text_cfg["model_type"].strip()
+                qcfg = cfg.get("quantization_config")
+                if (
+                    isinstance(qcfg, dict)
+                    and isinstance(qcfg.get("quant_method"), str)
+                    and qcfg["quant_method"].strip()
+                ):
+                    meta["quant_method"] = qcfg["quant_method"].strip()
+        tpl_sha = fingerprint_chat_template(target)
+        if tpl_sha is not None:
+            meta["chat_template_sha256"] = tpl_sha
+        return meta
+    tpl_sha = fingerprint_chat_template(target)
+    if tpl_sha is not None:
+        meta["chat_template_sha256"] = tpl_sha
+    return meta
+
+
+def sanitize_reproduction_ref(value: str | None, *, placeholder: str = "<local-path>") -> str | None:
+    """Strip local absolute paths and credential-like strings while preserving HF repo IDs and model names."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return placeholder
+    if _SECRET_LIKE_RE.search(text):
+        return "<redacted>"
+    if text.startswith(("/", "~", "\\", "file://")) or _ABS_WIN_PATH_RE.match(text):
+        return placeholder
+    return text
+
+
+def verify_sealed_report(
+    path: str | Path,
+    *,
+    expected_schemas: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Read and cryptographically verify a sealed `abliterant-eval` JSON report (`report_sha256` + schema)."""
+    target = Path(path)
+    doc = read_json_object(target)
+    if doc is None:
+        raise ValueError(f"{target}: report file does not exist")
+    schema = doc.get("schema")
+    if not isinstance(schema, str) or not schema.strip():
+        raise ValueError(f"{target}: missing report schema")
+    if expected_schemas is not None and schema not in set(expected_schemas):
+        allowed = ", ".join(sorted(expected_schemas))
+        raise ValueError(f"{target}: unexpected schema {schema!r} (expected one of: {allowed})")
+    seal = doc.get("report_sha256")
+    require_hash(str(target), "report_sha256", seal)
+    if not _is_sealed(doc, "report_sha256"):
+        raise ValueError(f"{target}: report_sha256 mismatch (file was modified after sealing)")
+    return doc
