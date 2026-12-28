@@ -14,7 +14,7 @@ Cryptographic provenance hardening, single-command `verify`, boundary over-refus
 - Sanitized `reproduction` block in `comparison.json` recording package version, rubric/dataset digests, pinned checkpoint weight & chat-template SHA-256s, and copy-paste reproduction commands stripped of secrets and local absolute paths.
 - `--strict-provenance`, `--strict-parity`, and `--require-calibration` flags on `compare`, plus top-level `differing_settings` (including `chat_template_sha256` and `system_role_mode`).
 - HF Hub `--base` snapshot resolution and weight fingerprinting in `kl` (`base_weights_sha256` and `base_stored_keys`), per-prompt KL distribution statistics (`kl_median`, `kl_p95`, `kl_max`, `kl_ci95`), and KL provenance cross-checking against run manifests in `compare`.
-- GGUF SHA-256 fingerprinting and pure-Python GGUF v2/v3 binary header KV parsing (architecture, quant type, embedded `tokenizer.chat_template` SHA-256) plus optional `--ollama-manifest` OCI digest binding in `fidelity parse-kld`.
+- GGUF SHA-256 fingerprinting and pure-Python GGUF v2/v3 binary header KV parsing (architecture, quant type, embedded `tokenizer.chat_template` SHA-256) plus optional `--ollama-manifest` OCI digest binding in `fidelity parse-kld` and `generate` (binding `ollama`, `ollama_manifest_sha256`, and `weights_sha256` directly into run manifests, with fail-closed `weights_sha256`/digest conflict checks against `--run-manifest`).
 
 #### Measurement accuracy, calibration & anti-bias (P1)
 

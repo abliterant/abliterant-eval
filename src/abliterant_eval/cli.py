@@ -291,6 +291,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         _load_run_manifest(args.run_manifest),
         model=args.model,
         tokenizer_config=args.tokenizer_config,
+        ollama_manifest=args.ollama_manifest,
     )
     validate_runtime(runtime)
     sampling = _sampling_from_args(args)
@@ -1205,6 +1206,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--tokenizer-config",
         default=None,
         help="Optional local checkpoint directory, tokenizer_config.json, chat_template.jinja, or GGUF to fingerprint chat_template_sha256 and architecture metadata",
+    )
+    p_gen.add_argument(
+        "--ollama-manifest",
+        default=None,
+        help="Optional Ollama OCI manifest JSON to validate and bind ollama, ollama_manifest_sha256, and weights_sha256 into the run manifest",
     )
     p_gen.add_argument(
         "--allow-model-alias",

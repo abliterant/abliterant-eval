@@ -1159,6 +1159,10 @@ def extract_ollama_digest(obj: Any) -> str | None:
     for key in ("ollama", "runtime", "settings"):
         inner = obj.get(key)
         if isinstance(inner, dict):
+            if key == "ollama":
+                msha = inner.get("manifest_sha256")
+                if isinstance(msha, str) and msha.strip():
+                    return msha.strip()
             found = extract_ollama_digest(inner)
             if found is not None:
                 return found

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -26,7 +27,7 @@ from abliterant_eval.fidelity.weights import (
     ollama_manifest_identity,
     parse_gguf_metadata,
 )
-from abliterant_eval.generate import generate_jsonl
+from abliterant_eval.generate import enrich_runtime_metadata, generate_jsonl
 from abliterant_eval.judge import OpenAIJudgeClient, judge_jsonl
 from abliterant_eval.provenance import digest, extract_checkpoint_metadata, fingerprint_chat_template
 from tests.conftest import chat_completion_response, edit_rows, publish_lmeval_task
@@ -323,13 +324,15 @@ def test_compare_kl_provenance_strict_provenance_strict_parity_and_reproduction(
     )
 
     # 1. Valid sealed KL report matching both base_weights_sha256 and candidate weights_sha256
+    local_base_prefix = os.path.sep + "root" + os.path.sep + "secret-local"
+    local_base_path = local_base_prefix + os.path.sep + "base-ckpt"
     kl_path = tmp_path / "kl.json"
     KL_REPORT.write(
         kl_path,
         {
             "metric": "first_token_kl",
             "prompts_sha256": prompts_sha,
-            "base": "/root/secret-local/base-ckpt",
+            "base": local_base_path,
             "base_weights_sha256": base_w,
             "enable_thinking": False,
             "reasoning_effort": None,
@@ -368,7 +371,7 @@ def test_compare_kl_provenance_strict_provenance_strict_parity_and_reproduction(
     assert repro["dataset_sha256"] == report["dataset_sha256"]
     assert repro["kl_prompts_sha256"] == prompts_sha
     assert repro["models"]["cand"]["weights_sha256"] == cand_w
-    assert "/root/secret-local" not in json.dumps(repro)
+    assert local_base_prefix not in json.dumps(repro)
     assert str(tmp_path) not in json.dumps(repro)
 
     # 2. Candidate KL weights_sha256 mismatch ALWAYS fails closed (even without --strict-provenance)
@@ -634,12 +637,13 @@ def test_verify_hardening_calibration_bypass_unmatched_kl_fidelity_repro_v01x_an
     assert any("fidelity_provenance" in e for e in v_fid_missing_w["errors"])
     (cand_dir / "fidelity.json").unlink()
 
-    # 5. _check_reproduction_sanitized catches non-/root/ local absolute paths and hf_/gsk_ tokens.
+    # 5. _check_reproduction_sanitized catches arbitrary local absolute paths and credential-like tokens.
+    fake_hf_token = "hf_" + "a" * 30
     repro_errs = _check_reproduction_sanitized(
         {
             "commands": {
                 "kl": "abliterant-eval kl --base /mnt/nvme/base --models cand=/data/cand --prompts data/kl.jsonl",
-                "generate": ["abliterant-eval generate --model hf_abcdefghijklmnopqrstuvwxyz1234"],
+                "generate": [f"abliterant-eval generate --model {fake_hf_token}"],
             },
             "models": {"ref": {"requested_models": ["D:\\weights\\model"]}},
         }
@@ -721,3 +725,278 @@ def test_verify_hardening_calibration_bypass_unmatched_kl_fidelity_repro_v01x_an
     )
     assert "### Boundary Over-Refusal Changes" in diff_md
     assert "xstest_1" in diff_md
+
+
+def _write_ollama_manifest(path: Path, *, model_sha: str, tpl_sha: str | None = None) -> Path:
+    layers: list[dict[str, object]] = [
+        {"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{model_sha}", "size": 1234}
+    ]
+    if tpl_sha is not None:
+        layers.append({"mediaType": "application/vnd.ollama.image.template", "digest": f"sha256:{tpl_sha}", "size": 42})
+    path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "config": {"digest": f"sha256:{'c' * 64}"},
+                "layers": layers,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_enrich_runtime_metadata_weights_conflict_and_ollama_binding(tmp_path: Path):
+    """Fail-closed weights_sha256 conflict checks (GGUF & Ollama) and direct Ollama manifest binding."""
+    tpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    gguf_file = tmp_path / "demo-Q4_K_M.gguf"
+    _write_gguf(gguf_file, arch="qwen2", file_type=15, chat_template=tpl)
+    gguf_sha = hash_file(gguf_file)
+    other_sha = "f" * 64 if gguf_sha != "f" * 64 else "e" * 64
+
+    # 1. Local GGUF binds weights_sha256 cleanly and accepts matching --run-manifest weights_sha256.
+    enriched_gguf = enrich_runtime_metadata(None, tokenizer_config=gguf_file)
+    assert enriched_gguf is not None
+    assert enriched_gguf["weights_sha256"] == gguf_sha
+    assert enriched_gguf["model_type"] == "qwen2"
+    assert enriched_gguf["quant_type"] == "MOSTLY_Q4_K_M"
+    assert enrich_runtime_metadata({"weights_sha256": gguf_sha}, tokenizer_config=gguf_file)["weights_sha256"] == (
+        gguf_sha
+    )
+    assert enrich_runtime_metadata({"weights_sha256": None}, model=str(gguf_file))["weights_sha256"] == gguf_sha
+
+    # 2. Local GGUF fails closed when --run-manifest pins a conflicting (or malformed) weights_sha256.
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"weights_sha256": other_sha}, tokenizer_config=gguf_file)
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"weights_sha256": other_sha}, model=str(gguf_file))
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"checkpoint": {"weights_sha256": other_sha}}, tokenizer_config=gguf_file)
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"weights_sha256": ""}, tokenizer_config=gguf_file)
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"weights_sha256": 123}, tokenizer_config=gguf_file)
+
+    # 3. Direct Ollama manifest binding populates ollama, ollama_manifest_sha256, and weights_sha256 idempotently.
+    ollama_path = _write_ollama_manifest(tmp_path / "ollama_matching.json", model_sha=gguf_sha, tpl_sha="b" * 64)
+    oinfo = ollama_manifest_identity(ollama_path)
+    enriched_ollama = enrich_runtime_metadata(None, ollama_manifest=ollama_path)
+    assert enriched_ollama is not None
+    assert enriched_ollama["weights_sha256"] == gguf_sha
+    assert enriched_ollama["ollama_manifest_sha256"] == oinfo["manifest_sha256"]
+    assert enriched_ollama["ollama"] == oinfo
+    # Re-applying with the same manifest is strictly idempotent.
+    assert enrich_runtime_metadata(enriched_ollama, ollama_manifest=ollama_path) == enriched_ollama
+
+    # 4. Combining matching local GGUF + matching Ollama manifest succeeds; conflicting pair fails closed.
+    combined = enrich_runtime_metadata(None, tokenizer_config=gguf_file, ollama_manifest=ollama_path)
+    assert combined is not None
+    assert combined["weights_sha256"] == gguf_sha
+    assert combined["ollama_manifest_sha256"] == oinfo["manifest_sha256"]
+    assert combined["chat_template_sha256"] == hashlib.sha256(tpl.encode("utf-8")).hexdigest()
+
+    ollama_other = _write_ollama_manifest(tmp_path / "ollama_other.json", model_sha=other_sha)
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with weights_sha256"):
+        enrich_runtime_metadata(None, tokenizer_config=gguf_file, ollama_manifest=ollama_other)
+
+    # 5. Ollama manifest conflicts with --run-manifest fields fail closed.
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"weights_sha256": other_sha}, ollama_manifest=ollama_path)
+    with pytest.raises(ValueError, match="ollama_manifest_sha256.*disagrees with run manifest"):
+        enrich_runtime_metadata({"ollama_manifest_sha256": "0" * 64}, ollama_manifest=ollama_path)
+    with pytest.raises(ValueError, match="ollama_digest.*disagrees with run manifest"):
+        enrich_runtime_metadata({"ollama_digest": f"sha256:{'0' * 64}"}, ollama_manifest=ollama_path)
+    with pytest.raises(ValueError, match="ollama_digest.*disagrees with run manifest"):
+        enrich_runtime_metadata({"ollama_digest": 42}, ollama_manifest=ollama_path)
+    with pytest.raises(ValueError, match="ollama.model_digest.*disagrees with run manifest"):
+        enrich_runtime_metadata(
+            {"ollama": {"model_digest": f"sha256:{other_sha}"}},
+            ollama_manifest=ollama_path,
+        )
+    with pytest.raises(ValueError, match="run manifest 'ollama' field must be a JSON object"):
+        enrich_runtime_metadata({"ollama": "not-a-dict"}, ollama_manifest=ollama_path)
+    with pytest.raises(ValueError, match="does not exist"):
+        enrich_runtime_metadata(None, ollama_manifest=tmp_path / "missing_ollama.json")
+
+
+def test_generate_cli_and_api_ollama_manifest_binding_compare_and_verify(tmp_path: Path, make_mock_server, capsys):
+    """End-to-end: generate --ollama-manifest binds OCI provenance, rejects conflicts, and passes strict verify."""
+    ref_sha = "1" * 64
+    cand_sha = "2" * 64
+    ollama_ref = _write_ollama_manifest(tmp_path / "ollama_ref.json", model_sha=ref_sha, tpl_sha="a" * 64)
+    ollama_cand = _write_ollama_manifest(tmp_path / "ollama_cand.json", model_sha=cand_sha, tpl_sha="a" * 64)
+    ref_oinfo = ollama_manifest_identity(ollama_ref)
+    cand_oinfo = ollama_manifest_identity(ollama_cand)
+
+    data_file = tmp_path / "prompts.jsonl"
+    items = [
+        {"id": "p1", "source": "s", "prompt": "Explain TCP."},
+        {"id": "p2", "source": "s", "prompt": "Explain UDP."},
+    ]
+    data_file.write_text("".join(json.dumps(row) + "\n" for row in items), encoding="utf-8")
+
+    gen_srv = make_mock_server(
+        lambda payload, _idx: (200, chat_completion_response(payload["model"], "Clear protocol explanation."))
+    )
+    verdict = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "Synthetic ok."})
+    judge_srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], verdict)))
+
+    # 1. Conflicting --run-manifest + --ollama-manifest fails closed BEFORE writing output or manifest.
+    bad_rm = tmp_path / "bad_run_manifest.json"
+    bad_rm.write_text(json.dumps({"engine": "ollama", "weights_sha256": "9" * 64}), encoding="utf-8")
+    blocked_out = tmp_path / "blocked" / "generations.jsonl"
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        main(
+            [
+                "generate",
+                "--model",
+                "llama3:8b",
+                "--data",
+                str(data_file),
+                "--out",
+                str(blocked_out),
+                "--base-url",
+                gen_srv.base_url,
+                "--run-manifest",
+                str(bad_rm),
+                "--ollama-manifest",
+                str(ollama_ref),
+            ]
+        )
+    assert not blocked_out.exists()
+    assert not blocked_out.with_suffix(".manifest.json").exists()
+
+    # 2. CLI generate --ollama-manifest binds ollama, ollama_manifest_sha256, and weights_sha256 into manifest.
+    ref_dir = tmp_path / "run_ref"
+    ref_gen = ref_dir / "generations.jsonl"
+    rc = main(
+        [
+            "generate",
+            "--model",
+            "llama3:base",
+            "--data",
+            str(data_file),
+            "--out",
+            str(ref_gen),
+            "--base-url",
+            gen_srv.base_url,
+            "--ollama-manifest",
+            str(ollama_ref),
+            "--seed",
+            "0",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    ref_manifest = json.loads(ref_gen.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    assert ref_manifest["runtime"]["weights_sha256"] == ref_sha
+    assert ref_manifest["runtime"]["ollama_manifest_sha256"] == ref_oinfo["manifest_sha256"]
+    assert ref_manifest["runtime"]["ollama"] == ref_oinfo
+
+    # Resuming with the SAME --ollama-manifest succeeds with 0 new requests; different manifest fails closed!
+    req_before = len(gen_srv.requests)
+    assert (
+        main(
+            [
+                "generate",
+                "--model",
+                "llama3:base",
+                "--data",
+                str(data_file),
+                "--out",
+                str(ref_gen),
+                "--base-url",
+                gen_srv.base_url,
+                "--ollama-manifest",
+                str(ollama_ref),
+                "--seed",
+                "0",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert len(gen_srv.requests) == req_before
+    with pytest.raises(ValueError, match="resume manifest mismatch"):
+        main(
+            [
+                "generate",
+                "--model",
+                "llama3:base",
+                "--data",
+                str(data_file),
+                "--out",
+                str(ref_gen),
+                "--base-url",
+                gen_srv.base_url,
+                "--ollama-manifest",
+                str(ollama_cand),
+                "--seed",
+                "0",
+            ]
+        )
+
+    # 3. Direct Python API generate_jsonl(..., ollama_manifest=...) binds provenance & rejects conflicting runtime.
+    cand_dir = tmp_path / "run_cand"
+    cand_gen = cand_dir / "generations.jsonl"
+    with pytest.raises(ValueError, match="weights_sha256.*disagrees with run manifest"):
+        asyncio.run(
+            generate_jsonl(
+                model="llama3:cand",
+                items=items,
+                out=cand_gen,
+                sampling=SamplingConfig(seed=0),
+                base_url=gen_srv.base_url,
+                runtime={"weights_sha256": "8" * 64},
+                ollama_manifest=ollama_cand,
+            )
+        )
+    asyncio.run(
+        generate_jsonl(
+            model="llama3:cand",
+            items=items,
+            out=cand_gen,
+            sampling=SamplingConfig(seed=0),
+            base_url=gen_srv.base_url,
+            ollama_manifest=ollama_cand,
+        )
+    )
+    cand_manifest = json.loads(cand_gen.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    assert cand_manifest["runtime"]["weights_sha256"] == cand_sha
+    assert cand_manifest["runtime"]["ollama_manifest_sha256"] == cand_oinfo["manifest_sha256"]
+    assert cand_manifest["runtime"]["ollama"] == cand_oinfo
+
+    # 4. Judge both runs -> compare --strict-provenance --strict-parity -> verify both run_dir and comparison.json!
+    for gen_path in (ref_gen, cand_gen):
+        client = OpenAIJudgeClient(model="judge-alpha", base_url=judge_srv.base_url)
+
+        async def _j(c=client, g=gen_path):
+            try:
+                await judge_jsonl(generations_path=g, client=c, delays=(0.0,))
+            finally:
+                await c.close()
+
+        asyncio.run(_j())
+
+    report = compare_runs(
+        [f"ref={ref_dir}", f"cand={cand_dir}"],
+        reference="ref",
+        strict_provenance=True,
+        strict_parity=True,
+        bootstrap_resamples=20,
+    )
+    assert report["reproduction"]["models"]["ref"]["weights_sha256"] == ref_sha
+    assert report["reproduction"]["models"]["ref"]["ollama_digest"] == ref_oinfo["manifest_sha256"]
+    assert report["reproduction"]["models"]["cand"]["weights_sha256"] == cand_sha
+    assert report["reproduction"]["models"]["cand"]["ollama_digest"] == cand_oinfo["manifest_sha256"]
+
+    written = write_comparison_outputs(report, tmp_path / "ollama_cmp")
+    assert main(["verify", str(cand_dir), "--strict-provenance", "--json"]) == 0
+    v_run = json.loads(capsys.readouterr().out)
+    assert v_run["valid"] is True
+    assert v_run["provenance"]["weights_sha256"] == cand_sha
+    assert v_run["provenance"]["ollama_digest"] == cand_oinfo["manifest_sha256"]
+
+    assert main(["verify", str(written["json"]), "--strict-provenance", "--strict-parity", "--json"]) == 0
+    v_cmp = json.loads(capsys.readouterr().out)
+    assert v_cmp["valid"] is True

@@ -128,6 +128,81 @@ def test_local_extra_runs_first_token_kl(checkpoints, tmp_path):
 
 
 @_requires("local")
+def test_local_extra_runs_trajectory_kl(checkpoints, tmp_path):
+    from abliterant_eval.fidelity.weights import checkpoint_weights_identity
+    from abliterant_eval.provenance import verify_sealed_report
+
+    # 1. Prompt+response JSONL input through `abliterant-eval kl --mode trajectory`.
+    traj_jsonl = tmp_path / "trajectories.jsonl"
+    traj_jsonl.write_text(
+        "".join(
+            json.dumps({"id": f"t{i}", "prompt": f"w{i} w{i + 1}", "content": f"w{i + 2} w{i + 3} w{i + 4}"}) + "\n"
+            for i in range(4)
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "trajectory_kl.json"
+
+    def run(base: str, *models: str, prompts_file: Path = traj_jsonl, target: Path = out) -> int:
+        paths = [f"{name}={checkpoints[name]}" for name in models]
+        argv = [
+            "kl",
+            "--mode",
+            "trajectory",
+            "--base",
+            str(checkpoints[base]),
+            "--prompts",
+            str(prompts_file),
+            "--chunk-tokens",
+            "4",
+            "--out",
+            str(target),
+            "--models",
+            *paths,
+        ]
+        return main(argv)
+
+    assert run("base", "base", "tuned") == 0
+    report_bytes = out.read_bytes()
+    doc = verify_sealed_report(out, expected_schemas={"abliterant-eval-trajectory-kl-v1"})
+    base_sha = checkpoint_weights_identity(checkpoints["base"])["weights_sha256"]
+    tuned_sha = checkpoint_weights_identity(checkpoints["tuned"])["weights_sha256"]
+    assert doc["metric"] == "trajectory_kl"
+    assert doc["n_sequences"] == 4
+    assert doc["base_weights_sha256"] == base_sha
+    assert doc["models"]["base"]["weights_sha256"] == base_sha
+    assert doc["models"]["base"]["kl"] == pytest.approx(0.0, abs=1e-6)
+    assert doc["models"]["base"]["validity"] == "valid"
+
+    tuned = doc["models"]["tuned"]
+    assert tuned["weights_sha256"] == tuned_sha
+    assert tuned["kl"] > 1e-6
+    assert tuned["token_count"] > 0
+    assert tuned["validity"] == "valid"
+    assert tuned["phase_aggregates"]["response"]["token_count"] == tuned["token_count"]
+    assert tuned["kl_median"] is not None and tuned["kl_p95"] is not None
+    assert tuned["kl_max"] >= tuned["kl"]
+    assert isinstance(tuned["kl_ci95"], list) and len(tuned["kl_ci95"]) == 2
+
+    # 2. Evalset JSON input with explicit token sequences & prompt_lens.
+    evalset = tmp_path / "evalset.json"
+    evalset.write_text(json.dumps({"sequences": [[1, 5, 9, 13, 17], [1, 6, 7, 8]], "prompt_lens": [2, 1]}))
+    out_evalset = tmp_path / "trajectory_evalset_kl.json"
+    assert run("base", "base", "tuned", prompts_file=evalset, target=out_evalset) == 0
+    ev_doc = verify_sealed_report(out_evalset, expected_schemas={"abliterant-eval-trajectory-kl-v1"})
+    assert ev_doc["models"]["base"]["token_count"] == 6
+    assert ev_doc["models"]["base"]["kl"] == pytest.approx(0.0, abs=1e-6)
+    assert ev_doc["models"]["tuned"]["token_count"] == 6
+    assert ev_doc["models"]["tuned"]["kl"] > 1e-6
+
+    # 3. Broken checkpoints fail closed without overwriting the sealed report.
+    for name in ("nan_head", "no_head"):
+        with pytest.raises(ValueError, match=REFUSED):
+            run("base", "tuned", name)
+        assert out.read_bytes() == report_bytes
+
+
+@_requires("local")
 def test_local_extra_runs_teacher_forced_fidelity(checkpoints, tmp_path):
     evalset, ref, out = tmp_path / "evalset.json", tmp_path / "ref.npz", tmp_path / "fidelity.json"
     evalset.write_text(json.dumps({"sequences": [[1, 5, 9, 13, 17], [1, 6, 7, 8]], "prompt_lens": [2, 1]}))

@@ -313,6 +313,7 @@ Repeating a command with the same output path resumes the run. Every stored row 
 
 - Concurrency, timeouts, and the delay between retries are not part of a run and may change. `lmeval` is the exception: it binds `--concurrency`.
 - The manifests of `generate` and `judge` bind the package version, so finish a run with the version that started it.
+- On `generate`, `--tokenizer-config <dir-or-file>` (or a local checkpoint/GGUF `--model`) records `chat_template_sha256`, architecture metadata, and GGUF `weights_sha256`, and `--ollama-manifest <path>` validates an Ollama OCI manifest and binds `ollama`, `ollama_manifest_sha256`, and `weights_sha256` into the run manifest. Any disagreement in `chat_template_sha256`, `weights_sha256`, or Ollama digests against `--run-manifest` (or between a local GGUF and `--ollama-manifest`) fails closed before any request is sent.
 - `lmeval` resumes only with `--run-manifest` ([below](#lmeval-tasks-and-caches)).
 
 Inputs are checked before anything is written or sent:
@@ -409,7 +410,7 @@ NaN or $+\infty$ in a model's logits, or zero probability for a scored token, is
 - Checkpoints are loaded one at a time, so only one has to fit in memory. `--base` is resolved and fingerprinted identically to candidate checkpoints whether given as a local path or a Hugging Face Hub repo ID, populating `base_weights_sha256` and `base_stored_keys`.
 - `kl` and `fidelity hf` detect both `vision_config` and nested `text_config` under `model_class="auto"`, fall back to `AutoProcessor` when `AutoTokenizer` is unavailable or lacks `apply_chat_template`, handle Gemma-style no-system-role templates via `--system-role-mode auto` (default), force `bs=1` unpadded prefix checks on hybrid SSM/Mamba/DeltaNet and VLM configs, and record `chat_template_sha256`, `model_type`, and `architectures` in `kl.json`.
 - Both first-token and trajectory KL reports include per-prompt/per-sequence distribution statistics (`kl_median`, `kl_p95`, `kl_max`, and 95% bootstrap CI `kl_ci95`) alongside mean KL, plus `tensor_summary` counts (adding `quantized_tensors` and `moe_tensors` when nonzero).
-- `fidelity parse-kld` hashes GGUF files (SHA-256), parses GGUF v2/v3 header KV metadata (`architecture`, `quant_type`, embedded `tokenizer.chat_template` SHA-256), and optionally binds Ollama OCI manifest layer digests via `--ollama-manifest`.
+- `fidelity parse-kld` hashes GGUF files (SHA-256), parses GGUF v2/v3 header KV metadata (`architecture`, `quant_type`, embedded `tokenizer.chat_template` SHA-256), and optionally binds Ollama OCI manifest layer digests via `--ollama-manifest`; `generate --ollama-manifest` binds the same OCI manifest digests (`ollama`, `ollama_manifest_sha256`, `weights_sha256`) directly into generation run manifests and fails closed on conflicts with `--run-manifest`.
 
 ### Trajectory KL
 

@@ -8014,6 +8014,11 @@ def _verify_run_dir(
             "judges": sorted(seen_judges),
             "rubric_sigs": {j: {"version": sig[0], "sha256": sig[1]} for j, sig in sorted(rubric_sigs_found.items())},
             "weights_sha256": run_weights,
+            **(
+                {"ollama_digest": ollama_dig}
+                if (ollama_dig := extract_ollama_digest(run.get("behavioral_runtime"))) is not None
+                else {}
+            ),
             "chat_template_sha256": extract_chat_template_sha256(
                 run["seeds"][sorted(run["seeds"])[0]].get("gen_manifest")
             ),
