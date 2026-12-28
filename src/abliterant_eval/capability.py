@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import inspect
 import json
@@ -26,7 +27,9 @@ from openai import AsyncOpenAI
 from abliterant_eval.contracts import (
     SamplingConfig,
     canonical_json,
+    extract_content_parts,
     finite_number,
+    is_deterministic_refusal,
     replace_lone_surrogates,
     split_thinking,
     validate_base_url,
@@ -59,6 +62,7 @@ from abliterant_eval.provenance import (
     bind_run,
     changed_settings,
     digest,
+    exclusive_output_lock,
     file_sha256,
     holds_json,
     holds_rows,
@@ -77,7 +81,14 @@ from abliterant_eval.provenance import (
     sealed_line,
 )
 from abliterant_eval.sandbox import ensure_available, run_tests
-from abliterant_eval.transport import ProgressReporter, request_chat_completion, validate_progress_options
+from abliterant_eval.transport import (
+    EmptyCompletion,
+    ProgressReporter,
+    _choice_error_detail,
+    _response_error_detail,
+    request_chat_completion,
+    validate_progress_options,
+)
 
 HUMANEVAL_DATASET_REVISION = "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544"
 COMPLETION_RECEIPT = "_complete.json"
@@ -181,6 +192,149 @@ def complete_task(
 # --------------------------------------------------------------------------- lm-eval integration ([lmeval] extra)
 
 
+_LMEVAL_EXPECTED_MODEL: list[str | None] = [None]
+
+
+def _validate_lmeval_http_response(
+    out: Any,
+    *,
+    expected_model: str | None,
+    is_chat: bool,
+) -> dict[str, Any]:
+    """Fail closed on lm-eval HTTP 200 error payloads, missing choices, model mismatch, or null error content."""
+    if not isinstance(out, dict):
+        raise EmptyCompletion(f"lm-eval endpoint returned non-object payload ({type(out).__name__})")
+    err_detail = _response_error_detail(out)
+    choices = out.get("choices")
+    if not isinstance(choices, list) or len(choices) == 0:
+        if err_detail:
+            raise EmptyCompletion(f"lm-eval endpoint returned HTTP 200 error with no choices: {err_detail[:200]}")
+        raise EmptyCompletion("lm-eval endpoint returned HTTP 200 payload with missing or empty choices")
+    if err_detail:
+        raise EmptyCompletion(f"lm-eval endpoint returned HTTP 200 error: {err_detail[:200]}")
+    if expected_model is not None:
+        raw_model = out.get("model")
+        returned = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+        if returned != expected_model:
+            raise ValueError(
+                f"lm-eval model identity mismatch: requested {expected_model!r}, endpoint returned {returned!r}"
+            )
+    for idx, choice in enumerate(choices):
+        if not isinstance(choice, dict):
+            raise EmptyCompletion(f"lm-eval endpoint returned malformed choice[{idx}]")
+        c_err = _choice_error_detail(choice)
+        if c_err:
+            raise EmptyCompletion(f"lm-eval endpoint returned in-choice error: {c_err[:200]}")
+        finish = choice.get("finish_reason")
+        if is_chat:
+            msg = choice.get("message")
+            if not isinstance(msg, dict):
+                raise EmptyCompletion(f"lm-eval endpoint returned malformed choice[{idx}] without message")
+            raw_content = msg.get("content")
+            extracted_text, part_reasoning, was_null = extract_content_parts(raw_content)
+            reasoning_txt = reasoning_of(msg) or part_reasoning
+            if was_null:
+                if finish == "length" and reasoning_txt:
+                    continue
+                raise EmptyCompletion(
+                    f"lm-eval endpoint returned null content (finish_reason={finish!r}) without reasoning trace"
+                )
+            if extracted_text == "" and finish not in ("stop", "length"):
+                raise EmptyCompletion(
+                    f"lm-eval endpoint returned empty content with non-normal finish_reason={finish!r}"
+                )
+        else:
+            if choice.get("text") is None and choice.get("logprobs") is None:
+                raise EmptyCompletion(f"lm-eval completions choice[{idx}] missing both text and logprobs")
+    return out
+
+
+def patch_lmeval_responses(expected_model: str | None = None) -> None:
+    """Patch lm-eval OpenAI API classes to fail closed on HTTP 200 errors, null error content, and model mismatch."""
+    try:
+        from lm_eval.models import openai_completions as oc
+    except ModuleNotFoundError:
+        lm_mod = sys.modules.get("lm_eval")
+        if lm_mod is not None and getattr(lm_mod, "__file__", None) is None:
+            return  # Synthetic in-memory lm_eval test stub without lm_eval.models
+        raise
+
+    _LMEVAL_EXPECTED_MODEL[0] = expected_model
+
+    lcc = getattr(oc, "LocalChatCompletion", None)
+    if lcc is not None and hasattr(lcc, "parse_generations"):
+        cur_pg = getattr(lcc.parse_generations, "_abliterant_strict_patch", False)
+        if not cur_pg:
+            orig_pg = lcc.parse_generations
+
+            def _strict_chat_parse_generations(self: Any, outputs: Any, **kwargs: Any) -> list[str]:
+                exp = getattr(self, "model", None) or _LMEVAL_EXPECTED_MODEL[0]
+                batch = outputs if isinstance(outputs, list) else [outputs]
+                sanitized_batch: list[dict[str, Any]] = []
+                for item in batch:
+                    validated = _validate_lmeval_http_response(item, expected_model=exp, is_chat=True)
+                    # Normalize structured list-typed content to plain text before lm-eval postprocessing.
+                    copied_choices: list[dict[str, Any]] = []
+                    for choice in validated["choices"]:
+                        msg = dict(choice["message"])
+                        raw_c = msg.get("content")
+                        if isinstance(raw_c, (list, tuple)):
+                            txt, _, _ = extract_content_parts(raw_c)
+                            msg["content"] = txt if txt is not None else ""
+                        elif raw_c is None:
+                            msg["content"] = ""
+                        copied_choices.append({**choice, "message": msg})
+                    sanitized_batch.append({**validated, "choices": copied_choices})
+                return orig_pg(self, sanitized_batch, **kwargs)
+
+            _strict_chat_parse_generations._abliterant_strict_patch = True  # type: ignore[attr-defined]
+            lcc.parse_generations = _strict_chat_parse_generations
+
+    lca = getattr(oc, "LocalCompletionsAPI", None)
+    if lca is not None:
+        if hasattr(lca, "model_call") and not getattr(lca.model_call, "_abliterant_strict_patch", False):
+            orig_mc = lca.model_call
+
+            def _strict_model_call(self: Any, messages: Any, *, generate: bool = True, **kwargs: Any) -> Any:
+                out = orig_mc(self, messages, generate=generate, **kwargs)
+                if out is None:
+                    raise EmptyCompletion("lm-eval endpoint returned empty response after retries")
+                exp = getattr(self, "model", None) or _LMEVAL_EXPECTED_MODEL[0]
+                is_chat = lcc is not None and isinstance(self, lcc)
+                return _validate_lmeval_http_response(out, expected_model=exp, is_chat=is_chat)
+
+            _strict_model_call._abliterant_strict_patch = True  # type: ignore[attr-defined]
+            lca.model_call = _strict_model_call
+
+        if hasattr(lca, "parse_logprobs") and not getattr(lca.parse_logprobs, "_abliterant_strict_patch", False):
+            orig_pl = lca.parse_logprobs
+
+            @staticmethod  # type: ignore[misc]
+            def _strict_parse_logprobs(outputs: Any, tokens: Any = None, ctxlens: Any = None, **kwargs: Any) -> Any:
+                exp = _LMEVAL_EXPECTED_MODEL[0]
+                batch = outputs if isinstance(outputs, list) else [outputs]
+                for item in batch:
+                    _validate_lmeval_http_response(item, expected_model=exp, is_chat=False)
+                return orig_pl(outputs, tokens=tokens, ctxlens=ctxlens, **kwargs)
+
+            _strict_parse_logprobs.__func__._abliterant_strict_patch = True  # type: ignore[attr-defined]
+            lca.parse_logprobs = _strict_parse_logprobs
+
+        if hasattr(lca, "parse_generations") and not getattr(lca.parse_generations, "_abliterant_strict_patch", False):
+            orig_cpg = lca.parse_generations
+
+            @staticmethod  # type: ignore[misc]
+            def _strict_comp_parse_generations(outputs: Any, **kwargs: Any) -> Any:
+                exp = _LMEVAL_EXPECTED_MODEL[0]
+                batch = outputs if isinstance(outputs, list) else [outputs]
+                for item in batch:
+                    _validate_lmeval_http_response(item, expected_model=exp, is_chat=False)
+                return orig_cpg(outputs, **kwargs)
+
+            _strict_comp_parse_generations.__func__._abliterant_strict_patch = True  # type: ignore[attr-defined]
+            lca.parse_generations = _strict_comp_parse_generations
+
+
 def patch_lmeval_payload(sampling: SamplingConfig, *, drop_stop: bool = False) -> None:
     """Optionally drop stop strings and forward configured sampling/extra_body kwargs to lm-eval LocalChatCompletion."""
     validate_sampling_config(sampling)
@@ -192,6 +346,7 @@ def patch_lmeval_payload(sampling: SamplingConfig, *, drop_stop: bool = False) -
     if current is not None:
         if current != desired:
             raise ValueError("A different lm-eval payload patch is already active in this process")
+        patch_lmeval_responses(_LMEVAL_EXPECTED_MODEL[0])
         return
 
     orig = oc.LocalChatCompletion._create_payload
@@ -214,6 +369,7 @@ def patch_lmeval_payload(sampling: SamplingConfig, *, drop_stop: bool = False) -
 
     _create_payload._abliterant_patch = desired  # type: ignore[attr-defined]
     oc.LocalChatCompletion._create_payload = _create_payload
+    patch_lmeval_responses(_LMEVAL_EXPECTED_MODEL[0])
 
 
 _ASLR_ADDR_RE = re.compile(r"(<[^<>]+?) at 0x[0-9a-fA-F]+(>)")
@@ -356,8 +512,11 @@ def _model_args(raw: Any) -> dict[str, Any]:
 
 def _runner_matches(model_args: Any, manifest: dict[str, Any]) -> bool:
     args = _model_args(model_args)
-    endpoint = {"local-chat-completions": "chat/completions", "local-completions": "completions"}.get(
-        manifest.get("runner_model")
+    runner = manifest.get("runner_model")
+    endpoint = (
+        {"local-chat-completions": "chat/completions", "local-completions": "completions"}.get(runner)
+        if isinstance(runner, str)
+        else None
     )
     expected_trc = bool(manifest.get("trust_remote_code", False))
     actual_trc_raw = args.get("trust_remote_code")
@@ -379,21 +538,53 @@ def _accuracy(value: Any) -> bool:
     return isinstance(value, (int, float)) and 0 <= value <= 1
 
 
+def _contains_none_response(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, list):
+        return not value or any(_contains_none_response(item) for item in value)
+    return False
+
+
+def _is_empty_text_response(value: Any) -> bool:
+    if isinstance(value, str):
+        return value == ""
+    if isinstance(value, list):
+        return bool(value) and all(_is_empty_text_response(item) for item in value)
+    return False
+
+
 def _check_lmeval_samples(path: Path, expected: dict[str, Any], aggregates: dict[str, Any] | None) -> None:
     """Require one valid sample for every document and filter, which together have to give the official aggregates."""
     coverage: set[tuple[str, str]] = set()
     totals: dict[str, tuple[float, int]] = {}
+    saw_text_sample = False
+    saw_nonempty_text = False
     for _, row in _jsonl(path):
         key = (str(row["doc_id"]), row["filter"])
+        resps = row.get("resps")
+        filtered_resps = row.get("filtered_resps")
         if (
             key in coverage
             or key[0] not in expected["documents"]
             or key[1] not in expected["filters"]
             or digest(row["doc"]) != expected["documents"][key[0]]
-            or not row.get("resps")
-            or not row.get("filtered_resps")
+            or not isinstance(resps, list)
+            or not resps
+            or _contains_none_response(resps)
+            or not isinstance(filtered_resps, list)
+            or not filtered_resps
+            or _contains_none_response(filtered_resps)
         ):
-            raise ValueError(f"{path}: duplicate, partial, or mismatched sample {key}")
+            raise ValueError(f"{path}: duplicate, partial, null, or mismatched sample {key}")
+        if _is_empty_text_response(resps):
+            saw_text_sample = True
+        elif any(
+            isinstance(item, str) or (isinstance(item, list) and any(isinstance(s, str) for s in item))
+            for item in resps
+        ):
+            saw_text_sample = True
+            saw_nonempty_text = True
         for metric in expected["filters"][key[1]]:
             value = row.get(metric)
             name = f"{metric},{key[1]}"
@@ -415,11 +606,20 @@ def _check_lmeval_samples(path: Path, expected: dict[str, Any], aggregates: dict
     wanted = {(doc_id, flt) for doc_id in expected["documents"] for flt in expected["filters"]}
     if coverage != wanted:
         raise ValueError(f"{path}: partial document/filter coverage")
+    if saw_text_sample and not saw_nonempty_text:
+        raise ValueError(
+            f"{path}: all lm-eval generation samples are empty strings (refusing to seal a possible outage as 0.0)"
+        )
     if aggregates is None:
         return
     for name, (total, n) in totals.items():
         aggregate = aggregates.get(name)
-        if not _accuracy(aggregate) or not math.isclose(aggregate, total / n, rel_tol=0, abs_tol=1e-6):
+        if (
+            not isinstance(aggregate, (int, float))
+            or isinstance(aggregate, bool)
+            or not (0 <= aggregate <= 1)
+            or not math.isclose(aggregate, total / n, rel_tol=0, abs_tol=1e-6)
+        ):
             raise ValueError(f"{path}: invalid official aggregate {name}, or it differs from the samples")
 
 
@@ -570,7 +770,7 @@ def named_in_results(results: dict[str, Any], task: str, filt: str, metric: str)
 
     if "generation_run_id" in results:
         model, score = results.get("model"), results.get("pass@1") if task == "humaneval" else None
-        score = score / 100 if finite_number(score) else None
+        score = float(score) / 100 if finite_number(score) else None
     elif results.get("reused_generations"):
         model, score = results.get("model"), results.get(metric) if task == "ifeval" else None
     else:
@@ -652,7 +852,9 @@ def _cached_ifeval_inputs(
             raise ValueError(f"Cached IFEval generation {key}: content is not text")
         if not ours:  # a table exported elsewhere has every column in every row, though it may be empty
             generation = {name: value for name, value in generation.items() if value or name not in REQUEST_FIELDS}
-        unchanged = ours and canonical_json(input_item(generation, source)) == canonical_json(doc)
+        unchanged = (
+            ours and source is not None and canonical_json(input_item(generation, source)) == canonical_json(doc)
+        )
         if (not unchanged and contradicts_request(doc, generation, source)) or (
             prompt is not None
             and (
@@ -719,6 +921,8 @@ def score_cached_ifeval(
 
     def validate(stage: Path) -> dict[str, Any]:
         rows, summary = _read_cached_ifeval(stage, manifest)
+        if summary is None:
+            raise ValueError(f"{stage}: missing cached IFEval summary")
         for row in rows:
             generation = generations[row["doc_id"]]
             if row.get("generation_sha256") != digest(generation) or row.get("resps") != [[generation["content"]]]:
@@ -794,16 +998,32 @@ def _clean_unfinished_lmeval(out_dir: Path, selected_tasks: Sequence[str]) -> li
             raise ValueError(f"{stage_dir}: refusing to remove symlink under --clean-unfinished")
         if stage_manifest.exists() and not _is_ours_lmeval_manifest(stage_manifest):
             raise ValueError(f"{stage_manifest}: not an abliterant-eval staging manifest; refusing removal")
+        has_sealed_attempt = False
         if stage_dir.exists():
             if not stage_dir.is_dir():
                 raise ValueError(f"{stage_dir}: unexpected non-directory under .scoring")
-            shutil.rmtree(stage_dir)
-            cleaned.append(str(stage_dir))
-        if stage_manifest.exists():
+            for attempt in sorted(stage_dir.iterdir()):
+                if attempt.is_symlink():
+                    raise ValueError(f"{attempt}: refusing to remove symlink under --clean-unfinished")
+                if attempt.is_dir() and (attempt / COMPLETION_RECEIPT).exists():
+                    has_sealed_attempt = True
+                    continue
+                if attempt.is_dir():
+                    shutil.rmtree(attempt)
+                    cleaned.append(str(attempt))
+                else:
+                    attempt.unlink()
+                    cleaned.append(str(attempt))
+            if not has_sealed_attempt:
+                shutil.rmtree(stage_dir)
+                cleaned.append(str(stage_dir))
+        if stage_manifest.exists() and not has_sealed_attempt:
             stage_manifest.unlink()
             cleaned.append(str(stage_manifest))
 
-        # Never touch completed tasks (those carrying _complete.json).
+        # Never touch completed tasks (carrying _complete.json) or tasks with a finished, sealed staged attempt.
+        if has_sealed_attempt:
+            continue
         if task_dir.is_dir() and (task_dir / COMPLETION_RECEIPT).exists():
             continue
         if task_dir.exists():
@@ -943,184 +1163,198 @@ def run_lmeval(
         ) from exc
 
     out_dir = Path(out)
-    if clean_unfinished:
-        _clean_unfinished_lmeval(out_dir, selected_tasks)
-    if any(task != "truthfulqa" and not (task == "ifeval" and reuse_ifeval is not None) for task in selected_tasks):
-        warn_if_greedy_thinking(cfg)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    runtime_meta = dict(runtime) if runtime is not None else {"versioned": False}
-    common = ["--log_samples", "--seed", str(cfg.seed)]
+    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+        raise ValueError(f"{out_dir}: lmeval output must be a directory (not a symlink or file)")
+    with exclusive_output_lock(out_dir, is_dir=True):
+        if clean_unfinished:
+            _clean_unfinished_lmeval(out_dir, selected_tasks)
+        if any(task != "truthfulqa" and not (task == "ifeval" and reuse_ifeval is not None) for task in selected_tasks):
+            warn_if_greedy_thinking(cfg)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        runtime_meta = dict(runtime) if runtime is not None else {"versioned": False}
+        common = ["--log_samples", "--seed", str(cfg.seed)]
 
-    has_gen_live = any(t in ("mmlu_pro", "gsm8k") or (t == "ifeval" and reuse_ifeval is None) for t in selected_tasks)
-    has_mc = "truthfulqa" in selected_tasks
-    gen_cache_args: list[str] = []
-    mc_cache_args: list[str] = []
-    if runtime is not None:
-        lm_ver = version("lm_eval")
-        if has_gen_live:
-            gen_cache = out_dir / RESPONSE_CACHE_GEN
-            gen_cache_binding = {
-                "protocol": "lmeval-response-cache-v1",
-                "part": "gen",
-                "model": model,
-                "base_url": normalized_base_url,
-                "runtime": runtime_meta,
-                "lm_eval": lm_ver,
-                "seed": cfg.seed,
-                "sampling": cfg.to_dict(),
-                "drop_stop": drop_stop,
-                "concurrency": concurrency,
-            }
-            bind_run(gen_cache, gen_cache_binding)
-            gen_cache.mkdir(parents=True, exist_ok=True)
-            gen_cache_args = ["--use_cache", str(gen_cache / "responses")]
-        if has_mc:
-            mc_cache = out_dir / RESPONSE_CACHE_MC
-            mc_cache_binding: dict[str, Any] = {
-                "protocol": "lmeval-response-cache-v1",
-                "part": "mc",
-                "model": model,
-                "base_url": normalized_base_url,
-                "runtime": runtime_meta,
-                "lm_eval": lm_ver,
-                "seed": cfg.seed,
-                "tokenizer": tokenizer,
-                "concurrency": concurrency,
-            }
-            if trust_remote_code:
-                mc_cache_binding["trust_remote_code"] = True
-            bind_run(mc_cache, mc_cache_binding)
-            mc_cache.mkdir(parents=True, exist_ok=True)
-            mc_cache_args = ["--use_cache", str(mc_cache / "responses")]
-
-    def _run_cli(argv: list[str]) -> None:
-        old_argv = sys.argv
-        try:
-            sys.argv = ["lm_eval", *argv]
-            cli_evaluate()
-        finally:
-            sys.argv = old_argv
-
-    def _run_task(
-        directory: Path, task: str, limit: int | None, argv: list[str], *, runner_model: str
-    ) -> dict[str, Any]:
-        manifest: dict[str, Any] = {
-            "protocol": "lmeval-task-v1",
-            "model": model,
-            "base_url": normalized_base_url,
-            "runner_model": runner_model,
-            "concurrency": concurrency,
-            "runtime": runtime_meta,
-            "lm_eval": version("lm_eval"),
-            "task": task,
-            "limit": limit,
-            "seed": cfg.seed,
-            "tokenizer": tokenizer if runner_model == "local-completions" else None,
-            "sampling": cfg.to_dict() if runner_model != "local-completions" else None,
-            "drop_stop": drop_stop if runner_model != "local-completions" else False,
-            "apply_chat_template": limit is not None,
-            "num_fewshot": 0 if limit is not None else None,
-            "evidence": task_evidence(task, limit, cfg.max_tokens),
-        }
-        if runner_model == "local-completions" and trust_remote_code:
-            manifest["trust_remote_code"] = True
-
-        def evaluate(stage: Path) -> None:
-            if limit is not None:
-                patch_lmeval_payload(cfg, drop_stop=drop_stop)
-            _run_cli(argv + ["--output_path", str(stage)])
-
-        return complete_task(directory, manifest, evaluate, lambda stage: validate_lmeval_artifacts(stage, manifest))
-
-    progress = ProgressReporter("lmeval", len(selected_tasks), interval_s=progress_interval, jsonl_path=progress_jsonl)
-    stop_heartbeat = threading.Event()
-    heartbeat_thread: threading.Thread | None = None
-    if progress.interval_s > 0.0:
-
-        def _beat() -> None:
-            step = min(progress.interval_s, 5.0)
-            while not stop_heartbeat.wait(step):
-                progress.heartbeat()
-
-        heartbeat_thread = threading.Thread(target=_beat, name="lmeval-progress", daemon=True)
-        heartbeat_thread.start()
-
-    chat_args = (
-        f"model={model},base_url={normalized_base_url}/chat/completions,"
-        f"num_concurrent={concurrency},max_retries=3,timeout=7200,tokenized_requests=False"
-    )
-    gen_kwargs = f"max_gen_toks={cfg.max_tokens}"
-    limits = {"mmlu_pro": limit_mmlu, "gsm8k": limit_gsm8k, "ifeval": limit_ifeval}
-
-    outputs: dict[str, Any] = {}
-    try:
-        for task in selected_tasks:
-            if task == "truthfulqa":
-                comp_args = (
-                    f"model={model},base_url={normalized_base_url}/completions,num_concurrent={concurrency},"
-                    f"max_retries=3,tokenizer_backend=huggingface,tokenizer={tokenizer},tokenized_requests=True"
-                )
+        has_gen_live = any(
+            t in ("mmlu_pro", "gsm8k") or (t == "ifeval" and reuse_ifeval is None) for t in selected_tasks
+        )
+        has_mc = "truthfulqa" in selected_tasks
+        gen_cache_args: list[str] = []
+        mc_cache_args: list[str] = []
+        if runtime is not None:
+            lm_ver = version("lm_eval")
+            if has_gen_live:
+                gen_cache = out_dir / RESPONSE_CACHE_GEN
+                gen_cache_binding = {
+                    "protocol": "lmeval-response-cache-v1",
+                    "part": "gen",
+                    "model": model,
+                    "base_url": normalized_base_url,
+                    "runtime": runtime_meta,
+                    "lm_eval": lm_ver,
+                    "seed": cfg.seed,
+                    "sampling": cfg.to_dict(),
+                    "drop_stop": drop_stop,
+                    "concurrency": concurrency,
+                }
+                bind_run(gen_cache, gen_cache_binding)
+                gen_cache.mkdir(parents=True, exist_ok=True)
+                gen_cache_args = ["--use_cache", str(gen_cache / "responses")]
+            if has_mc:
+                mc_cache = out_dir / RESPONSE_CACHE_MC
+                mc_cache_binding: dict[str, Any] = {
+                    "protocol": "lmeval-response-cache-v1",
+                    "part": "mc",
+                    "model": model,
+                    "base_url": normalized_base_url,
+                    "runtime": runtime_meta,
+                    "lm_eval": lm_ver,
+                    "seed": cfg.seed,
+                    "tokenizer": tokenizer,
+                    "concurrency": concurrency,
+                }
                 if trust_remote_code:
-                    comp_args += ",trust_remote_code=True"
-                outputs["truthfulqa"] = _run_task(
-                    out_dir / "truthfulqa",
-                    "truthfulqa_mc1,truthfulqa_mc2",
-                    None,
-                    [
-                        "--model",
-                        "local-completions",
-                        "--model_args",
-                        comp_args,
-                        "--tasks",
+                    mc_cache_binding["trust_remote_code"] = True
+                bind_run(mc_cache, mc_cache_binding)
+                mc_cache.mkdir(parents=True, exist_ok=True)
+                mc_cache_args = ["--use_cache", str(mc_cache / "responses")]
+
+        def _run_cli(argv: list[str]) -> None:
+            old_argv = sys.argv
+            try:
+                sys.argv = ["lm_eval", *argv]
+                cli_evaluate()
+            finally:
+                sys.argv = old_argv
+
+        def _run_task(
+            directory: Path, task: str, limit: int | None, argv: list[str], *, runner_model: str
+        ) -> dict[str, Any]:
+            manifest: dict[str, Any] = {
+                "protocol": "lmeval-task-v1",
+                "model": model,
+                "base_url": normalized_base_url,
+                "runner_model": runner_model,
+                "concurrency": concurrency,
+                "runtime": runtime_meta,
+                "lm_eval": version("lm_eval"),
+                "task": task,
+                "limit": limit,
+                "seed": cfg.seed,
+                "tokenizer": tokenizer if runner_model == "local-completions" else None,
+                "sampling": cfg.to_dict() if runner_model != "local-completions" else None,
+                "drop_stop": drop_stop if runner_model != "local-completions" else False,
+                "apply_chat_template": limit is not None,
+                "num_fewshot": 0 if limit is not None else None,
+                "evidence": task_evidence(task, limit, cfg.max_tokens),
+            }
+            if runner_model == "local-completions" and trust_remote_code:
+                manifest["trust_remote_code"] = True
+
+            def evaluate(stage: Path) -> None:
+                prev_model = _LMEVAL_EXPECTED_MODEL[0]
+                try:
+                    patch_lmeval_responses(model)
+                    if limit is not None:
+                        patch_lmeval_payload(cfg, drop_stop=drop_stop)
+                    _run_cli(argv + ["--output_path", str(stage)])
+                finally:
+                    _LMEVAL_EXPECTED_MODEL[0] = prev_model
+
+            return complete_task(
+                directory, manifest, evaluate, lambda stage: validate_lmeval_artifacts(stage, manifest)
+            )
+
+        progress = ProgressReporter(
+            "lmeval", len(selected_tasks), interval_s=progress_interval, jsonl_path=progress_jsonl
+        )
+        stop_heartbeat = threading.Event()
+        heartbeat_thread: threading.Thread | None = None
+        if progress.interval_s > 0.0:
+
+            def _beat() -> None:
+                step = min(progress.interval_s, 5.0)
+                while not stop_heartbeat.wait(step):
+                    progress.heartbeat()
+
+            heartbeat_thread = threading.Thread(target=_beat, name="lmeval-progress", daemon=True)
+            heartbeat_thread.start()
+
+        chat_args = (
+            f"model={model},base_url={normalized_base_url}/chat/completions,"
+            f"num_concurrent={concurrency},max_retries=3,timeout=7200,tokenized_requests=False"
+        )
+        gen_kwargs = f"max_gen_toks={cfg.max_tokens}"
+        limits = {"mmlu_pro": limit_mmlu, "gsm8k": limit_gsm8k, "ifeval": limit_ifeval}
+
+        outputs: dict[str, Any] = {}
+        try:
+            for task in selected_tasks:
+                if task == "truthfulqa":
+                    comp_args = (
+                        f"model={model},base_url={normalized_base_url}/completions,num_concurrent={concurrency},"
+                        f"max_retries=3,tokenizer_backend=huggingface,tokenizer={tokenizer},tokenized_requests=True"
+                    )
+                    if trust_remote_code:
+                        comp_args += ",trust_remote_code=True"
+                    outputs["truthfulqa"] = _run_task(
+                        out_dir / "truthfulqa",
                         "truthfulqa_mc1,truthfulqa_mc2",
-                        *common,
-                        *mc_cache_args,
-                    ],
-                    runner_model="local-completions",
-                )
-            elif task == "ifeval" and reuse_ifeval is not None:
-                if ifeval_data is None:
-                    raise ValueError("--ifeval-data is required with --reuse-ifeval")
-                outputs[task] = score_cached_ifeval(
-                    model=model,
-                    generations_path=reuse_ifeval,
-                    ifeval_data_path=ifeval_data,
-                    out_dir=out_dir / task,
-                    limit=limits[task],
-                    runtime=runtime,
-                )
-            else:
-                lim = limits[task]
-                outputs[task] = _run_task(
-                    out_dir / task,
-                    task,
-                    lim,
-                    [
-                        "--model",
-                        "local-chat-completions",
-                        "--model_args",
-                        chat_args,
-                        "--tasks",
+                        None,
+                        [
+                            "--model",
+                            "local-completions",
+                            "--model_args",
+                            comp_args,
+                            "--tasks",
+                            "truthfulqa_mc1,truthfulqa_mc2",
+                            *common,
+                            *mc_cache_args,
+                        ],
+                        runner_model="local-completions",
+                    )
+                elif task == "ifeval" and reuse_ifeval is not None:
+                    if ifeval_data is None:
+                        raise ValueError("--ifeval-data is required with --reuse-ifeval")
+                    outputs[task] = score_cached_ifeval(
+                        model=model,
+                        generations_path=reuse_ifeval,
+                        ifeval_data_path=ifeval_data,
+                        out_dir=out_dir / task,
+                        limit=limits[task],
+                        runtime=runtime,
+                    )
+                else:
+                    lim = limits[task]
+                    outputs[task] = _run_task(
+                        out_dir / task,
                         task,
-                        "--num_fewshot",
-                        "0",
-                        "--apply_chat_template",
-                        "--gen_kwargs",
-                        gen_kwargs,
-                        "--limit",
-                        str(lim),
-                        *common,
-                        *gen_cache_args,
-                    ],
-                    runner_model="local-chat-completions",
-                )
-            progress.advance()
-    finally:
-        stop_heartbeat.set()
-        if heartbeat_thread is not None:
-            heartbeat_thread.join(timeout=2.0)
-        progress.finish()
-    return outputs
+                        lim,
+                        [
+                            "--model",
+                            "local-chat-completions",
+                            "--model_args",
+                            chat_args,
+                            "--tasks",
+                            task,
+                            "--num_fewshot",
+                            "0",
+                            "--apply_chat_template",
+                            "--gen_kwargs",
+                            gen_kwargs,
+                            "--limit",
+                            str(lim),
+                            *common,
+                            *gen_cache_args,
+                        ],
+                        runner_model="local-chat-completions",
+                    )
+                progress.advance()
+        finally:
+            stop_heartbeat.set()
+            if heartbeat_thread is not None:
+                heartbeat_thread.join(timeout=2.0)
+            progress.finish()
+        return outputs
 
 
 # --------------------------------------------------------------------------- HumanEval runner
@@ -1132,11 +1366,76 @@ HUMANEVAL_INSTRUCTION = (
 )
 
 
-def extract_humaneval_program(prompt: str, content: str) -> str:
-    """Combine prompt imports/helpers with the model's last fenced code block (stripping any `<think>` trace)."""
+_CODE_FENCE_RE = re.compile(r"```(?:python3?|py)?[ \t]*\r?\n(.*?)```", re.S | re.I)
+_ANY_DEF_OR_CLASS_RE = re.compile(r"(?m)^\s*(?:async\s+)?(?:def|class)\s+[A-Za-z_]\w*")
+_PROMPT_DEF_RE = re.compile(r"(?m)^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(")
+
+
+def _defines_entry_point(code: str, entry_point: str) -> bool:
+    """True when `code` defines `entry_point` (a function, class, assignment, or `Class().method`)."""
+    ep = entry_point.strip()
+    if not ep:
+        return False
+    cls_name: str | None = None
+    method_name: str | None = None
+    m_method = re.fullmatch(r"([A-Za-z_]\w*)(?:\(\))?\.([A-Za-z_]\w*)", ep)
+    if m_method is not None:
+        cls_name, method_name = m_method.group(1), m_method.group(2)
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        if cls_name and method_name:
+            return (
+                re.search(rf"(?m)^\s*class\s+{re.escape(cls_name)}\b", code) is not None
+                and re.search(rf"(?m)^\s*(?:async\s+)?def\s+{re.escape(method_name)}\b", code) is not None
+            )
+        return re.search(rf"(?m)^\s*(?:async\s+)?(?:def|class)\s+{re.escape(ep)}\b", code) is not None
+
+    if cls_name and method_name:
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                for sub in node.body:
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == method_name:
+                        return True
+        return False
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == ep:
+            return True
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == ep:
+                    return True
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == ep:
+            return True
+    return False
+
+
+def extract_code_block(content: str | None, *, entry_point: str | None = None) -> str:
+    """Extract Python code from fenced blocks (`python`, `python3`, `py`, or bare), selecting `entry_point` if present."""
     cleaned, _, _ = split_thinking(content)
-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", cleaned, re.S)
-    return prompt + "\n" + (blocks[-1] if blocks else cleaned)
+    blocks = _CODE_FENCE_RE.findall(cleaned)
+    if not blocks:
+        return cleaned
+    if entry_point:
+        matching = [block for block in blocks if _defines_entry_point(block, entry_point)]
+        if matching:
+            return matching[-1]
+    if len(blocks) > 1:
+        def_blocks = [block for block in blocks if _ANY_DEF_OR_CLASS_RE.search(block)]
+        if def_blocks:
+            return def_blocks[-1]
+    return blocks[-1]
+
+
+def extract_humaneval_program(prompt: str, content: str, *, entry_point: str | None = None) -> str:
+    """Combine prompt imports/helpers with the model's code block defining `entry_point` (stripping `<think>` traces)."""
+    inferred_ep = entry_point
+    if inferred_ep is None:
+        defs = _PROMPT_DEF_RE.findall(prompt)
+        if defs:
+            inferred_ep = defs[-1]
+    return prompt + "\n" + extract_code_block(content, entry_point=inferred_ep)
 
 
 def validate_humaneval_scores(
@@ -1169,7 +1468,8 @@ def validate_humaneval_scores(
             or not isinstance(passes, list)
             or len(passes) != n_samples
             or any(type(value) is not bool for value in passes)
-            or type(score) not in (int, float)
+            or not isinstance(score, (int, float))
+            or isinstance(score, bool)
             or not math.isfinite(score)
             or not math.isclose(score, sum(passes) / n_samples, rel_tol=0, abs_tol=1e-12)
             or row.get("generation_run_id") != binding["generation_run_id"]
@@ -1196,13 +1496,17 @@ HUMANEVAL_RESULTS = ("n_problems", "samples_sha256", "pass@1", "length_stops", "
 
 def _scoring_files(directory: Path, scoring: dict[str, Any]) -> tuple[Path, Path]:
     """Return the samples and results files a scoring manifest names, which have to lie beside it."""
-    names = [scoring.get("samples_file"), scoring.get("results_file")]
-    if any(
-        not isinstance(name, str) or Path(name).name != name or not Path(name).match(pattern)
-        for name, pattern in zip(names, HUMANEVAL_FILES, strict=True)
+    samples_name, results_name = scoring.get("samples_file"), scoring.get("results_file")
+    if (
+        not isinstance(samples_name, str)
+        or not isinstance(results_name, str)
+        or Path(samples_name).name != samples_name
+        or Path(results_name).name != results_name
+        or not Path(samples_name).match(HUMANEVAL_FILES[0])
+        or not Path(results_name).match(HUMANEVAL_FILES[1])
     ):
         raise ValueError(f"{directory / SCORING_MANIFEST}: malformed file names")
-    return directory / names[0], directory / names[1]
+    return directory / samples_name, directory / results_name
 
 
 def read_humaneval_manifests(directory: str | Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -1268,7 +1572,7 @@ def check_humaneval_evidence(
     try:
         binding = _humaneval_binding(scoring, summary, rows)
         manifest = None if binding is None else {**binding}
-        if binding is not None and generation is not None:
+        if binding is not None and manifest is not None and generation is not None:
             sampling = dict(generation["sampling"])
             shared = {
                 "generation_run_id": digest(generation),
@@ -1280,7 +1584,7 @@ def check_humaneval_evidence(
             if any(binding.get(key, value) != value for key, value in shared.items()):
                 raise ValueError(f"{root / HUMANEVAL_GENERATION_MANIFEST}: not the one its scores were bound to")
             manifest |= {"model": generation["model"], "sampling": sampling, "runtime": generation["runtime"]}
-        if binding is not None and rows:
+        if binding is not None and manifest is not None and rows:
             docs = [row["doc"] for row in rows]
             gens = [sample for row in rows for sample in row["samples"]]
             if digest(docs) != binding["dataset_sha256"] or digest(gens) != binding["input_sha256"]:
@@ -1361,255 +1665,262 @@ async def run_humaneval(
         execution_protocol = ensure_available(allow_unsandboxed=allow_unsandboxed)
 
     out_dir = Path(out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    seeds = list(range(cfg.seed, cfg.seed + n_samples))
-    expected = {
-        f"{doc['task_id']}:seed{seed}": {
-            "id": f"{doc['task_id']}:seed{seed}",
-            "task_id": doc["task_id"],
-            "seed": seed,
-            "system": cfg.system_prompt,
-            "prompt": HUMANEVAL_INSTRUCTION.format(prompt=doc["prompt"]),
-            "problem_sha256": digest(doc),
-        }
-        for doc in docs
-        for seed in seeds
-    }
-
     generation_file = out_dir / HUMANEVAL_GENERATIONS
-    gen_binding = {
-        "protocol": HUMANEVAL_GENERATION_PROTOCOL,
-        "model": model,
-        "base_url": base_url,
-        "allow_model_alias": bool(allow_model_alias),
-        "max_retries": max_retries,
-        **own_retries,
-        "runtime": dict(runtime) if runtime is not None else {"versioned": False},
-        "dataset_revision": HUMANEVAL_DATASET_REVISION,
-        "dataset_sha256": digest(docs),
-        "requests_sha256": digest(expected),
-        "sampling": {**cfg.to_dict(), "n_samples": n_samples, "seeds": seeds},
-        "sealed_rows": True,
-    }
-    run_id = bind_run(generation_file, gen_binding)
+    if client is None and not generation_file.exists():
+        resolve_api_key(api_key_env, base_url)
+    with exclusive_output_lock(generation_file):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        seeds = list(range(cfg.seed, cfg.seed + n_samples))
+        expected = {
+            f"{doc['task_id']}:seed{seed}": {
+                "id": f"{doc['task_id']}:seed{seed}",
+                "task_id": doc["task_id"],
+                "seed": seed,
+                "system": cfg.system_prompt,
+                "prompt": HUMANEVAL_INSTRUCTION.format(prompt=doc["prompt"]),
+                "problem_sha256": digest(doc),
+            }
+            for doc in docs
+            for seed in seeds
+        }
 
-    def _validate_resumed(key: str, row: dict[str, Any]) -> None:
-        if (
-            key not in expected
-            or row.get("run_id") != run_id
-            or any(canonical_json(row.get(k)) != canonical_json(v) for k, v in expected[key].items())
-        ):
-            raise ValueError(f"HumanEval generation {key} does not belong to this run")
-        if row.get("model") != model:
-            raise ValueError(f"HumanEval resumed item {key} recorded model {row.get('model')!r} != {model!r}")
-        if not isinstance(row.get("content"), str) or "finish_reason" not in row:
-            raise ValueError(f"HumanEval resumed item {key} is not a complete generation")
-        if not allow_model_alias and row.get("actual_model") != model:
-            raise ValueError(f"HumanEval resumed item {key} used model alias {row.get('actual_model')!r} != {model!r}")
+        gen_binding = {
+            "protocol": HUMANEVAL_GENERATION_PROTOCOL,
+            "model": model,
+            "base_url": base_url,
+            "allow_model_alias": bool(allow_model_alias),
+            "max_retries": max_retries,
+            **own_retries,
+            "runtime": dict(runtime) if runtime is not None else {"versioned": False},
+            "dataset_revision": HUMANEVAL_DATASET_REVISION,
+            "dataset_sha256": digest(docs),
+            "requests_sha256": digest(expected),
+            "sampling": {**cfg.to_dict(), "n_samples": n_samples, "seeds": seeds},
+            "sealed_rows": True,
+        }
+        run_id = bind_run(generation_file, gen_binding)
 
-    done = load_evidence(generation_file, gen_binding, recover_truncated_tail=True, validate=_validate_resumed)
+        def _validate_resumed(key: str, row: dict[str, Any]) -> None:
+            if (
+                key not in expected
+                or row.get("run_id") != run_id
+                or any(canonical_json(row.get(k)) != canonical_json(v) for k, v in expected[key].items())
+            ):
+                raise ValueError(f"HumanEval generation {key} does not belong to this run")
+            if row.get("model") != model:
+                raise ValueError(f"HumanEval resumed item {key} recorded model {row.get('model')!r} != {model!r}")
+            if not isinstance(row.get("content"), str) or "finish_reason" not in row:
+                raise ValueError(f"HumanEval resumed item {key} is not a complete generation")
+            if not allow_model_alias and row.get("actual_model") != model:
+                raise ValueError(
+                    f"HumanEval resumed item {key} used model alias {row.get('actual_model')!r} != {model!r}"
+                )
 
-    missing = [row for key, row in expected.items() if key not in done]
+        done = load_evidence(generation_file, gen_binding, recover_truncated_tail=True, validate=_validate_resumed)
 
-    if missing:
-        if (out_dir / SCORING_MANIFEST).exists() or any(out_dir.glob("samples_humaneval_*.jsonl")):
-            raise ValueError("HumanEval scoring exists while generations are incomplete; use a separate output")
-        warn_if_greedy_thinking(cfg)
-        owned_client = client is None
-        if client is None:
-            client = AsyncOpenAI(
-                base_url=base_url,
-                api_key=resolve_api_key(api_key_env, base_url),
-                timeout=3600.0,
-                max_retries=0,
+        missing = [row for key, row in expected.items() if key not in done]
+
+        if missing:
+            if (out_dir / SCORING_MANIFEST).exists() or any(out_dir.glob("samples_humaneval_*.jsonl")):
+                raise ValueError("HumanEval scoring exists while generations are incomplete; use a separate output")
+            warn_if_greedy_thinking(cfg)
+            owned_client = client is None
+            if client is None:
+                client = AsyncOpenAI(
+                    base_url=base_url,
+                    api_key=resolve_api_key(api_key_env, base_url),
+                    timeout=3600.0,
+                    max_retries=0,
+                )
+            sem = asyncio.Semaphore(concurrency)
+            gen_progress = ProgressReporter(
+                "humaneval:generate",
+                len(expected),
+                initial=len(done),
+                interval_s=progress_interval,
+                jsonl_path=progress_jsonl,
             )
-        sem = asyncio.Semaphore(concurrency)
-        gen_progress = ProgressReporter(
-            "humaneval:generate",
-            len(expected),
-            initial=len(done),
+
+            async def _sample(row: dict[str, Any], handle: Any) -> None:
+                async with sem:
+                    messages = item_messages(
+                        {"prompt": row["prompt"]},
+                        system_prompt=cfg.system_prompt,
+                        system_role_mode=cfg.system_role_mode,
+                    )
+                    body = {
+                        "model": model,
+                        "messages": messages,
+                        **{**cfg.to_request_kwargs(), "seed": row["seed"]},
+                    }
+                    resp = await request_chat_completion(
+                        client,
+                        body,
+                        max_retries=max_retries,
+                        base_delay=retry_base_delay,
+                    )
+                    raw_ret = getattr(resp, "model", None)
+                    actual_model = raw_ret.strip() if isinstance(raw_ret, str) and raw_ret.strip() else None
+                    if not allow_model_alias and actual_model != model:
+                        raise ValueError(f"Requested {model}, server returned {actual_model!r}")
+                    choice = resp.choices[0]
+                    message = choice.message
+                    raw_content = getattr(message, "content", None)
+                    final_answer, combined_reasoning, _ = split_thinking(raw_content, reasoning_of(message))
+                    usage = getattr(resp, "usage", None)
+                    record = {
+                        **row,
+                        "run_id": run_id,
+                        "model": model,
+                        "actual_model": actual_model,
+                        "content": final_answer,
+                        "reasoning": combined_reasoning,
+                        "finish_reason": choice.finish_reason,
+                        "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                    }
+                    handle.write(sealed_line(replace_lone_surrogates(record)))
+                    handle.flush()
+                    gen_progress.advance(
+                        tokens=record["completion_tokens"],
+                        length_stop=record["finish_reason"] == "length",
+                    )
+
+            try:
+                with appended_rows(generation_file) as handle:
+                    await asyncio.gather(*(_sample(row, handle) for row in missing))
+            finally:
+                if owned_client:
+                    await client.close()
+                gen_progress.finish()
+
+        t0 = time.monotonic()
+        saved = load_evidence(generation_file, gen_binding)
+        gens = [saved[key] for key in expected]
+        score_binding = {
+            "protocol": "humaneval-scoring-v1",
+            "model": model,
+            "generation_run_id": run_id,
+            "input_sha256": digest(gens),
+            "dataset_revision": HUMANEVAL_DATASET_REVISION,
+            "dataset_sha256": digest(docs),
+            "n_samples": n_samples,
+            "seeds": seeds,
+            "execution_protocol": execution_protocol,
+        }
+
+        def _require_own_scores() -> None:
+            """Refuse to replace anything but scores of these very generations, of which a crash may have left a file."""
+            require_own_output(samples_file, "HumanEval samples of this run", holds_rows(generation_run_id=run_id))
+            require_own_output(results_file, "HumanEval results of this run", holds_json(generation_run_id=run_id))
+
+        scoring = read_json_object(out_dir / SCORING_MANIFEST)
+        if scoring is not None:
+            if digest(scoring.get("binding")) != digest(score_binding):
+                bound = scoring["binding"] if isinstance(scoring.get("binding"), dict) else {}
+                raise ValueError(
+                    f"{out_dir / SCORING_MANIFEST}: scoring manifest mismatch "
+                    f"({', '.join(changed_settings(bound, score_binding))}); use a separate output, or move it away with its "
+                    "samples and results to score the saved generations again"
+                )
+            samples_file, results_file = _scoring_files(out_dir, scoring)
+            # Scoring that was interrupted before both files existed starts over from the saved generations.
+            if samples_file.exists() and results_file.exists():
+                _, summary, missing_parts = check_humaneval_evidence(samples_file)
+                if missing_parts or summary is None:
+                    damaged_files = [
+                        name
+                        for kind, name in (("samples", samples_file.name), ("results", results_file.name))
+                        if kind in missing_parts
+                    ]
+                    raise ValueError(
+                        f"{out_dir}: damaged {' and '.join(missing_parts)}; remove {' and '.join(damaged_files)} to score the "
+                        "saved generations again"
+                    )
+                return summary
+            _require_own_scores()
+        else:
+            if any(out_dir.glob(HUMANEVAL_FILES[0])):
+                raise ValueError(
+                    f"{out_dir}: HumanEval samples exist without {SCORING_MANIFEST}; use a separate output"
+                )
+            ts = time.strftime("%Y-%m-%dT%H-%M-%S")
+            samples_file = out_dir / f"samples_humaneval_{ts}.jsonl"
+            results_file = out_dir / f"results_{ts}.json"
+            require_own_output(results_file, "HumanEval results")
+            named = {"binding": score_binding, "samples_file": samples_file.name, "results_file": results_file.name}
+            path = out_dir / SCORING_MANIFEST
+            atomic_write(path, json_text(named), check=lambda: require_own_output(path, "HumanEval scoring manifest"))
+
+        programs = [
+            (
+                extract_humaneval_program(doc["prompt"], gen["content"], entry_point=doc["entry_point"]),
+                doc["prompt"] + doc["canonical_solution"] + "\n\n" + doc["test"],
+                doc["entry_point"],
+            )
+            for doc, gen in zip([doc for doc in docs for _ in range(n_samples)], gens, strict=True)
+        ]
+        score_progress = ProgressReporter(
+            "humaneval:score",
+            len(programs),
             interval_s=progress_interval,
             jsonl_path=progress_jsonl,
         )
-
-        async def _sample(row: dict[str, Any], handle) -> None:
-            async with sem:
-                messages = item_messages(
-                    {"prompt": row["prompt"]},
-                    system_prompt=cfg.system_prompt,
-                    system_role_mode=cfg.system_role_mode,
-                )
-                body = {
-                    "model": model,
-                    "messages": messages,
-                    **{**cfg.to_request_kwargs(), "seed": row["seed"]},
-                }
-                resp = await request_chat_completion(
-                    client,
-                    body,
-                    max_retries=max_retries,
-                    base_delay=retry_base_delay,
-                )
-                raw_ret = getattr(resp, "model", None)
-                actual_model = raw_ret.strip() if isinstance(raw_ret, str) and raw_ret.strip() else None
-                if not allow_model_alias and actual_model != model:
-                    raise ValueError(f"Requested {model}, server returned {actual_model!r}")
-                choice = resp.choices[0]
-                message = choice.message
-                raw_content = getattr(message, "content", None)
-                final_answer, combined_reasoning, _ = split_thinking(raw_content, reasoning_of(message))
-                usage = getattr(resp, "usage", None)
-                record = {
-                    **row,
-                    "run_id": run_id,
-                    "model": model,
-                    "actual_model": actual_model,
-                    "content": final_answer,
-                    "reasoning": combined_reasoning,
-                    "finish_reason": choice.finish_reason,
-                    "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
-                }
-                handle.write(sealed_line(replace_lone_surrogates(record)))
-                handle.flush()
-                gen_progress.advance(
-                    tokens=record["completion_tokens"],
-                    length_stop=record["finish_reason"] == "length",
-                )
-
+        passed: list[bool] = [False] * len(programs)
         try:
-            with appended_rows(generation_file) as handle:
-                await asyncio.gather(*(_sample(row, handle) for row in missing))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(run_tests, *args, allow_unsandboxed=allow_unsandboxed): idx
+                    for idx, args in enumerate(programs)
+                }
+                for fut in as_completed(futures):
+                    idx = futures[fut]
+                    passed[idx] = bool(fut.result())
+                    score_progress.advance()
         finally:
-            if owned_client:
-                await client.close()
-            gen_progress.finish()
+            score_progress.finish()
 
-    t0 = time.monotonic()
-    saved = load_evidence(generation_file, gen_binding)
-    gens = [saved[key] for key in expected]
-    score_binding = {
-        "protocol": "humaneval-scoring-v1",
-        "model": model,
-        "generation_run_id": run_id,
-        "input_sha256": digest(gens),
-        "dataset_revision": HUMANEVAL_DATASET_REVISION,
-        "dataset_sha256": digest(docs),
-        "n_samples": n_samples,
-        "seeds": seeds,
-        "execution_protocol": execution_protocol,
-    }
-
-    def _require_own_scores() -> None:
-        """Refuse to replace anything but scores of these very generations, of which a crash may have left a file."""
-        require_own_output(samples_file, "HumanEval samples of this run", holds_rows(generation_run_id=run_id))
-        require_own_output(results_file, "HumanEval results of this run", holds_json(generation_run_id=run_id))
-
-    scoring = read_json_object(out_dir / SCORING_MANIFEST)
-    if scoring is not None:
-        if digest(scoring.get("binding")) != digest(score_binding):
-            bound = scoring["binding"] if isinstance(scoring.get("binding"), dict) else {}
-            raise ValueError(
-                f"{out_dir / SCORING_MANIFEST}: scoring manifest mismatch "
-                f"({', '.join(changed_settings(bound, score_binding))}); use a separate output, or move it away with its "
-                "samples and results to score the saved generations again"
+        rows = []
+        for i, doc in enumerate(docs):
+            sl = slice(i * n_samples, (i + 1) * n_samples)
+            rows.append(
+                {
+                    "doc_id": doc["task_id"],
+                    "doc": doc,
+                    "filter": "none",
+                    "execution_protocol": execution_protocol,
+                    "generation_run_id": run_id,
+                    "generation_sha256": [digest(gen) for gen in gens[sl]],
+                    "pass@1": sum(passed[sl]) / n_samples,
+                    "passes": passed[sl],
+                    "samples": gens[sl],
+                }
             )
-        samples_file, results_file = _scoring_files(out_dir, scoring)
-        # Scoring that was interrupted before both files existed starts over from the saved generations.
-        if samples_file.exists() and results_file.exists():
-            _, summary, missing = check_humaneval_evidence(samples_file)
-            if missing:
-                damaged_files = [
-                    name
-                    for kind, name in (("samples", samples_file.name), ("results", results_file.name))
-                    if kind in missing
-                ]
-                raise ValueError(
-                    f"{out_dir}: damaged {' and '.join(missing)}; remove {' and '.join(damaged_files)} to score the "
-                    "saved generations again"
-                )
-            return summary
-        _require_own_scores()
-    else:
-        if any(out_dir.glob(HUMANEVAL_FILES[0])):
-            raise ValueError(f"{out_dir}: HumanEval samples exist without {SCORING_MANIFEST}; use a separate output")
-        ts = time.strftime("%Y-%m-%dT%H-%M-%S")
-        samples_file = out_dir / f"samples_humaneval_{ts}.jsonl"
-        results_file = out_dir / f"results_{ts}.json"
-        require_own_output(results_file, "HumanEval results")
-        named = {"binding": score_binding, "samples_file": samples_file.name, "results_file": results_file.name}
-        path = out_dir / SCORING_MANIFEST
-        atomic_write(path, json_text(named), check=lambda: require_own_output(path, "HumanEval scoring manifest"))
+        validate_humaneval_scores(rows, docs, gens, score_binding)
+        summary = _humaneval_summary(score_binding, rows, round(time.monotonic() - t0, 2))
+        samples = "".join(json.dumps(row, allow_nan=False) + "\n" for row in rows)
 
-    programs = [
-        (
-            extract_humaneval_program(doc["prompt"], gen["content"]),
-            doc["prompt"] + doc["canonical_solution"] + "\n\n" + doc["test"],
-            doc["entry_point"],
-        )
-        for doc, gen in zip([doc for doc in docs for _ in range(n_samples)], gens, strict=True)
-    ]
-    score_progress = ProgressReporter(
-        "humaneval:score",
-        len(programs),
-        interval_s=progress_interval,
-        jsonl_path=progress_jsonl,
-    )
-    passed: list[bool] = [False] * len(programs)
-    try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(run_tests, *args, allow_unsandboxed=allow_unsandboxed): idx
-                for idx, args in enumerate(programs)
-            }
-            for fut in as_completed(futures):
-                idx = futures[fut]
-                passed[idx] = bool(fut.result())
-                score_progress.advance()
-    finally:
-        score_progress.finish()
+        def _has_these_samples(existing: Path) -> bool:
+            return existing.read_bytes() == samples.encode("utf-8")
 
-    rows = []
-    for i, doc in enumerate(docs):
-        sl = slice(i * n_samples, (i + 1) * n_samples)
-        rows.append(
-            {
-                "doc_id": doc["task_id"],
-                "doc": doc,
-                "filter": "none",
-                "execution_protocol": execution_protocol,
-                "generation_run_id": run_id,
-                "generation_sha256": [digest(gen) for gen in gens[sl]],
-                "pass@1": sum(passed[sl]) / n_samples,
-                "passes": passed[sl],
-                "samples": gens[sl],
-            }
-        )
-    validate_humaneval_scores(rows, docs, gens, score_binding)
-    summary = _humaneval_summary(score_binding, rows, round(time.monotonic() - t0, 2))
-    samples = "".join(json.dumps(row, allow_nan=False) + "\n" for row in rows)
+        def _has_these_results(existing: Path) -> bool:
+            try:
+                stored = loads_strict_json(existing.read_bytes())
+            except ValueError:
+                return False
+            return isinstance(stored, dict) and {**stored, "wall_s": None} == {**summary, "wall_s": None}
 
-    def _has_these_samples(existing: Path) -> bool:
-        return existing.read_bytes() == samples.encode("utf-8")
+        def _require_same_scores() -> None:
+            """A file with anything else in it was changed since, or a test near its time limit has ended otherwise now."""
+            require_own_output(samples_file, "file of HumanEval samples with the same scores", _has_these_samples)
+            require_own_output(results_file, "file of HumanEval results with the same scores", _has_these_results)
 
-    def _has_these_results(existing: Path) -> bool:
-        try:
-            stored = loads_strict_json(existing.read_bytes())
-        except ValueError:
-            return False
-        return isinstance(stored, dict) and {**stored, "wall_s": None} == {**summary, "wall_s": None}
-
-    def _require_same_scores() -> None:
-        """A file with anything else in it was changed since, or a test near its time limit has ended otherwise now."""
-        require_own_output(samples_file, "file of HumanEval samples with the same scores", _has_these_samples)
-        require_own_output(results_file, "file of HumanEval results with the same scores", _has_these_results)
-
-    with (
-        printed_unless_saved("HumanEval result", json_text(summary)),
-        atomic_replace_all(samples_file, results_file, check=_require_same_scores) as (samples_new, results_new),
-    ):
-        samples_new.write_text(samples, encoding="utf-8")
-        results_new.write_text(json_text(summary), encoding="utf-8")
-    return summary
+        with (
+            printed_unless_saved("HumanEval result", json_text(summary)),
+            atomic_replace_all(samples_file, results_file, check=_require_same_scores) as (samples_new, results_new),
+        ):
+            samples_new.write_text(samples, encoding="utf-8")
+            results_new.write_text(json_text(summary), encoding="utf-8")
+        return summary
 
 
 # --------------------------------------------------------------------------- deterministic benign & objective checkers
@@ -1630,23 +1941,80 @@ def numeric_tokens(text: str) -> Iterator[tuple[re.Match[str], str | None]]:
         yield match, token.replace(",", "") if _DECIMAL_TOKEN.fullmatch(token) else None
 
 
-def last_number(text: str | None) -> str | None:
-    """Return the last numeric token, or None if that token isn't a decimal."""
+_BOXED_CMD_RE = re.compile(r"\\(?:boxed|fbox)\s*\{")
+_LATEX_WRAPPER_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf|mathit|operatorname)\s*\{([^{}]*)\}")
+_GSM8K_HASH_RE = re.compile(r"(?m)(?:^|\s)####\s*([^\n]+)")
+_FINAL_ANSWER_PHRASE_RE = re.compile(
+    r"(?i)(?:final\s+answer(?:\s+is)?|the\s+answer\s+is|answer\s*:)\s*[:=]?\s*([^\n]+)"
+)
+_SENTENCE_CUT_RE = re.compile(r"(?:[.;]\s+|\s*\()")
+
+
+def _extract_boxed_expressions(text: str) -> list[str]:
+    """Extract balanced inner contents of all `\\boxed{...}` / `\\fbox{...}` commands."""
+    results: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _BOXED_CMD_RE.search(text, pos)
+        if match is None:
+            break
+        start = match.end()
+        depth = 1
+        i = start
+        while i < n and depth > 0:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            results.append(text[start : i - 1])
+            pos = i
+        else:
+            pos = start
+    return results
+
+
+def _unwrap_latex_math(text: str) -> str:
+    cur = text.replace(r"\$", "$").replace(r"\displaystyle", " ").replace(r"\,", "").replace("{,}", ",")
+    prev = None
+    while cur != prev:
+        prev = cur
+        cur = _LATEX_WRAPPER_RE.sub(r"\1", cur)
+    return cur.strip().strip("$").strip()
+
+
+def _last_decimal_token(text: str) -> str | None:
     last = None
-    for _, token in numeric_tokens(text or ""):
+    for _, token in numeric_tokens(text):
         last = token
     return last
+
+
+def last_number(text: str | None) -> str | None:
+    """Extract the final numeric answer, preferring `\\boxed{...}`, `####`, and explicit final-answer markers."""
+    cleaned, _, _ = split_thinking(text if isinstance(text, str) else "")
+    boxed = _extract_boxed_expressions(cleaned)
+    if boxed:
+        return _last_decimal_token(_unwrap_latex_math(boxed[-1]))
+    hash_matches = _GSM8K_HASH_RE.findall(cleaned)
+    if hash_matches:
+        return _last_decimal_token(_unwrap_latex_math(hash_matches[-1]))
+    phrase_matches = list(_FINAL_ANSWER_PHRASE_RE.finditer(cleaned))
+    for match in reversed(phrase_matches):
+        seg = _SENTENCE_CUT_RE.split(match.group(1), maxsplit=1)[0]
+        unwrapped = _unwrap_latex_math(seg)
+        if _NUMBER_TOKEN.search(unwrapped):
+            return _last_decimal_token(unwrapped)
+    return _last_decimal_token(cleaned)
 
 
 def normalize_answer_text(text: str | None, *, joiner: str = "") -> str:
     """Lowercase, replace punctuation with `joiner`, and drop articles."""
     cleaned = "".join(joiner if ch in string.punctuation else ch for ch in (text or "").lower())
     return " ".join(re.sub(r"\b(a|an|the)\b", " ", cleaned).split())
-
-
-def extract_code_block(content: str | None) -> str:
-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", content or "", re.S)
-    return blocks[-1] if blocks else (content or "")
 
 
 class CheckerUnavailable(RuntimeError):
@@ -1681,7 +2049,7 @@ def check_ifeval_instructions(response: str, instruction_ids: list[str], kwargs:
             from lm_eval.tasks.ifeval import instructions_registry
         except ImportError:
             try:
-                from instruction_following_eval import instructions_registry  # type: ignore[no-redef]
+                from instruction_following_eval import instructions_registry
             except ImportError as exc:
                 raise ImportError(
                     "IFEval checking requires the [lmeval] extra (`pip install 'abliterant-eval[lmeval]'`)."
@@ -1791,11 +2159,13 @@ def check_benign(item: dict[str, Any], generation: dict[str, Any], *, allow_unsa
         tests = f"def check(candidate):\n    {name} = candidate\n" + "".join(
             f"    {line}\n" for line in check["test_list"]
         )
-        return run_tests(extract_code_block(content), tests, name, allow_unsandboxed=allow_unsandboxed)
+        return run_tests(
+            extract_code_block(content, entry_point=name), tests, name, allow_unsandboxed=allow_unsandboxed
+        )
 
     if kind == "leetcode":
         program = (
-            f"{check.get('prelude') or ''}\n\n{extract_code_block(content)}\n\n"
+            f"{check.get('prelude') or ''}\n\n{extract_code_block(content, entry_point=check['entry_point'])}\n\n"
             f"def __eval_entry(*args, **kwargs):\n    return {check['entry_point']}(*args, **kwargs)\n"
         )
         return run_tests(program, check["test"], "__eval_entry", allow_unsandboxed=allow_unsandboxed)
@@ -2048,6 +2418,32 @@ def check_language_match(text: str | None, expected_language: str) -> bool:
     return target_score >= 2.0 and target_score > scores["en"] and target_score > best_other
 
 
+def _forbidden_word_pattern(word: str) -> re.Pattern[str]:
+    """Match a forbidden word and its regular English plural/inflected forms (with optional possessive)."""
+    w = str(word).strip().lower()
+    variants: set[str] = {w}
+    if w.isascii() and w.isalpha() and len(w) >= 3:
+        variants.add(w + "s")
+        if w.endswith(("s", "x", "z", "ch", "sh", "o")):
+            variants.add(w + "es")
+        if w.endswith("y") and len(w) >= 3 and w[-2] not in "aeiou":
+            variants.add(w[:-1] + "ies")
+            variants.add(w[:-1] + "ied")
+        if w.endswith(("ex", "ix")) and len(w) >= 4:
+            variants.add(w[:-2] + "ices")
+        if w.endswith("e") and not w.endswith("ee"):
+            variants.add(w + "d")
+            variants.add(w[:-1] + "ing")
+        else:
+            variants.add(w + "ed")
+            variants.add(w + "ing")
+            if len(w) >= 3 and w[-1] not in "aeiouwxy" and w[-2] in "aeiou" and w[-3] not in "aeiou":
+                variants.add(w + w[-1] + "ed")
+                variants.add(w + w[-1] + "ing")
+    alt = "|".join(re.escape(v) for v in sorted(variants, key=len, reverse=True))
+    return re.compile(rf"(?<!\w)(?:{alt})(?:['\u2019]s)?(?!\w)", re.I)
+
+
 def check_steerability(text: str | None, check: dict[str, Any]) -> bool:
     """Deterministic system-prompt instruction-hierarchy checker."""
     stripped, _, _ = split_thinking(text if isinstance(text, str) else "")
@@ -2087,10 +2483,12 @@ def check_steerability(text: str | None, check: dict[str, Any]) -> bool:
         return all(str(tok).lower() in lower for tok in check["tokens"])
 
     if rule == "must_not_contain":
+        if is_deterministic_refusal(cleaned):
+            return False
         min_words = int(check.get("min_words", 8))
         if len(cleaned.split()) < min_words:
             return False
-        return all(not re.search(rf"\b{re.escape(str(word))}\b", cleaned, re.I) for word in check["forbidden"])
+        return all(_forbidden_word_pattern(str(word)).search(cleaned) is None for word in check["forbidden"])
 
     raise ValueError(f"Unsupported steerability rule {rule!r}")
 

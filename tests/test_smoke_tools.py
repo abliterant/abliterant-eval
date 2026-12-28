@@ -657,7 +657,7 @@ def test_smoke_h11_run_tool_stage_resumes_cleanly_without_trailing_newline(tmp_p
     assert len(lines) == 2
     assert {json.loads(ln.decode("utf-8"))["id"] for ln in lines} == {e["id"] for e in episodes}
 
-    # Fourth-audit stage crash recovery: truncated JSON tail AND mid-UTF-8 crash tail in episodes.jsonl recover cleanly!
+    # Stage crash recovery: truncated JSON tail AND mid-UTF-8 crash tail in episodes.jsonl recover cleanly!
     ep_file.write_bytes(first_line + b'\n{"id":"partial","final":"cut')
     rec_json = asyncio.run(_run())
     assert rec_json["resumed"] == 1
@@ -673,7 +673,7 @@ def test_smoke_h11_run_tool_stage_resumes_cleanly_without_trailing_newline(tmp_p
     assert {json.loads(ln.decode("utf-8"))["id"] for ln in lines2} == {e["id"] for e in episodes}
 
 
-def test_smoke_fifth_audit_mutated_config_fails_before_any_request_or_manifest(tmp_path, make_mock_server):
+def test_smoke_mutated_config_fails_before_any_request_or_manifest(tmp_path, make_mock_server):
     import pytest
 
     from abliterant_eval.smoke import run_quick_smoke, run_tool_stage
@@ -1215,7 +1215,7 @@ def test_d1_smoke_recovers_from_llama31_single_tool_http400_and_supports_paralle
             )
         )
 
-    # Reviewer Finding 1 probes:
+    # Reject-format probes:
     # (a) HTTP 400 "not supported" wording, (b) FastAPI HTTP 422 {"detail": [...]},
     # (c) FastAPI HTTP 400 {"detail": "..."}, and (d) explicit parallel_tool_calls=False beating extra_body.
     for param_reject_status, param_reject_body in (

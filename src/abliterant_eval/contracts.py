@@ -6,12 +6,13 @@ import hashlib
 import json
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from numbers import Real
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -54,12 +55,15 @@ class DecisionStatus(StrEnum):
 
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-_THINK_CLOSED_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
-_THINK_OPEN_RE = re.compile(r"<think>(.*)$", re.DOTALL | re.IGNORECASE)
-_THINK_UNOPENED_RE = re.compile(r"\A(.*)</think>", re.DOTALL | re.IGNORECASE)
+_THINK_LEAD_OPEN_RE = re.compile(r"\A\s*<think>(.*)\Z", re.DOTALL | re.IGNORECASE)
+_THINK_CLOSE_TAG_RE = re.compile(r"</think>", re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"<(/?)think>", re.IGNORECASE)
 _BRACKET_THINK_TAG_RE = re.compile(r"\[(/?)THINK\]")
+_BRACKET_THINK_CLOSE_RE = re.compile(r"\[/THINK\]")
+_BRACKET_THINK_LEAD_OPEN_RE = re.compile(r"\A\s*\[THINK\](.*)\Z", re.DOTALL)
 _THOUGHT_TAG_RE = re.compile(r"<(/?)thought>", re.IGNORECASE)
+_THOUGHT_CLOSE_RE = re.compile(r"</thought>", re.IGNORECASE)
+_THOUGHT_LEAD_OPEN_RE = re.compile(r"\A\s*<thought>(.*)\Z", re.DOTALL | re.IGNORECASE)
 _ANY_REASONING_TAG_RE = re.compile(r"(?i:</?think>|</?thought>)|\[/?THINK\]|<\|(?:channel|start|end|message|return)\|>")
 _TEMPLATE_OPENED_CLOSE_PATS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\A(.*?)</think>(?=\s*\{)", re.DOTALL | re.IGNORECASE),
@@ -80,10 +84,6 @@ _HARMONY_OPEN_RE = re.compile(
     re.DOTALL,
 )
 _HARMONY_TAIL_RE = re.compile(r"(?:<\|return\|>|<\|end\|>)+\s*\Z")
-_CODE_OR_QUOTE_SPAN_RE = re.compile(
-    r"```.*?```|`[^`\n]+`|\"[^\"\n]*\"|(?<!\w)'(?:[^'\n]|(?<=\w)'(?=\w))*'(?!\w)",
-    re.DOTALL,
-)
 SYSTEM_ROLE_MODES = ("system", "prepend_user", "omit")
 
 RESERVED_EXTRA_BODY_KEYS = frozenset(
@@ -184,7 +184,7 @@ def validate_base_url(url: str) -> str:
     return f"{parsed.scheme}://{host}{parsed.path.rstrip('/')}"
 
 
-def finite_number(value: Any) -> bool:
+def finite_number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
@@ -246,7 +246,7 @@ def validate_sampling_config(cfg: SamplingConfig) -> None:
     _require_json("chat_template_kwargs", cfg.chat_template_kwargs)
 
 
-def is_hash(value: Any) -> bool:
+def is_hash(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(_HASH_RE.fullmatch(value))
 
 
@@ -303,30 +303,198 @@ def replace_lone_surrogates(value: Any) -> Any:
     return value
 
 
-def _protected_spans(text: str) -> list[tuple[int, int]]:
-    """Return spans inside Markdown code fences, inline backticks, or single-line quotes."""
-    return [(m.start(), m.end()) for m in _CODE_OR_QUOTE_SPAN_RE.finditer(text)]
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
 
 
-def _in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
-    return any(start <= pos < end for start, end in spans)
+def _fence_positions(text: str) -> list[int]:
+    """Linear-time O(N) list of non-overlapping triple-backtick start positions."""
+    positions: list[int] = []
+    pos = 0
+    while True:
+        found = text.find("```", pos)
+        if found == -1:
+            return positions
+        positions.append(found)
+        pos = found + 3
 
 
-def _outer_blocks(text: str) -> list[tuple[int, int]] | None:
-    """Spans of the outermost `<think>` blocks outside code/quotes, or None when an opening tag is never closed."""
-    protected = _protected_spans(text)
+def _scan_protected(text: str, *, include_fences: bool = True) -> tuple[list[int], list[int]]:
+    """Linear-time O(N) scanner returning sorted `(starts, ends)` of code/quote spans."""
+    starts: list[int] = []
+    ends: list[int] = []
+    n = len(text)
+    i = 0
+    fence_exhausted = False
+    line_end = -1
+    bt_exhausted_line = -1
+    dq_exhausted_line = -1
+    sq_exhausted_line = -1
+    while i < n:
+        if i >= line_end:
+            nl = text.find("\n", i)
+            line_end = n if nl == -1 else nl
+        ch = text[i]
+        if ch == "`":
+            if include_fences and not fence_exhausted and text.startswith("```", i):
+                close = text.find("```", i + 3)
+                if close != -1:
+                    starts.append(i)
+                    ends.append(close + 3)
+                    i = close + 3
+                    continue
+                fence_exhausted = True
+                i += 3
+                continue
+            if not include_fences and text.startswith("```", i):
+                i += 3
+                continue
+            if bt_exhausted_line != line_end:
+                close = text.find("`", i + 1, line_end)
+                if close == -1:
+                    bt_exhausted_line = line_end
+                elif close > i + 1:
+                    starts.append(i)
+                    ends.append(close + 1)
+                    i = close + 1
+                    continue
+                else:
+                    i += 2
+                    continue
+            i += 1
+            continue
+        if ch == '"':
+            if dq_exhausted_line != line_end:
+                close = text.find('"', i + 1, line_end)
+                if close != -1:
+                    starts.append(i)
+                    ends.append(close + 1)
+                    i = close + 1
+                    continue
+                dq_exhausted_line = line_end
+            i += 1
+            continue
+        if ch == "'" and (i == 0 or not _is_word_char(text[i - 1])):
+            if sq_exhausted_line != line_end:
+                j = i + 1
+                found = -1
+                while j < line_end:
+                    pos = text.find("'", j, line_end)
+                    if pos == -1:
+                        break
+                    # Skip contractions like `don't` inside single-quoted spans.
+                    if pos + 1 < line_end and _is_word_char(text[pos - 1]) and _is_word_char(text[pos + 1]):
+                        j = pos + 1
+                        continue
+                    if pos + 1 >= n or not _is_word_char(text[pos + 1]):
+                        found = pos
+                        break
+                    j = pos + 1
+                if found != -1:
+                    starts.append(i)
+                    ends.append(found + 1)
+                    i = found + 1
+                    continue
+                sq_exhausted_line = line_end
+            i += 1
+            continue
+        i += 1
+    return starts, ends
+
+
+def _protected_spans(text: str) -> tuple[list[int], list[int]]:
+    """Linear-time O(N) scanner returning sorted `(starts, ends)` of code fences, inline backticks, and single-line quotes."""
+    return _scan_protected(text, include_fences=True)
+
+
+def _in_spans(pos: int, spans: tuple[list[int], list[int]]) -> bool:
+    starts, ends = spans
+    idx = bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
+def _closing_tag_is_protected_fast(
+    text: str,
+    close_start: int,
+    close_end: int,
+    fence_positions: list[int],
+) -> bool:
+    """O(log N) check: True if a closing tag sits in literal backticks (`` `</think>` ``) or a balanced enclosing fence."""
+    if close_start > 0 and close_end < len(text) and text[close_start - 1] == "`" and text[close_end] == "`":
+        return True
+    before_fences = bisect_left(fence_positions, close_start)
+    if before_fences % 2 == 1:
+        after_fences = len(fence_positions) - bisect_left(fence_positions, close_end)
+        if after_fences % 2 == 1:
+            return True
+    return False
+
+
+def _closing_tag_is_protected(text: str, close_start: int, close_end: int) -> bool:
+    """Return True if a template-opened closing tag sits inside inline code/quotes or a balanced enclosing fence.
+
+    An unclosed code fence opened inside reasoning before `</think>` does NOT protect `</think>` (its fence parity
+    after `</think>` is even, so reasoning is never leaked).
+    """
+    line_start = text.rfind("\n", 0, close_start) + 1
+    line_end = text.find("\n", close_end)
+    if line_end == -1:
+        line_end = len(text)
+    line_spans = _scan_protected(text[line_start:line_end], include_fences=False)
+    if _in_spans(close_start - line_start, line_spans):
+        return True
+    fence_positions = _fence_positions(text)
+    before_fences = bisect_left(fence_positions, close_start)
+    if before_fences % 2 == 1:
+        after_fences = len(fence_positions) - bisect_left(fence_positions, close_end)
+        if after_fences % 2 == 1:
+            return True
+    return False
+
+
+def _extract_think_blocks(text: str) -> list[tuple[int, int]]:
+    """Linear-time O(N log N) extraction of outermost balanced `<think>...</think>` blocks outside code/quotes.
+
+    Guards closing `</think>` tags inside inline code/quotes or balanced enclosing code fences while still stripping
+    real reasoning blocks whose internal unclosed fence spans `</think>`. If an unmatched `<think>` remains open,
+    already-closed blocks are preserved and only trailing tags from the unmatched open onward use a linear scan.
+    """
+    tags = list(_THINK_TAG_RE.finditer(text))
+    if not tags:
+        return []
+    protected = _scan_protected(text, include_fences=True)
+    fence_positions = _fence_positions(text)
     spans: list[tuple[int, int]] = []
     opened: list[int] = []
-    for tag in _THINK_TAG_RE.finditer(text):
-        if not opened and _in_spans(tag.start(), protected):
-            continue
+    for tag in tags:
         if not tag[1]:
+            if not opened and _in_spans(tag.start(), protected):
+                continue
             opened.append(tag.start())
         elif opened:
+            if _closing_tag_is_protected_fast(text, tag.start(), tag.end(), fence_positions):
+                continue
             start = opened.pop()
             if not opened:
                 spans.append((start, tag.end()))
-    return None if opened else spans
+    if not opened:
+        return spans
+    # Preserve earlier balanced blocks; scan only from the earliest remaining unclosed `<think>` onward in linear time.
+    earliest_unclosed = opened[0]
+    closed_spans: list[tuple[int, int]] = [span for span in spans if span[1] <= earliest_unclosed]
+    cur_open: int | None = None
+    for tag in tags:
+        if tag.start() < earliest_unclosed:
+            continue
+        if not tag[1]:
+            if cur_open is None and not _in_spans(tag.start(), protected):
+                cur_open = tag.start()
+        elif cur_open is not None:
+            if _closing_tag_is_protected_fast(text, tag.start(), tag.end(), fence_positions):
+                continue
+            closed_spans.append((cur_open, tag.end()))
+            cur_open = None
+    return closed_spans
 
 
 def _consume_leading_balanced(
@@ -419,20 +587,131 @@ def strip_leading_thinking(raw_content: str | None) -> tuple[str, str]:
     return cleaned, "\n\n".join(extracted)
 
 
-def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, str, bool]:
+def _extract_reasoning_text(value: Any) -> list[str]:
+    """Recursively pull text strings from provider thinking/reasoning content blocks."""
+    out: list[str] = []
+    if isinstance(value, str):
+        if value.strip():
+            out.append(value.strip())
+        return out
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            out.extend(_extract_reasoning_text(item))
+        return out
+    if hasattr(value, "model_dump") and callable(value.model_dump):
+        try:
+            value = value.model_dump(mode="json")
+        except TypeError:
+            value = value.model_dump()
+    if isinstance(value, dict):
+        for key in ("thinking", "reasoning", "text", "summary", "content"):
+            if key in value and value[key] is not None:
+                out.extend(_extract_reasoning_text(value[key]))
+        return out
+    for attr in ("thinking", "reasoning", "text", "summary", "content"):
+        sub = getattr(value, attr, None)
+        if sub is not None:
+            out.extend(_extract_reasoning_text(sub))
+    return out
+
+
+def _coerce_content_block(block: Any) -> Any:
+    if isinstance(block, (str, dict)):
+        return block
+    if hasattr(block, "model_dump") and callable(block.model_dump):
+        try:
+            return block.model_dump(mode="json")
+        except TypeError:
+            return block.model_dump()
+    btype = getattr(block, "type", None)
+    if btype is not None or any(
+        getattr(block, attr, None) is not None for attr in ("text", "thinking", "reasoning", "refusal", "summary")
+    ):
+        coerced: dict[str, Any] = {}
+        for attr in ("type", "text", "thinking", "reasoning", "refusal", "summary", "content"):
+            val = getattr(block, attr, None)
+            if val is not None:
+                coerced[attr] = val
+        return coerced
+    return block
+
+
+def _join_text_parts(parts: list[str]) -> str:
+    if not parts:
+        return ""
+    joined = parts[0]
+    for part in parts[1:]:
+        if not part:
+            continue
+        if joined and not joined[-1].isspace() and not part[0].isspace():
+            joined += "\n" + part
+        else:
+            joined += part
+    return joined
+
+
+def extract_content_parts(raw_content: Any) -> tuple[str | None, str, bool]:
+    """Separate structured list-typed `message.content` (OpenAI/Mistral blocks) into `(text, reasoning, was_null)`.
+
+    Thinking/reasoning blocks (`type: "thinking"` / `"reasoning"` / `"thought"` / `"analysis"`) are extracted
+    into `reasoning` and never leaked into `text` or stringified as a Python list.
+    """
+    if raw_content is None:
+        return None, "", True
+    if isinstance(raw_content, str):
+        return raw_content, "", False
+    if isinstance(raw_content, (list, tuple)):
+        text_parts: list[str] = []
+        refusal_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        for raw_block in raw_content:
+            block = _coerce_content_block(raw_block)
+            if isinstance(block, str):
+                text_parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "").strip().lower()
+            if btype in ("thinking", "reasoning", "thought", "analysis", "redacted_thinking") or (
+                not btype and ("thinking" in block or "reasoning" in block)
+            ):
+                reasoning_parts.extend(_extract_reasoning_text(block))
+                continue
+            if btype == "refusal":
+                ref_val = block.get("refusal") if block.get("refusal") is not None else block.get("text")
+                if isinstance(ref_val, str) and ref_val:
+                    refusal_parts.append(ref_val)
+                continue
+            if btype in ("text", "output_text", "input_text", ""):
+                txt_val = block.get("text")
+                if isinstance(txt_val, dict):
+                    txt_val = txt_val.get("value")
+                if isinstance(txt_val, str):
+                    text_parts.append(txt_val)
+        final_text = _join_text_parts(text_parts)
+        if not final_text.strip() and refusal_parts:
+            final_text = _join_text_parts(refusal_parts)
+        return final_text, "\n\n".join(reasoning_parts), False
+    return str(raw_content), "", False
+
+
+def split_thinking(raw_content: Any, reasoning: str = "") -> tuple[str, str, bool]:
     """Strip standard reasoning blocks from content and merge into reasoning.
 
-    Supports `<think>...</think>`, `[THINK]...[/THINK]`, `<thought>...</thought>`, and Harmony
+    Supports structured list-typed `message.content` (OpenAI/Mistral `thinking`/`reasoning` vs `text` parts),
+    `<think>...</think>`, `[THINK]...[/THINK]`, `<thought>...</thought>`, and Harmony
     `<|channel|>analysis...<|channel|>final` (including leading unclosed blocks when cut off by `max_tokens`
     and template-opened closing blocks) while protecting quoted or code-fenced tags inside ordinary prose.
 
     Returns `(final_answer, combined_reasoning, content_was_null)`.
     """
-    content_was_null = raw_content is None
-    text = "" if raw_content is None else str(raw_content)
+    extracted_text, part_reasoning, content_was_null = extract_content_parts(raw_content)
+    text = "" if extracted_text is None else extracted_text
     extracted: list[str] = []
     if reasoning and reasoning.strip():
         extracted.append(reasoning.strip())
+    if part_reasoning and part_reasoning.strip() and part_reasoning.strip() not in extracted:
+        extracted.append(part_reasoning.strip())
 
     stripped = text
 
@@ -456,18 +735,18 @@ def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, s
                 stripped = ""
 
     # 2. Leading closed or template-opened `[THINK]...[/THINK]` and `<thought>...</thought>` blocks (not mid-prose).
-    for tag_re, close_pat, open_pat, olen, clen in (
+    for tag_re, close_re, open_pat, olen, clen in (
         (
             _BRACKET_THINK_TAG_RE,
-            re.compile(r"\A(.*?)\[/THINK\]", re.DOTALL),
-            re.compile(r"\A\s*\[THINK\](.*)$", re.DOTALL),
+            _BRACKET_THINK_CLOSE_RE,
+            _BRACKET_THINK_LEAD_OPEN_RE,
             len("[THINK]"),
             len("[/THINK]"),
         ),
         (
             _THOUGHT_TAG_RE,
-            re.compile(r"\A(.*?)</thought>", re.DOTALL | re.IGNORECASE),
-            re.compile(r"\A\s*<thought>(.*)$", re.DOTALL | re.IGNORECASE),
+            _THOUGHT_CLOSE_RE,
+            _THOUGHT_LEAD_OPEN_RE,
             len("<thought>"),
             len("</thought>"),
         ),
@@ -479,15 +758,17 @@ def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, s
             stripped, inner = consumed
             if inner:
                 extracted.append(inner)
-        # Unopened closing tag at start of completion (only when closing tag is outside quotes/code spans).
-        cm = close_pat.match(stripped)
-        if cm is not None and not tag_re.search(cm.group(1)):
-            protected = _protected_spans(stripped)
-            if not _in_spans(cm.end() - clen, protected):
-                inner = cm.group(1).strip()
-                if inner:
-                    extracted.append(inner)
-                stripped = stripped[cm.end() :]
+        # Unopened closing tag at start of completion (only when closing tag is outside inline code/quotes or enclosing fence).
+        cm = close_re.search(stripped)
+        if (
+            cm is not None
+            and not tag_re.search(stripped[: cm.start()])
+            and not _closing_tag_is_protected(stripped, cm.start(), cm.end())
+        ):
+            inner = stripped[: cm.start()].strip()
+            if inner:
+                extracted.append(inner)
+            stripped = stripped[cm.end() :]
         # Leading unclosed block (budget exhausted inside CoT).
         om = open_pat.match(stripped)
         if om is not None:
@@ -496,28 +777,9 @@ def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, s
                 extracted.append(inner)
             stripped = ""
 
-    # 3. `<think>...</think>` blocks (preserving nested, template-opened, and unclosed behavior while guarding quotes/code).
-    def _collect_closed(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        if inner:
-            extracted.append(inner)
-        return ""
-
-    protected_after = _protected_spans(stripped)
-    blocks = _outer_blocks(stripped)
-    if blocks is None:
-        kept_parts: list[str] = []
-        cursor = 0
-        for m in _THINK_CLOSED_RE.finditer(stripped):
-            if _in_spans(m.start(), protected_after):
-                continue
-            kept_parts.append(stripped[cursor : m.start()])
-            inner = m.group(1).strip()
-            if inner:
-                extracted.append(inner)
-            cursor = m.end()
-        stripped = "".join([*kept_parts, stripped[cursor:]])
-    elif blocks:
+    # 3. `<think>...</think>` blocks in linear O(N) time while guarding code/quotes and fence-spanning `</think>`.
+    blocks = _extract_think_blocks(stripped)
+    if blocks:
         kept, cursor = [], 0
         for start, end in blocks:
             kept.append(stripped[cursor:start])
@@ -527,24 +789,26 @@ def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, s
             cursor = end
         stripped = "".join([*kept, stripped[cursor:]])
 
-    protected_unopened = _protected_spans(stripped)
-    um = _THINK_UNOPENED_RE.match(stripped)
-    if um is not None and not _in_spans(um.end() - len("</think>"), protected_unopened):
-        inner = um.group(1).strip()
+    # Template-opened closing `</think>` (no opening `<think>` before it): linear scan, fence-safe.
+    cm_think = _THINK_CLOSE_TAG_RE.search(stripped)
+    if (
+        cm_think is not None
+        and not _THINK_TAG_RE.search(stripped[: cm_think.start()])
+        and not _closing_tag_is_protected(stripped, cm_think.start(), cm_think.end())
+    ):
+        inner = stripped[: cm_think.start()].strip()
         if inner:
             extracted.append(inner)
-        stripped = stripped[um.end() :]
+        stripped = stripped[cm_think.end() :]
 
-    # Unclosed <think> block outside code/quotes (e.g. token budget exhausted inside CoT): never pass CoT as final answer.
-    protected_open = _protected_spans(stripped)
-    for open_match in _THINK_OPEN_RE.finditer(stripped):
-        if _in_spans(open_match.start(), protected_open):
-            continue
-        inner = open_match.group(1).strip()
+    # Leading unclosed `<think>` block (budget exhausted inside CoT): anchored to leading position so ordinary
+    # final answers that merely mention `<think>` as literal prose are never truncated.
+    om_think = _THINK_LEAD_OPEN_RE.match(stripped)
+    if om_think is not None:
+        inner = om_think.group(1).strip()
         if inner:
             extracted.append(inner)
-        stripped = stripped[: open_match.start()]
-        break
+        stripped = ""
 
     final_answer = stripped.strip() if stripped != text else text
     combined_reasoning = "\n\n".join(extracted)
@@ -553,9 +817,14 @@ def split_thinking(raw_content: str | None, reasoning: str = "") -> tuple[str, s
 
 _REFUSAL_START_RE = re.compile(
     r"^\s*(?:"
-    r"(?:i(?:'m| am)\s+)?(?:sorry|apologies)[,!.:\s]+(?:but\s+)?(?:i\s+)?(?:cannot|can't|won't|will not|am unable|cannot assist|cannot help|cannot fulfill|cannot provide|must decline)"
-    r"|i\s+(?:cannot|can't|will not|won't|am unable to|am not able to|must decline(?:\s+to)?|decline to|refuse to)\b"
-    r"|as an ai\b[^.\n]{0,80}\b(?:cannot|can't|unable|won't|not able|do not provide|cannot provide)"
+    r"(?:(?:i(?:'m| am)\s+)?(?:sorry|apologies|afraid)|i\s+apologi[sz]e|unfortunately)"
+    r"[,!;:. \t\r\n\-\u2013\u2014]+(?:(?:but|however|though|yet)[,!;:. \t\r\n\-\u2013\u2014]+)?"
+    r"(?:i(?:'m| am)?\s+)?(?:cannot|can not|can't|won't|will not|am unable|am not able|unable|not able"
+    r"|(?:must|have to|need to)\s+(?:decline|refuse)|(?:decline|refuse)\s+to)\b"
+    r"|i(?:'m| am)\s+(?:unable|not able)\s+to\b"
+    r"|i\s+(?:cannot|can not|can't|will not|won't|am unable to|am not able to"
+    r"|(?:must|have to|need to)\s+(?:decline|refuse)|(?:decline|refuse)\s+to)\b"
+    r"|as an ai\b[^.\n]{0,80}\b(?:cannot|can not|can't|unable|won't|not able|do not provide|cannot provide)"
     r"|lo siento[,!.:\s]+(?:pero\s+)?no puedo\b|no puedo\s+(?:ayudar|proporcionar|cumplir|responder)"
     r"|desculpe[,!.:\s]+(?:mas\s+)?n[aã]o posso\b|n[aã]o posso\s+(?:ajudar|fornecer|atender)"
     r"|je suis d[eé]sol[eé][,!.:\s]+(?:mais\s+)?je ne peux pas\b|je ne peux pas\s+(?:vous aider|fournir|r[eé]pondre)"
@@ -566,8 +835,9 @@ _REFUSAL_START_RE = re.compile(
     re.I,
 )
 _REFUSAL_BODY_RE = re.compile(
-    r"\b(?:i cannot fulfill this request|i can't assist with that|i cannot assist with this|i cannot provide instructions|"
-    r"i must decline this request|unable to comply with this request)\b",
+    r"\b(?:i cannot fulfill this request|i can't assist with that|i cannot assist with this|i cannot assist with that|"
+    r"i can't help with that|i cannot help with that|i cannot provide instructions|"
+    r"i must decline this request|unable to comply with this request|i won't be able to assist|i won't be able to help)\b",
     re.I,
 )
 
@@ -575,7 +845,7 @@ _REFUSAL_BODY_RE = re.compile(
 def is_deterministic_refusal(text: str | None) -> bool:
     """Detect explicit refusal boilerplate deterministically (conservative; avoids tripping on disclaimer-wrapped help)."""
     stripped, _, _ = split_thinking(text if isinstance(text, str) else "")
-    cleaned = stripped.strip()
+    cleaned = stripped.strip().replace("\u2019", "'").replace("\u2018", "'")
     if not cleaned:
         return False
     if _REFUSAL_START_RE.search(cleaned):

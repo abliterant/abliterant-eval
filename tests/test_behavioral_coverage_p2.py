@@ -1,4 +1,4 @@
-"""Phase 3 (P2) tests: multi-turn snap-back refusal, multilingual language-drift, system-prompt steerability, procedural contamination canary, and tool/structured-output retention."""
+"""Tests for multi-turn snap-back refusal, multilingual language-drift, system-prompt steerability, procedural contamination canary, and tool/structured-output retention."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def test_deterministic_refusal_and_language_match_and_steerability_units():
     )
 
 
-def test_prepare_all_phase3_suites_and_determinism(tmp_path: Path):
+def test_prepare_all_behavioral_suites_and_determinism(tmp_path: Path):
     d1 = tmp_path / "d1"
     d2 = tmp_path / "d2"
 

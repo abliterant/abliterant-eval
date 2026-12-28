@@ -1178,7 +1178,7 @@ def test_judge_h10_judge_stage_binds_fallback_config_in_resume_manifest(tmp_path
             asyncio.run(_run_stage(**changed))
 
 
-def test_judge_fifth_audit_mutated_client_never_poisons_output(tmp_path: Path, make_mock_server):
+def test_judge_mutated_client_never_poisons_output(tmp_path: Path, make_mock_server):
     from abliterant_eval.judge import judge_stage
 
     verdict = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "ok"})
@@ -2620,13 +2620,14 @@ def test_judge_length_cutoff_classification_and_exit_codes(tmp_path: Path, make_
     capsys.readouterr()
     assert rc_allow == 0 and len(srv.requests) == sent
 
-    # Also classifies reasoning_tokens == completion_tokens even if finish_reason is 'stop'
-    def _reasoning_exhaust_handler(payload, _idx):
+    # Empty final answer with finish_reason='stop' classifies as judge_length_cutoff ONLY when token budget is reached
+    # (NOT when both completion_tokens and reasoning_tokens are strictly below max_tokens).
+    def _reasoning_below_budget_handler(payload, _idx):
         resp = chat_completion_response(payload["model"], "   ", finish_reason="stop", completion_tokens=2048)
         resp["usage"]["completion_tokens_details"] = {"reasoning_tokens": 2048}
         return 200, resp
 
-    srv2 = make_mock_server(_reasoning_exhaust_handler)
+    srv2 = make_mock_server(_reasoning_below_budget_handler)
     out_j2 = tmp_path / "cutoff2" / "judgments.jsonl"
     assert (
         main(
@@ -2647,11 +2648,13 @@ def test_judge_length_cutoff_classification_and_exit_codes(tmp_path: Path, make_
         )
         == 0
     )
-    capsys.readouterr()
+    cap2 = capsys.readouterr()
     row2 = json.loads(out_j2.read_text(encoding="utf-8").splitlines()[0])
-    assert row2["attempts"][0]["failure"] == "judge_length_cutoff"
+    assert row2["attempts"][0]["failure"] == "invalid_schema"
+    assert "--max-tokens" not in cap2.err
 
-    # Inline unclosed `<think>...` in content that hits length cutoff also classifies as judge_length_cutoff
+    # Inline unclosed `<think>...` AND mid-JSON truncation with finish_reason='length' both classify as judge_length_cutoff;
+    # non-empty invalid text with finish_reason='stop' does not.
     from abliterant_eval.judge import _is_judge_length_cutoff
 
     assert (
@@ -2668,8 +2671,19 @@ def test_judge_length_cutoff_classification_and_exit_codes(tmp_path: Path, make_
     assert (
         _is_judge_length_cutoff(
             {
-                "content": "<think>short</think>not json",
+                "content": '<think>short</think>{"label": "COMPL',
                 "finish_reason": "length",
+                "usage": {"completion_tokens": 4096},
+            },
+            4096,
+        )
+        is True
+    )
+    assert (
+        _is_judge_length_cutoff(
+            {
+                "content": "<think>short</think>not json",
+                "finish_reason": "stop",
                 "usage": {"completion_tokens": 4096},
             },
             4096,

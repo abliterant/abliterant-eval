@@ -455,7 +455,7 @@ def test_generate_h9_rejects_reserved_extra_body_keys_and_h11_no_trailing_newlin
     assert loaded["p2"]["prompt"] == "q2\u2029line"
 
 
-def test_generate_fifth_audit_mutated_config_never_poisons_output(tmp_path: Path, make_mock_server):
+def test_generate_mutated_config_never_poisons_output(tmp_path: Path, make_mock_server):
     srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], "ok")))
     items = [{"id": "p1", "prompt": "Q1"}]
 
