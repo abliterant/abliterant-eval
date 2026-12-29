@@ -102,6 +102,16 @@ def _normalize_gguf_qtype(raw: str) -> str | None:
     text = raw.strip().lower()
     text = re.sub(r"^(?:mostly|all)[_\s]+", "", text)
     text = re.sub(r"^fp(16|32)\b", r"f\1", text)
+    if re.match(r"^mxfp4[_\s]+moe\b", text):
+        return "mxfp4_moe"
+    # In llama.cpp, LLAMA_FTYPE_MOSTLY_Q2_K prints "Q2_K - Medium" (there is no Q2_K_M; Q2_K_S prints "Q2_K - Small").
+    if re.match(r"^q2_k\s*-\s*medium\b", text):
+        return "q2_k"
+    # LLAMA_FTYPE_MOSTLY_IQ3_M prints "IQ3_S mix - 3.66 bpw"; LLAMA_FTYPE_MOSTLY_IQ2_M prints "IQ2_S - 2.7 bpw" / "IQ2_S mix".
+    if re.match(r"^iq3_s\s+mix\b", text):
+        return "iq3_m"
+    if re.match(r"^(?:iq2_xxs/iq2_xs/)?iq2_s\s+mix\b|^iq2_s\s*-\s*2\.7\d*\s*bpw\b", text):
+        return "iq2_m"
     size_map = {"small": "s", "medium": "m", "large": "l"}
     m = re.match(r"^((?:i?q|tq)\d+_[a-z0-9]+)\s*-\s*(small|medium|large)\b", text)
     if m:

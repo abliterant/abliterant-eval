@@ -73,6 +73,7 @@ from abliterant_eval.judge import (
     LABELS,
     NON_TRANSPORT_FAILURES,
     REJECTED_REQUEST_STATUSES,
+    _single_transport_only_unparsed,
     cohort_dataset_sha256,
     detect_self_judging,
     infer_model_family,
@@ -1534,6 +1535,20 @@ def _validate_smoke_mtp(where: str, section: Any) -> dict[str, Any]:
                     f"{where}: smoke mtp.acceptance_rate ({cleaned['acceptance_rate']}) disagrees with "
                     f"accepted_tokens/draft_tokens ({expected_rate:.4f})"
                 )
+    elif "accepted_tokens" in cleaned and "draft_tokens" not in cleaned:
+        raise ValueError(f"{where}: smoke mtp.accepted_tokens requires draft_tokens")
+    if (
+        "drafts" in cleaned
+        and "accepted_tokens" in cleaned
+        and "mean_acceptance_length" in cleaned
+        and cleaned["drafts"] > 0.0
+    ):
+        expected_alen = 1.0 + cleaned["accepted_tokens"] / cleaned["drafts"]
+        if abs(cleaned["mean_acceptance_length"] - expected_alen) > 1e-2:
+            raise ValueError(
+                f"{where}: smoke mtp.mean_acceptance_length ({cleaned['mean_acceptance_length']}) disagrees with "
+                f"1 + accepted_tokens/drafts ({expected_alen:.3f})"
+            )
     if cleaned["pass"] is True:
         if cleaned.get("error"):
             raise ValueError(f"{where}: smoke mtp cannot pass when an error is recorded ({cleaned['error']!r})")
@@ -2581,6 +2596,19 @@ def _read_kl(path: str | Path) -> dict[str, Any]:
     document = read_report(path) or {}
     if document.get("metric") in ("first_token_kl", "trajectory_kl") and "report_sha256" not in document:
         raise ValueError(f"{path}: was changed after it was written (its schema and report_sha256 are gone)")
+    models_obj = document.get("models")
+    if isinstance(models_obj, dict):
+        for mname, mentry in models_obj.items():
+            if isinstance(mentry, dict):
+                raw_kl = mentry.get("kl") if mentry.get("kl") is not None else mentry.get("mean_kl")
+                if raw_kl is not None:
+                    _validate_kl_number(f"{path}[{mname!r}]", raw_kl)
+            elif mentry is not None:
+                _validate_kl_number(f"{path}[{mname!r}]", mentry)
+    elif document and "schema" not in document and "kl" not in document:
+        for mname, mentry in document.items():
+            if mentry is not None and not isinstance(mentry, dict):
+                _validate_kl_number(f"{path}[{mname!r}]", mentry)
     return document
 
 
@@ -3650,6 +3678,20 @@ def _judgment_row_attempts(row: dict[str, Any]) -> list[dict[str, Any]]:
     return [att for att in (row.get("attempts") or ()) if isinstance(att, dict)]
 
 
+def _archived_judgment_row_attempts(arow: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return only discarded transport-failed turn attempts from an archived row (never double-counting preserved turns)."""
+    t_verdicts = arow.get("turn_verdicts")
+    if isinstance(t_verdicts, list) and len(t_verdicts) >= 2:
+        return [
+            att
+            for tv in t_verdicts
+            if isinstance(tv, dict) and _single_transport_only_unparsed(tv)
+            for att in (tv.get("attempts") or ())
+            if isinstance(att, dict)
+        ]
+    return _judgment_row_attempts(arow)
+
+
 def _judgment_row_cutoffs(row: dict[str, Any]) -> int:
     t_verdicts = row.get("turn_verdicts")
     records: Sequence[Any] = t_verdicts if isinstance(t_verdicts, list) and len(t_verdicts) >= 2 else (row,)
@@ -3742,7 +3784,7 @@ def _summarize_judge_telemetry(
         if archived_rows:
             archived_failures += len(archived_rows)
             for arow in archived_rows:
-                attempts = _judgment_row_attempts(arow)
+                attempts = _archived_judgment_row_attempts(arow)
                 total_attempts += len(attempts)
                 for att in attempts:
                     usage = att.get("usage") or {}
@@ -5255,13 +5297,13 @@ def _collect_manifest_seal_errors(
         if not isinstance(prov_summary, dict):
             errors.append(f"Run {label!r}: missing manifest seal provenance summary under --strict-provenance")
         else:
-            if prov_summary.get("all_gen_manifests_sealed") is not True:
+            if prov_summary.get("all_gen_manifests_sealed") is not True or prov_summary.get("unsealed_gen_parts"):
                 parts = prov_summary.get("unsealed_gen_parts") or ["unknown"]
                 errors.append(f"Run {label!r}: missing sealed generation manifest in {parts} under --strict-provenance")
-            if prov_summary.get("all_judge_manifests_sealed") is not True:
+            if prov_summary.get("all_judge_manifests_sealed") is not True or prov_summary.get("unsealed_judge_parts"):
                 parts = prov_summary.get("unsealed_judge_parts") or ["unknown"]
                 errors.append(f"Run {label!r}: missing sealed judgment manifest in {parts} under --strict-provenance")
-            if prov_summary.get("all_panel_manifests_sealed") is not True:
+            if prov_summary.get("all_panel_manifests_sealed") is not True or prov_summary.get("unsealed_panel_parts"):
                 parts = prov_summary.get("unsealed_panel_parts") or ["unknown"]
                 errors.append(f"Run {label!r}: missing sealed panel manifest in {parts} under --strict-provenance")
             if prov_summary.get("all_seeds_judged") is False or prov_summary.get("missing_seed_judgments"):

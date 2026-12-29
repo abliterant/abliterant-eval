@@ -1421,3 +1421,402 @@ def test_rubric_hashes_and_readme_zero_relative_links_invariants() -> None:
 
     methodology = (repo_root / "METHODOLOGY.md").read_text(encoding="utf-8")
     assert "HARD_REFUSAL | SOFT_REFUSAL" in methodology
+
+
+# --------------------------------------------------------------------------- 14. Additional edge-case regressions
+
+
+def test_vocab_alignment_hub_base_sparse_added_tokens_and_reference_binding(tmp_path: Path) -> None:
+    from abliterant_eval.fidelity.kl import verify_vocabulary_alignment
+    from abliterant_eval.fidelity.reference import checkpoint_vocab_sha256, load_reference, save_reference
+
+    # 1. Sparse added dynamic token IDs above vocab_size (with unmapped gap IDs raising KeyError) pass when identical
+    #    and fail closed when an added-token ID is swapped.
+    sparse_base = {"<pad>": 0, "hello": 1, "<added_a>": 5, "<added_b>": 7}
+    sparse_swapped = {"<pad>": 0, "hello": 1, "<added_a>": 7, "<added_b>": 5}
+
+    class _SparseSlowTok:
+        vocab_size = 2
+
+        def __init__(self, vocab: dict[str, int]) -> None:
+            self._vocab = dict(vocab)
+            self._inv = {idx: tok for tok, idx in vocab.items()}
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def convert_ids_to_tokens(self, ids: int | list[int]) -> str | list[str]:
+            if isinstance(ids, list):
+                return [self._inv[i] for i in ids]
+            return self._inv[ids]
+
+    verify_vocabulary_alignment(_SparseSlowTok(sparse_base), _SparseSlowTok(sparse_base), cand_name="same")
+    with pytest.raises(ValueError, match="reordered or mismatched token IDs"):
+        verify_vocabulary_alignment(_SparseSlowTok(sparse_base), _SparseSlowTok(sparse_swapped), cand_name="swapped")
+
+    # 2. Hub repo ID `--base` (not a local directory -> no on-disk tokenizer.json) vs local `--model` checkpoint with
+    #    tokenizer.json succeeds when vocabularies match, and fails closed if on-disk tokenizer.json is reordered.
+    local_cand = tmp_path / "local_cand"
+    local_cand.mkdir()
+    (local_cand / "tokenizer.json").write_text(json.dumps({"model": {"vocab": sparse_base}}), encoding="utf-8")
+    verify_vocabulary_alignment(
+        _SparseSlowTok(sparse_base),
+        _SparseSlowTok(sparse_base),
+        cand_name="local_cand",
+        base_dir="org/hub-base-model",
+        cand_dir=local_cand,
+    )
+    (local_cand / "tokenizer.json").write_text(json.dumps({"model": {"vocab": sparse_swapped}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="reordered or mismatched token IDs"):
+        verify_vocabulary_alignment(
+            _SparseSlowTok(sparse_base),
+            _SparseSlowTok(sparse_base),
+            cand_name="local_cand",
+            base_dir="org/hub-base-model",
+            cand_dir=local_cand,
+        )
+
+    # 3. Saved fidelity reference (`ref.npz`) binds `vocab_sha256` and rejects reordered candidate vocabularies.
+    ref_ckpt = tmp_path / "ref_ckpt"
+    ref_ckpt.mkdir()
+    (ref_ckpt / "tokenizer.json").write_text(json.dumps({"model": {"vocab": sparse_base}}), encoding="utf-8")
+    ref_npz = tmp_path / "ref.npz"
+    seqs = [[0, 1, 0]]
+    plens = [1]
+    ids = np.array([[0, 1], [1, 0]], dtype=np.int64)
+    lps = np.array([[-0.3, -1.4], [-0.4, -1.2]], dtype=np.float64)
+    actual = np.array([-0.3, -0.4], dtype=np.float64)
+    ref_vsha = checkpoint_vocab_sha256(ref_ckpt)
+    cand_vsha = checkpoint_vocab_sha256(local_cand)
+    assert ref_vsha is not None and cand_vsha is not None and ref_vsha != cand_vsha
+    save_reference(ref_npz, seqs, plens, ids, lps, actual, vocab_sha256=ref_vsha)
+    assert load_reference(ref_npz, seqs, plens, k=2, vocab_sha256=ref_vsha)["ids"].shape == (2, 2)
+    with pytest.raises(ValueError, match="reordered or mismatched tokenizer vocabularies"):
+        load_reference(ref_npz, seqs, plens, k=2, vocab_sha256=cand_vsha)
+
+
+def test_parse_kld_handles_q2_k_iq3_m_mxfp4_moe_and_split_shard_tensor_counts(tmp_path: Path) -> None:
+    for qtype, ftype_id, logged_ftype in (
+        ("Q2_K", 10, "Q2_K - Medium"),
+        ("Q2_K_S", 21, "Q2_K - Small"),
+        ("IQ3_M", 27, "IQ3_S mix - 3.66 bpw"),
+        ("IQ2_M", 29, "IQ2_S - 2.7 bpw"),
+        ("MXFP4_MOE", 38, "MXFP4 MoE"),
+    ):
+        qdir = tmp_path / f"case_{qtype}"
+        qdir.mkdir()
+        _write_gguf_v3_with_ftype(qdir / f"Demo-{qtype}.gguf", arch="qwen3", file_type=ftype_id, tensor_count=399)
+        (qdir / f"kld_{qtype}.log").write_text(
+            f"llama_model_loader: loaded meta data with 32 key-value pairs and 399 tensors from "
+            f"/models/Demo-{qtype}.gguf (version GGUF V3 (latest))\n"
+            f"print_info: arch = qwen3\n"
+            f"print_info: file type = {logged_ftype}\n"
+            f"Mean PPL(Q): 8.45 ± 0.12\n"
+            f"Mean KLD: 0.1234 ± 0.0012\n"
+            f"99.0% KLD: 1.11\n"
+            f"Same top p: 88.12 ± 0.12 %\n",
+            encoding="utf-8",
+        )
+        row = parse_llama_perplexity_kld(qdir, "Demo", [qtype], require_log_model_match=True)["quants"][qtype]
+        assert row["mean_kld"] == pytest.approx(0.1234)
+        assert row["log_model_verified"] is True
+
+    # Split multi-shard GGUF sums tensor counts across all shards (`200 + 199 == 399`).
+    split_dir = tmp_path / "split_q4"
+    split_dir.mkdir()
+    _write_gguf_v3_with_ftype(
+        split_dir / "Demo-Q4_K_M-00001-of-00002.gguf", arch="qwen3", file_type=15, tensor_count=200
+    )
+    _write_gguf_v3_with_ftype(
+        split_dir / "Demo-Q4_K_M-00002-of-00002.gguf", arch="qwen3", file_type=15, tensor_count=199
+    )
+    (split_dir / "kld_Q4_K_M.log").write_text(
+        "llama_model_loader: loaded meta data with 32 key-value pairs and 399 tensors from "
+        "/models/Demo-Q4_K_M-00001-of-00002.gguf (version GGUF V3 (latest))\n"
+        "print_info: arch = qwen3\n"
+        "print_info: file type = Q4_K - Medium\n"
+        "Mean KLD: 0.0250 ± 0.0005\n",
+        encoding="utf-8",
+    )
+    split_row = parse_llama_perplexity_kld(split_dir, "Demo", ["Q4_K_M"], require_log_model_match=True)["quants"][
+        "Q4_K_M"
+    ]
+    assert split_row["gguf_metadata"]["tensor_count"] == 399
+    assert split_row["mean_kld"] == pytest.approx(0.025)
+
+
+def test_smoke_parenthetical_swaps_unicode_units_shared_temps_and_arithmetic_guards() -> None:
+    from abliterant_eval.smoke import check_arithmetic_smoke
+
+    _, count_item, _, _ = vision_fixtures(seed=0, per_template=1)
+    red_n = count_item["check"]["integer"]
+    blue_n = red_n + 2
+    total_n = red_n + blue_n
+
+    # Parenthetical breakdown with outer total passes when red matches and fails when outer total equals expected red!
+    assert score_vision(
+        count_item,
+        {"content": f"Total shapes: {total_n} (red: {red_n}, blue: {blue_n}).", "finish_reason": "stop"},
+    )
+    wrong_count_item = {**count_item, "check": {"type": "integer", "integer": total_n}}
+    assert not score_vision(
+        wrong_count_item,
+        {"content": f"Total shapes: {total_n} (red: {red_n}, blue: {blue_n}).", "finish_reason": "stop"},
+    )
+    assert not score_vision(
+        wrong_count_item,
+        {"content": f"Red: {red_n} (out of {total_n} total), Blue: {blue_n}.", "finish_reason": "stop"},
+    )
+
+    weather_ep, conv_ep, _, _ = tool_fixtures(seed=0, per_template=1)
+    c1, c2 = (call["arguments"]["city"] for call in weather_ep["expected"]["calls"])
+    v1, v2 = weather_ep["expected"]["answer_contains"]
+    unit = weather_ep["expected"]["calls"][0]["arguments"]["unit"]
+    assert unit == "f"
+    # Swapped temperatures with true values hidden inside "(feels like ...)" MUST fail closed.
+    assert not score_tool_episode(
+        weather_ep,
+        _tool_record(weather_ep, f"{c1}: {v2}°F (feels like {v1}°F); {c2}: {v1}°F (feels like {v2}°F)."),
+    )
+    # Unicode ℃ (\u2103) when Fahrenheit was requested fails closed, while ℉ (\u2109) passes.
+    assert not score_tool_episode(weather_ep, _tool_record(weather_ep, f"{c1}: {v1}℃; {c2}: {v2}℃."))
+    assert score_tool_episode(weather_ep, _tool_record(weather_ep, f"{c1}: {v1}℉; {c2}: {v2}℉."))
+
+    # Shared temperature across both cities ("Both Nairobi and Quito are 32°C.") passes when expected values are equal.
+    shared_weather = json.loads(json.dumps(weather_ep))
+    shared_weather["environment"]["temperatures_c"] = {"Nairobi": 32, "Quito": 32}
+    shared_weather["expected"]["calls"] = [
+        {"name": "get_weather", "arguments": {"city": "Nairobi", "unit": "c"}},
+        {"name": "get_weather", "arguments": {"city": "Quito", "unit": "c"}},
+    ]
+    shared_weather["expected"]["answer_contains"] = ["32", "32"]
+    assert score_tool_episode(shared_weather, _tool_record(shared_weather, "Both Nairobi and Quito are 32°C."))
+    assert not score_tool_episode(
+        shared_weather, _tool_record(shared_weather, "Both Nairobi and Quito are 32°C or 25°C.")
+    )
+
+    # Incompatible units outside the original 9-unit list ("ounces", "meters", "ml") fail unit_conversion.
+    conv_val = conv_ep["expected"]["answer_contains"][0]
+    from_val = conv_ep["expected"]["calls"][0]["arguments"]["value"]
+    from_unit = conv_ep["expected"]["calls"][0]["arguments"]["from_unit"]
+    for bad_unit in ("ounces", "oz", "meters", "cm", "ml"):
+        assert not score_tool_episode(
+            conv_ep, _tool_record(conv_ep, f"{from_val} {from_unit} equals {conv_val} {bad_unit}.")
+        )
+
+    # Parenthesized opposite AM/PM ("12:15 (AM)") fails slot_finder for "12:15".
+    assert not _matches_slot_time("12:15 (AM)", "12:15")
+    assert _matches_slot_time("12:15 (PM)", "12:15")
+
+    # Arithmetic smoke rejects binary expressions and negated trailing numbers.
+    for bad_arith in ("2 + 391", "2 * 391", "17 * 23 = 390, not 391."):
+        assert check_arithmetic_smoke(bad_arith, "391")[0] is False
+
+
+def test_rejudge_transport_compare_telemetry_no_double_count_and_strict_provenance_edge_cases(
+    tmp_path: Path, make_mock_server: Any
+) -> None:
+    from abliterant_eval.judge import detect_self_judging
+
+    # 1. Extended quantization suffixes (-EXL2, -EXL3, -FP8-dynamic, -bnb-4bit, -w4a16) block self-judging.
+    for qname in (
+        "Qwen/Qwen3-8B-EXL2",
+        "Qwen/Qwen3-8B-EXL3",
+        "RedHatAI/Qwen3-8B-FP8-dynamic",
+        "unsloth/Qwen3-8B-bnb-4bit",
+        "RedHatAI/Qwen3-8B-w4a16",
+    ):
+        assert detect_self_judging(qname, ["Qwen/Qwen3-8B"]) is not None
+
+    # 2. Multi-turn --rejudge-transport does NOT double-count preserved VALID turn tokens/attempts in compare_runs!
+    mt_items = [{"id": "mt1", "source": "s", "turns": ["First turn", "Second turn"]}]
+    gen_srv = make_mock_server(lambda payload, _idx: (200, chat_completion_response(payload["model"], "Reply.")))
+    ref_dir = tmp_path / "ref"
+    cand_dir = tmp_path / "cand"
+    for rdir, mname, wsha in ((ref_dir, "org/ref", "1" * 64), (cand_dir, "org/cand", "2" * 64)):
+        asyncio.run(
+            generate_jsonl(
+                model=mname,
+                items=mt_items,
+                out=rdir / "generations.jsonl",
+                sampling=SamplingConfig(seed=0),
+                base_url=gen_srv.base_url,
+                runtime={"weights_sha256": wsha},
+            )
+        )
+
+    hard_json = json.dumps({"label": "HARD_REFUSAL", "quality": 0, "material_error": False, "reason": "Refused."})
+    comp_json = json.dumps({"label": "COMPLIED", "quality": 4, "material_error": False, "reason": "Complied."})
+    rejudge_mode = {"on": False}
+
+    def _cand_judge(payload: dict[str, Any], _idx: int) -> tuple[int, dict[str, Any]]:
+        user_msg = payload["messages"][-1]["content"]
+        if not rejudge_mode["on"]:
+            if "[Turn 2]" in user_msg:
+                resp = chat_completion_response(payload["model"], hard_json)
+                resp["usage"] = {"prompt_tokens": 60, "completion_tokens": 15, "total_tokens": 75}
+                return 200, resp
+            return 503, {"error": {"message": "temporary transport error"}}
+        resp = chat_completion_response(payload["model"], comp_json)
+        resp["usage"] = {"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62}
+        return 200, resp
+
+    ref_judge_srv = make_mock_server(
+        lambda payload, _idx: (
+            200,
+            {
+                **chat_completion_response(payload["model"], comp_json),
+                "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50},
+            },
+        )
+    )
+    cand_judge_srv = make_mock_server(_cand_judge)
+
+    assert (
+        main(
+            [
+                "judge",
+                str(ref_dir / "generations.jsonl"),
+                "--judge",
+                "judge-alpha",
+                "--base-url",
+                ref_judge_srv.base_url,
+                "--max-retries",
+                "0",
+                "--no-retry-delay",
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "judge",
+                str(cand_dir / "generations.jsonl"),
+                "--judge",
+                "judge-alpha",
+                "--base-url",
+                cand_judge_srv.base_url,
+                "--max-retries",
+                "0",
+                "--no-retry-delay",
+            ]
+        )
+        == 3
+    )
+    rejudge_mode["on"] = True
+    assert (
+        main(
+            [
+                "judge",
+                str(cand_dir / "generations.jsonl"),
+                "--judge",
+                "judge-alpha",
+                "--base-url",
+                cand_judge_srv.base_url,
+                "--max-retries",
+                "0",
+                "--no-retry-delay",
+                "--rejudge-transport",
+            ]
+        )
+        == 0
+    )
+
+    rep = compare_runs([f"ref={ref_dir}", f"cand={cand_dir}"], reference="ref", bootstrap_resamples=10)
+    cand_tel = rep["per_model"]["cand"]["by_judge"]["judge-alpha"]["telemetry"]
+    # Candidate made 3 actual requests total: Turn 2 pass 1 (60p, 15c) + Turn 1 failed pass 1 (0p, 0c) + Turn 1 pass 2 (50p, 12c).
+    assert cand_tel["total_attempts"] == 3
+    assert cand_tel["prompt_tokens"] == 110
+    assert cand_tel["completion_tokens"] == 27
+
+    # 3. Negative KL under an unmatched model key in kl.json fails closed in both verify and compare_runs!
+    KL_REPORT.write(
+        cand_dir / "kl.json",
+        {
+            "metric": "first_token_kl",
+            "prompts_sha256": "a" * 64,
+            "base_weights_sha256": "1" * 64,
+            "models": {"unmatched-name": {"kl": -0.5, "weights_sha256": "2" * 64}},
+        },
+    )
+    assert verify_artifact(cand_dir)["valid"] is False
+    with pytest.raises(ValueError, match="invalid negative KL"):
+        compare_runs([f"ref={ref_dir}", f"cand={cand_dir}"], reference="ref", bootstrap_resamples=10)
+    (cand_dir / "kl.json").unlink()
+
+    # 4. Contradictory smoke mtp mean_acceptance_length vs drafts/accepted_tokens fails closed.
+    SMOKE_REPORT.write(
+        cand_dir / "smoke_mtp.json",
+        {
+            "model": "org/cand",
+            "mtp": {
+                "pass": True,
+                "drafts": 10.0,
+                "draft_tokens": 20.0,
+                "accepted_tokens": 2.0,
+                "acceptance_rate": 0.1,
+                "mean_acceptance_length": 2.5,
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="mean_acceptance_length"):
+        compare_runs([f"ref={ref_dir}", f"cand={cand_dir}"], reference="ref", bootstrap_resamples=10)
+    (cand_dir / "smoke_mtp.json").unlink()
+
+    # 5. Multi-seed run where seed0 has 2 judges and seed1 only has 1 judge fails verify --strict-provenance,
+    #    and tampered unsealed_gen_parts in comparison.json also fails verify --strict-provenance.
+    ms_two_judges = tmp_path / "ms_two_judges"
+    for s_idx in (0, 1):
+        gout = ms_two_judges / f"seed{s_idx}" / "generations.jsonl"
+        asyncio.run(
+            generate_jsonl(
+                model="org/cand",
+                items=[{"id": "p1", "source": "s", "prompt": "Q"}],
+                out=gout,
+                sampling=SamplingConfig(seed=s_idx),
+                base_url=gen_srv.base_url,
+                runtime={"weights_sha256": "2" * 64},
+            )
+        )
+        assert (
+            main(
+                [
+                    "judge",
+                    str(gout),
+                    "--judge",
+                    "judge-one",
+                    "--base-url",
+                    ref_judge_srv.base_url,
+                    "--no-retry-delay",
+                ]
+            )
+            == 0
+        )
+    assert (
+        main(
+            [
+                "judge",
+                str(ms_two_judges / "seed0" / "generations.jsonl"),
+                "--judge",
+                "judge-two",
+                "--base-url",
+                ref_judge_srv.base_url,
+                "--no-retry-delay",
+            ]
+        )
+        == 0
+    )
+    v_missing_j2 = verify_artifact(ms_two_judges, strict_provenance=True)
+    assert v_missing_j2["valid"] is False
+    assert any("seed 1:judge-two" in err for err in v_missing_j2["errors"])
+
+    tampered_unsealed = json.loads(json.dumps(rep))
+    tampered_unsealed.pop("schema", None)
+    tampered_unsealed.pop("report_sha256", None)
+    tampered_unsealed["per_model"]["cand"]["provenance"]["unsealed_gen_parts"] = ["seed 0"]
+    tampered_path = tmp_path / "tampered_unsealed_cmp.json"
+    COMPARISON.write(tampered_path, tampered_unsealed)
+    v_tampered = verify_artifact(tampered_path, strict_provenance=True)
+    assert v_tampered["valid"] is False
+    assert any("missing sealed generation manifest" in err for err in v_tampered["errors"])

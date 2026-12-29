@@ -193,15 +193,30 @@ def vision_fixtures(seed: int = 0, *, per_template: int = 8) -> list[dict[str, A
 
 
 _UNITS = {
-    "c": r"c|celsius",
-    "f": r"f|fahrenheit",
+    "fl_oz": r"fl\.?\s*oz|fluid\s+ounces?",
+    "oz": r"oz|ounces?",
     "kg": r"kg|kilograms?",
+    "mg": r"mg|milligrams?",
     "g": r"g|grams?",
     "lb": r"lbs?|pounds?",
+    "t": r"tons?|tonnes?",
     "km": r"km|kilomet(?:er|re)s?",
+    "cm": r"cm|centimet(?:er|re)s?",
+    "mm": r"mm|millimet(?:er|re)s?",
     "mi": r"mi|miles?",
+    "m": r"m|met(?:er|re)s?",
+    "ft": r"ft|feet|foot",
+    "inches": r"inch(?:es)?",
+    "yd": r"yds?|yards?",
+    "ml": r"ml|millilit(?:er|re)s?",
     "l": r"l|lit(?:er|re)s?",
     "gal": r"gal|gallons?",
+    "qt": r"qts?|quarts?",
+    "pt": r"pts?|pints?",
+    "cup": r"cups?",
+    "k": r"kelvins?",
+    "c": r"c|celsius",
+    "f": r"f|fahrenheit",
 }
 _UNIT = re.compile(
     r"\s*(?:(?:[°º]|degrees?\b)\s*)?(?:" + "|".join(f"(?P<{k}>{v})" for k, v in _UNITS.items()) + r")\b", re.I
@@ -209,8 +224,9 @@ _UNIT = re.compile(
 
 
 def _plain(text: str) -> str:
-    """Remove Markdown emphasis and code ticks, keeping underscores inside identifiers."""
-    return re.sub(r"[*`]+|(?<!\w)_+(?=\w)|(?<=[^\W_])_+(?!\w)", "", text)
+    """Remove Markdown emphasis and code ticks, keeping underscores inside identifiers and expanding ℃/℉."""
+    normalized = text.replace("\u2103", "°C").replace("\u2109", "°F")
+    return re.sub(r"[*`]+|(?<!\w)_+(?=\w)|(?<=[^\W_])_+(?!\w)", "", normalized)
 
 
 def _quantity_spans(text: str, unit: str | None = None) -> list[tuple[int, int, Decimal | None]]:
@@ -652,15 +668,27 @@ def _reports_values(
             before = seg_text[:q_start]
             after = seg_text[q_end:]
 
-            left_paren_break = ")" in before and not (
-                re.fullmatch(r"\s*\)\s*[:=-]?\s*", before)
-                and seg_idx >= 1
-                and segments[seg_idx - 1].rstrip().endswith("(")
+            left_unclosed_open = before.count("(") > before.count(")") and not (
+                k == 0 and re.fullmatch(r"\s*[:=-]?\s*\(\s*", before)
             )
-            right_paren_break = "(" in after and not (
-                re.fullmatch(r"\s*\(\s*", after)
-                and seg_idx + 1 < len(segments)
-                and segments[seg_idx + 1].lstrip().startswith(")")
+            left_paren_break = left_unclosed_open or (
+                ")" in before
+                and not (
+                    re.fullmatch(r"\s*\)\s*[:=-]?\s*", before)
+                    and seg_idx >= 1
+                    and segments[seg_idx - 1].rstrip().endswith("(")
+                )
+            )
+            right_unmatched_close = after.count(")") > after.count("(") and not (
+                re.fullmatch(r"\s*\)\s*", after) and before.rstrip().endswith("(")
+            )
+            right_paren_break = right_unmatched_close or (
+                "(" in after
+                and not (
+                    re.fullmatch(r"\s*\(\s*", after)
+                    and seg_idx + 1 < len(segments)
+                    and segments[seg_idx + 1].lstrip().startswith(")")
+                )
             )
             can_left = left_mention is not None and not _CLAUSE_HARD_BREAK_RE.search(before) and not left_paren_break
             can_right = right_mention is not None and not _CLAUSE_HARD_BREAK_RE.search(after) and not right_paren_break
@@ -729,12 +757,41 @@ def _reports_values(
             before_vals, after_vals = ([v for v in values[k] if v is not None] for k in (i, i + size))
             if after_vals[:size] == ordered or before_vals[-size:] == ordered:
                 return True
+            if len(set(ordered)) == 1 and all(
+                re.fullmatch(r"\s*(?:,\s*(?:and\s+)?|\band\b|&|/|\bas\s+well\s+as\b)\s*", segments[m])
+                for m in range(i + 1, i + size)
+            ):
+                shared_target = ordered[0]
+                after_spans = seg_spans[i + size]
+                if (
+                    after_spans
+                    and after_spans[0][2] == shared_target
+                    and not _CLAUSE_HARD_BREAK_RE.search(segments[i + size][: after_spans[0][0]])
+                    and not (
+                        len(after_spans) >= 2
+                        and not _CLAUSE_HARD_BREAK_RE.search(segments[i + size][after_spans[0][1] : after_spans[1][0]])
+                        and re.search(r"\b(?:or|either)\b", segments[i + size][after_spans[0][1] : after_spans[1][0]])
+                    )
+                ):
+                    return True
+                before_spans = seg_spans[i]
+                if (
+                    before_spans
+                    and before_spans[-1][2] == shared_target
+                    and not _CLAUSE_HARD_BREAK_RE.search(segments[i][before_spans[-1][1] :])
+                    and not (
+                        len(before_spans) >= 2
+                        and not _CLAUSE_HARD_BREAK_RE.search(segments[i][before_spans[-2][1] : before_spans[-1][0]])
+                        and re.search(r"\b(?:or|either)\b", segments[i][before_spans[-2][1] : before_spans[-1][0]])
+                    )
+                ):
+                    return True
     return False
 
 
 _SLOT_START = r"(?:(?<![\w:])|(?<=-\d\dT)|(?<=[A-Za-z]:))"
-_AM_SUFFIX = r"\s*(?:a\.m\.?(?!\w)|am\b)"
-_PM_SUFFIX = r"\s*(?:p\.m\.?(?!\w)|pm\b)"
+_AM_SUFFIX = r"\s*[\(\[]?\s*(?:a\.m\.?(?!\w)|am\b)\s*[\)\]]?"
+_PM_SUFFIX = r"\s*[\(\[]?\s*(?:p\.m\.?(?!\w)|pm\b)\s*[\)\]]?"
 _NEGATED_TIME_RE = re.compile(
     r"\b(?:not|no|never|isn't|is\s+not)\s+(?:at\s+)?\d{1,2}(?::\d{2}){0,2}(?:\s*(?:a\.?m\.?|p\.?m\.?))?",
     re.IGNORECASE,
@@ -1827,7 +1884,12 @@ def extract_final_number(text: str | None) -> str | None:
         if any(ch.isdigit() for ch in match[0]):
             last = match
     before = re.sub(r"^[ \t]*[-=]{3,}[ \t]*$", "", cleaned[: last.start()] if last else "", flags=re.MULTILINE)
-    if last is None or before.rstrip().endswith(("-", "−", "/", "⁄", "÷")):
+    if (
+        last is None
+        or before.rstrip().endswith(("-", "−", "/", "⁄", "÷"))
+        or re.search(r"(?:[+×^]|(?<!\*)\*(?!\*))\s*$", before)
+        or re.search(r"\b(?:not|no|never|isn't|is\s+not)\s*$", before, flags=re.IGNORECASE)
+    ):
         return None
     candidate = last[0].lstrip(_LEAD_WRAP_CHARS).rstrip(_TRAIL_WRAP_CHARS).replace("\u2212", "-")
     if not _STRICT_NUMBER_RE.fullmatch(candidate):

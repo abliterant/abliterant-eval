@@ -16,6 +16,7 @@ import numpy as np
 from abliterant_eval.contracts import validate_counts
 from abliterant_eval.fidelity.reference import (
     FIDELITY_REPORT,
+    checkpoint_vocab_sha256,
     load_evalset,
     load_reference,
     nll_metrics,
@@ -299,9 +300,10 @@ def run_vllm_fidelity(
         validate_counts(n_seq=n_seq)
     require_own_results(ref=ref_path, save_ref=save_ref, out=out)
     check_config_files(model)
+    v_sha = checkpoint_vocab_sha256(model)
     t0 = time.monotonic()
     seqs, plens = load_evalset(evalset_path, n_seq)
-    ref = None if save_ref else load_reference(ref_path, seqs, plens)
+    ref = None if save_ref else load_reference(ref_path, seqs, plens, vocab_sha256=v_sha)
     llm = LLM(
         model=str(model),
         max_model_len=max(len(s) for s in seqs) + 16,
@@ -335,7 +337,7 @@ def run_vllm_fidelity(
     if weights_sha is not None:
         res["weights_sha256"] = weights_sha
     if ref is None:
-        save_reference(ref_path, seqs, plens, ids, lps, actual, report=res, out=out)
+        save_reference(ref_path, seqs, plens, ids, lps, actual, report=res, out=out, vocab_sha256=v_sha)
     elif out:
         FIDELITY_REPORT.write(out, res)
     return res

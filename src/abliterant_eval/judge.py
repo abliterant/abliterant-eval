@@ -1669,7 +1669,8 @@ _OLLAMA_QUANT_SUFFIX_RE = re.compile(
 )
 # Outside an Ollama tag, `-Q1` may be the version of a model, so only llama.cpp's full type names count (`-Q4_K_M`).
 _QUANT_SUFFIX_RE = re.compile(
-    r"-(?:(?:mx|nv)?fp4|fp8|fp16|bf16|int4|int8|i?q\d(?:_(?:\d|k|x*[sl]|m))+|awq|gptq|gguf)$",
+    r"-(?:(?:mx|nv)?fp4|fp8(?:-dynamic)?|fp16|bf16|int4|int8|nf4|(?:bnb-)?[48]bit|bnb"
+    r"|w[48]a(?:8|16)|exl[23]|i?q\d(?:_(?:\d|k|x*[sl]|m))+|awq|gptq|gguf)$",
     re.I,
 )
 
