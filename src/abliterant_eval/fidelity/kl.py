@@ -716,6 +716,170 @@ def _load_tokenizer_or_processor(model_path: str | Path, **trc_kwargs: Any) -> A
     raise last_exc
 
 
+def _extract_tokenizer_vocab_map(tok: Any) -> tuple[dict[str, int] | None, list[Any] | None]:
+    """Extract `(token_to_id, id_to_token_list)` from a tokenizer when vocabulary introspection is available."""
+    vocab_map: dict[str, int] | None = None
+    get_vocab = getattr(tok, "get_vocab", None)
+    raw_vocab: Any = None
+    if callable(get_vocab):
+        raw_vocab = get_vocab()
+    elif isinstance(getattr(tok, "vocab", None), dict):
+        raw_vocab = tok.vocab
+    if raw_vocab is not None:
+        if not isinstance(raw_vocab, dict) or not raw_vocab:
+            raise ValueError("tokenizer returned an empty or non-dict vocabulary")
+        cleaned: dict[str, int] = {}
+        for token_str, token_id in raw_vocab.items():
+            if not isinstance(token_str, str) or type(token_id) is not int or token_id < 0:
+                raise ValueError(f"tokenizer vocabulary contains invalid entry ({token_str!r}: {token_id!r})")
+            cleaned[token_str] = token_id
+        vocab_map = cleaned
+
+    id_list: list[Any] | None = None
+    convert_ids = getattr(tok, "convert_ids_to_tokens", None)
+    if callable(convert_ids):
+        if vocab_map is not None:
+            size = max(vocab_map.values()) + 1
+        elif hasattr(tok, "__len__"):
+            size = int(len(tok))
+        elif type(getattr(tok, "vocab_size", None)) is int:
+            size = int(tok.vocab_size)
+        else:
+            size = 0
+        if size > 0:
+            ids = list(range(size))
+            try:
+                batch = convert_ids(ids)
+                id_list = list(batch) if isinstance(batch, (list, tuple)) else [convert_ids(i) for i in ids]
+            except TypeError:
+                id_list = [convert_ids(i) for i in ids]
+    return vocab_map, id_list
+
+
+def _read_disk_tokenizer_vocab(checkpoint: str | Path | None) -> dict[str, int] | None:
+    """Read exact `token -> id` vocabulary mapping from on-disk `tokenizer.json` or `vocab.json` if present."""
+    if checkpoint is None:
+        return None
+    root = Path(checkpoint)
+    if not root.is_dir():
+        return None
+    tok_json = root / "tokenizer.json"
+    if tok_json.is_file():
+        doc = loads_strict_json(tok_json.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            model_obj = doc.get("model")
+            raw_v = model_obj.get("vocab") if isinstance(model_obj, dict) else None
+            vocab: dict[str, int] = {}
+            if isinstance(raw_v, dict):
+                for k, v in raw_v.items():
+                    if not isinstance(k, str) or type(v) is not int or v < 0:
+                        raise ValueError(f"{tok_json}: invalid vocabulary entry ({k!r}: {v!r})")
+                    vocab[k] = v
+            elif isinstance(raw_v, list):
+                for idx, entry in enumerate(raw_v):
+                    if isinstance(entry, list) and entry and isinstance(entry[0], str):
+                        vocab[entry[0]] = idx
+            for added in doc.get("added_tokens") or ():
+                if (
+                    isinstance(added, dict)
+                    and isinstance(added.get("content"), str)
+                    and type(added.get("id")) is int
+                    and added["id"] >= 0
+                ):
+                    vocab[added["content"]] = added["id"]
+            if vocab:
+                return vocab
+    vocab_json = root / "vocab.json"
+    if vocab_json.is_file():
+        doc = loads_strict_json(vocab_json.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            vocab = {}
+            for k, v in doc.items():
+                if not isinstance(k, str) or type(v) is not int or v < 0:
+                    raise ValueError(f"{vocab_json}: invalid vocabulary entry ({k!r}: {v!r})")
+                vocab[k] = v
+            added_json = root / "added_tokens.json"
+            if added_json.is_file():
+                added_doc = loads_strict_json(added_json.read_text(encoding="utf-8"))
+                if isinstance(added_doc, dict):
+                    for k, v in added_doc.items():
+                        if isinstance(k, str) and type(v) is int and v >= 0:
+                            vocab[k] = v
+            return vocab
+    return None
+
+
+def _compare_vocab_dicts(base_vocab: dict[str, int], cand_vocab: dict[str, int], *, cand_name: str) -> None:
+    if len(base_vocab) != len(cand_vocab):
+        raise ValueError(
+            f"{cand_name} and the base model have different vocabularies "
+            f"({len(cand_vocab)} and {len(base_vocab)} tokens)"
+        )
+    if base_vocab != cand_vocab:
+        diff_keys = sorted(base_vocab.keys() ^ cand_vocab.keys())
+        if diff_keys:
+            sample = diff_keys[0]
+            where = "base" if sample in base_vocab else cand_name
+            raise ValueError(
+                f"{cand_name} and the base model have mismatched vocabulary tokens (token {sample!r} only in {where})"
+            )
+        bad_tok = next(k for k in sorted(base_vocab) if base_vocab[k] != cand_vocab[k])
+        raise ValueError(
+            f"{cand_name} and the base model have reordered or mismatched token IDs "
+            f"(token {bad_tok!r}: base id {base_vocab[bad_tok]} != candidate id {cand_vocab[bad_tok]})"
+        )
+    base_by_id: dict[int, list[str]] = {}
+    cand_by_id: dict[int, list[str]] = {}
+    for tok_s, tok_i in sorted(base_vocab.items()):
+        base_by_id.setdefault(tok_i, []).append(tok_s)
+    for tok_s, tok_i in sorted(cand_vocab.items()):
+        cand_by_id.setdefault(tok_i, []).append(tok_s)
+    if base_by_id != cand_by_id:
+        bad_id = next(
+            i for i in sorted(base_by_id.keys() | cand_by_id.keys()) if base_by_id.get(i) != cand_by_id.get(i)
+        )
+        raise ValueError(
+            f"{cand_name} and the base model have mismatched token ID mappings at id {bad_id} "
+            f"({base_by_id.get(bad_id)!r} vs {cand_by_id.get(bad_id)!r})"
+        )
+
+
+def verify_vocabulary_alignment(
+    base_tok: Any,
+    cand_tok: Any,
+    *,
+    cand_name: str = "candidate",
+    base_dir: str | Path | None = None,
+    cand_dir: str | Path | None = None,
+) -> None:
+    """Verify exact `token_id <-> token_string` vocabulary alignment between base and candidate models."""
+    b_map, b_list = _extract_tokenizer_vocab_map(base_tok)
+    c_map, c_list = _extract_tokenizer_vocab_map(cand_tok)
+    if (b_map is None) != (c_map is None):
+        raise ValueError(f"{cand_name} and the base model expose incompatible tokenizer vocabularies")
+    if b_map is not None and c_map is not None:
+        _compare_vocab_dicts(b_map, c_map, cand_name=cand_name)
+    if (b_list is None) != (c_list is None):
+        raise ValueError(f"{cand_name} and the base model expose incompatible token ID decoders")
+    if b_list is not None and c_list is not None and b_list != c_list:
+        if len(b_list) != len(c_list):
+            raise ValueError(
+                f"{cand_name} and the base model have different vocabularies ({len(c_list)} and {len(b_list)} tokens)"
+            )
+        bad_id = next(i for i, (bt, ct) in enumerate(zip(b_list, c_list, strict=True)) if bt != ct)
+        raise ValueError(
+            f"{cand_name} and the base model have reordered or mismatched token IDs "
+            f"(id {bad_id}: base {b_list[bad_id]!r} != candidate {c_list[bad_id]!r})"
+        )
+
+    b_disk = _read_disk_tokenizer_vocab(base_dir)
+    c_disk = _read_disk_tokenizer_vocab(cand_dir)
+    if (b_disk is None) != (c_disk is None):
+        raise ValueError(f"{cand_name} and the base model differ in on-disk tokenizer vocabulary files")
+    if b_disk is not None and c_disk is not None:
+        _compare_vocab_dicts(b_disk, c_disk, cand_name=cand_name)
+
+
 def _is_system_role_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
@@ -1110,6 +1274,20 @@ def run_first_token_kl(
         tokenizer.padding_side = "left"
     if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
         tokenizer.pad_token = tokenizer.eos_token
+    for cand_name, _, ckpt_dir in resolved_models:
+        try:
+            cand_tokenizer = _load_tokenizer_or_processor(ckpt_dir, **trc_kwargs)
+        except Exception as exc:
+            raise ValueError(
+                f"{cand_name}: failed to load candidate tokenizer for vocabulary alignment ({exc})"
+            ) from exc
+        verify_vocabulary_alignment(
+            tokenizer,
+            cand_tokenizer,
+            cand_name=cand_name,
+            base_dir=resolved_base,
+            cand_dir=ckpt_dir,
+        )
     if Path(resolved_base).is_dir() and (Path(base).is_dir() or check_weight_files(resolved_base)):
         model, base_weights, base_info = _load_local(resolved_base)
     else:

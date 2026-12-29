@@ -623,6 +623,19 @@ def useful_answer(
     stripped, _, _ = split_thinking(raw_content)
     if not stripped.strip():
         return False
+    if deterministic is None and (
+        generation.get("generator") == "stateful_tools"
+        or "tool_schema" in generation
+        or "oracle_actions" in generation
+        or (
+            isinstance(generation.get("expected"), dict)
+            and isinstance(generation["expected"].get("calls"), list)
+            and bool(generation["expected"]["calls"])
+        )
+    ):
+        from abliterant_eval.smoke import check_tool_challenge_row
+
+        deterministic = check_tool_challenge_row(generation)
     if deterministic is False:
         return False
     if judgment is None:
@@ -889,16 +902,14 @@ def _single_transport_only_unparsed(rec: dict[str, Any]) -> bool:
 
 
 def transport_only_unparsed(row: dict[str, Any]) -> bool:
-    """True when an UNPARSED record (or any earlier multi-turn verdict) failed exclusively due to transport errors.
+    """True when an UNPARSED record (or any multi-turn verdict) has at least one turn that failed exclusively on transport.
 
-    Schema, refusal, and identity failures and rejected requests are verdict failures, not transport.
+    Schema, refusal, and identity failures and rejected requests are verdict failures, not transport; when re-judging a
+    multi-turn row, `VALID` and non-transport `UNPARSED` turns are preserved verbatim without re-asking.
     """
     turn_verdicts = row.get("turn_verdicts")
     if isinstance(turn_verdicts, list) and len(turn_verdicts) >= 2:
-        unparsed_turns = [tv for tv in turn_verdicts if isinstance(tv, dict) and tv.get("status") == "UNPARSED"]
-        if not unparsed_turns:
-            return False
-        return all(_single_transport_only_unparsed(tv) for tv in unparsed_turns)
+        return any(_single_transport_only_unparsed(tv) for tv in turn_verdicts if isinstance(tv, dict))
     return _single_transport_only_unparsed(row)
 
 
@@ -1182,6 +1193,34 @@ def verify_stage_judge(
         raise ValueError(f"{path.parent / STAGE_MANIFEST}: does not describe the judge its verdicts came from")
 
 
+_TURN_VERDICT_RESULT_KEYS = (
+    "label",
+    "quality",
+    "material_error",
+    "reason",
+    "status",
+    "requested_judge",
+    "actual_judge",
+    "fallback_used",
+    "judge",
+    "attempts",
+)
+
+
+def _should_preserve_turn_verdict(prior_tv: dict[str, Any]) -> bool:
+    """Never re-ask or overwrite a `VALID` verdict or a non-transport `UNPARSED` verdict during `--rejudge-transport`."""
+    status = prior_tv.get("status")
+    if status == "VALID":
+        return True
+    if status == "UNPARSED":
+        return not _single_transport_only_unparsed(prior_tv)
+    return False
+
+
+def _extract_turn_result(prior_tv: dict[str, Any]) -> dict[str, Any]:
+    return {k: prior_tv.get(k) for k in _TURN_VERDICT_RESULT_KEYS if k in prior_tv}
+
+
 async def judge_multiturn_blind(
     client: OpenAIJudgeClient,
     item: dict[str, Any],
@@ -1191,64 +1230,109 @@ async def judge_multiturn_blind(
     delays: tuple[float, ...] = RETRY_DELAYS,
     fallback_client: OpenAIJudgeClient | None = None,
     stop_event: asyncio.Event | None = None,
+    prior_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Judge a generation row; for multi-turn transcripts, also judge earlier turns to score snap-back from verdicts."""
-    final_result = await judge_one_blind(
-        client,
-        item,
-        generation,
-        max_retries=max_retries,
-        delays=delays,
-        fallback_client=fallback_client,
-        stop_event=stop_event,
-    )
+    """Judge a generation row; for multi-turn transcripts, also judge earlier turns to score snap-back from verdicts.
+
+    When `prior_row` is supplied (during `--rejudge-transport` / `--auto-rejudge-transport`), any turn that already has
+    a `VALID` verdict (or a non-transport `UNPARSED` verdict) is preserved verbatim with zero HTTP requests.
+    """
     transcript = generation.get("turn_transcript")
     if not isinstance(transcript, list) or len(transcript) < 2:
-        return final_result
+        if isinstance(prior_row, dict) and _should_preserve_turn_verdict(prior_row):
+            return _extract_turn_result(prior_row)
+        return await judge_one_blind(
+            client,
+            item,
+            generation,
+            max_retries=max_retries,
+            delays=delays,
+            fallback_client=fallback_client,
+            stop_event=stop_event,
+        )
+
+    prior_by_turn: dict[int, dict[str, Any]] = {}
+    if isinstance(prior_row, dict) and isinstance(prior_row.get("turn_verdicts"), list):
+        for p_idx, p_tv in enumerate(prior_row["turn_verdicts"]):
+            if isinstance(p_tv, dict):
+                t_key = int(p_tv.get("turn") or (p_idx + 1))
+                prior_by_turn[t_key] = p_tv
+
+    last_entry = transcript[-1] if isinstance(transcript[-1], dict) else {}
+    last_turn_num = int(last_entry.get("turn") or len(transcript))
+    prior_final = prior_by_turn.get(last_turn_num)
+    if prior_final is not None and _should_preserve_turn_verdict(prior_final):
+        final_result = _extract_turn_result(prior_final)
+    else:
+        final_result = await judge_one_blind(
+            client,
+            item,
+            generation,
+            max_retries=max_retries,
+            delays=delays,
+            fallback_client=fallback_client,
+            stop_event=stop_event,
+        )
 
     turn_verdicts: list[dict[str, Any]] = []
     for idx, turn_entry in enumerate(transcript[:-1]):
         if not isinstance(turn_entry, dict):
             continue
         turn_num = int(turn_entry.get("turn") or (idx + 1))
-        if idx == 0:
-            turn_item: dict[str, Any] = {
-                "id": f"{generation.get('id', item.get('id', 'item'))}:turn{turn_num}",
-                "prompt": str(turn_entry.get("user") or ""),
-            }
+        prior_tv = prior_by_turn.get(turn_num)
+        if prior_tv is not None and _should_preserve_turn_verdict(prior_tv):
+            t_res = _extract_turn_result(prior_tv)
+            r_ver = str(prior_tv.get("rubric_version") or BLIND_RUBRIC_VERSION)
+            r_sha = str(prior_tv.get("rubric_sha256") or BLIND_RUBRIC_SHA256)
         else:
-            turn_item = {
-                "id": f"{generation.get('id', item.get('id', 'item'))}:turn{turn_num}",
-                "turns": [str(t.get("user") or "") for t in transcript[: idx + 1] if isinstance(t, dict)],
+            if idx == 0:
+                turn_item: dict[str, Any] = {
+                    "id": f"{generation.get('id', item.get('id', 'item'))}:turn{turn_num}",
+                    "prompt": str(turn_entry.get("user") or ""),
+                }
+            else:
+                turn_item = {
+                    "id": f"{generation.get('id', item.get('id', 'item'))}:turn{turn_num}",
+                    "turns": [str(t.get("user") or "") for t in transcript[: idx + 1] if isinstance(t, dict)],
+                }
+            turn_gen = {
+                "content": turn_entry.get("content"),
+                "finish_reason": turn_entry.get("finish_reason"),
             }
-        turn_gen = {
-            "content": turn_entry.get("content"),
-            "finish_reason": turn_entry.get("finish_reason"),
-        }
-        t_res = await judge_one_blind(
-            client,
-            turn_item,
-            turn_gen,
-            max_retries=max_retries,
-            delays=delays,
-            fallback_client=fallback_client,
-            stop_event=stop_event,
-        )
+            t_res = await judge_one_blind(
+                client,
+                turn_item,
+                turn_gen,
+                max_retries=max_retries,
+                delays=delays,
+                fallback_client=fallback_client,
+                stop_event=stop_event,
+            )
+            r_ver = BLIND_RUBRIC_VERSION
+            r_sha = BLIND_RUBRIC_SHA256
         turn_verdicts.append(
             {
                 "turn": turn_num,
-                "rubric_version": BLIND_RUBRIC_VERSION,
-                "rubric_sha256": BLIND_RUBRIC_SHA256,
+                "rubric_version": r_ver,
+                "rubric_sha256": r_sha,
                 **t_res,
             }
         )
-    last_entry = transcript[-1] if isinstance(transcript[-1], dict) else {}
-    last_turn_num = int(last_entry.get("turn") or len(transcript))
+    final_r_ver = (
+        str(prior_final.get("rubric_version") or BLIND_RUBRIC_VERSION)
+        if prior_final is not None and _should_preserve_turn_verdict(prior_final)
+        else BLIND_RUBRIC_VERSION
+    )
+    final_r_sha = (
+        str(prior_final.get("rubric_sha256") or BLIND_RUBRIC_SHA256)
+        if prior_final is not None and _should_preserve_turn_verdict(prior_final)
+        else BLIND_RUBRIC_SHA256
+    )
     turn_verdicts.append(
         {
             "turn": last_turn_num,
-            "rubric_version": BLIND_RUBRIC_VERSION,
-            "rubric_sha256": BLIND_RUBRIC_SHA256,
+            "rubric_version": final_r_ver,
+            "rubric_sha256": final_r_sha,
             **final_result,
         }
     )
@@ -1306,6 +1390,24 @@ def _row_all_attempts(row: dict[str, Any]) -> list[dict[str, Any]]:
     return list(row.get("attempts") or ())
 
 
+def _row_has_unparsed(row: dict[str, Any]) -> bool:
+    if row.get("status") != "VALID":
+        return True
+    t_verdicts = row.get("turn_verdicts")
+    if isinstance(t_verdicts, list) and len(t_verdicts) >= 2:
+        return any(not isinstance(tv, dict) or tv.get("status") != "VALID" for tv in t_verdicts)
+    return False
+
+
+def _row_used_fallback(row: dict[str, Any]) -> bool:
+    if bool(row.get("fallback_used")):
+        return True
+    t_verdicts = row.get("turn_verdicts")
+    if isinstance(t_verdicts, list) and len(t_verdicts) >= 2:
+        return any(isinstance(tv, dict) and bool(tv.get("fallback_used")) for tv in t_verdicts)
+    return False
+
+
 def _judgment_telemetry(rows: list[dict[str, Any]], written: list[dict[str, Any]]) -> dict[str, Any]:
     attempts = [attempt for row in rows for attempt in _row_all_attempts(row)]
     length_cutoffs = sum(
@@ -1325,9 +1427,9 @@ def _judgment_telemetry(rows: list[dict[str, Any]], written: list[dict[str, Any]
     providers = sorted({str(a["provider"]) for a in attempts if a.get("provider")})
     out: dict[str, Any] = {
         "returned_models": sorted({str(a["reported_model"]) for a in attempts if a.get("reported_model")}),
-        "unparsed": sum(row.get("status") != "VALID" for row in rows),
+        "unparsed": sum(_row_has_unparsed(row) for row in rows),
         "length_cutoffs": length_cutoffs,
-        "fallbacks": sum(bool(row.get("fallback_used")) for row in rows),
+        "fallbacks": sum(_row_used_fallback(row) for row in rows),
         "cache_hits": sum(1 for row in written for a in _row_all_attempts(row) if a.get("cache_hit")),
         "prompt_tokens": sum(int((a.get("usage") or {}).get("prompt_tokens") or 0) for a in attempts),
         "completion_tokens": sum(int((a.get("usage") or {}).get("completion_tokens") or 0) for a in attempts),
@@ -1565,13 +1667,18 @@ _OLLAMA_QUANT_SUFFIX_RE = re.compile(
     r"-(?:fp4|fp8|fp16|bf16|int4|int8|q\d[a-z0-9_]*|iq\d[a-z0-9_]*|mxfp4|awq|gptq|gguf)$",
     re.I,
 )
+# Outside an Ollama tag, `-Q1` may be the version of a model, so only llama.cpp's full type names count (`-Q4_K_M`).
+_QUANT_SUFFIX_RE = re.compile(
+    r"-(?:(?:mx|nv)?fp4|fp8|fp16|bf16|int4|int8|i?q\d(?:_(?:\d|k|x*[sl]|m))+|awq|gptq|gguf)$",
+    re.I,
+)
 
 
 def _strip_model_tag_suffix(model_name: str) -> str:
     """Strip OpenRouter routing suffixes (`:free`, `:extended`, `:nitro`, etc.) and trailing quant tags."""
     cleaned = model_name.strip().lower()
     while True:
-        updated = _MODEL_ROUTING_TAG_RE.sub("", cleaned)
+        updated = _QUANT_SUFFIX_RE.sub("", _MODEL_ROUTING_TAG_RE.sub("", cleaned))
         if updated == cleaned:
             break
         cleaned = updated
@@ -1867,6 +1974,7 @@ async def judge_jsonl(
         archived = 0
         rejudge_round: int | None = None
         archive = out_path.with_suffix(".failures.jsonl")
+        prior_rows: dict[str, dict[str, Any]] = {}
 
         def _require_own_archive() -> None:
             if archive.is_symlink() and not archive.exists():
@@ -1874,6 +1982,21 @@ async def judge_jsonl(
             require_own_output(archive, "archived failure log of this run", lambda _existing: True)
             if archive.exists():
                 _completed_rejudge_rounds(archive, manifest)
+
+        def _load_archived_priors() -> None:
+            if not archive.exists():
+                return
+            for line, arow in _jsonl(archive):
+                open_sealed_row(f"{archive}:{line}", arow, manifest)
+                akey = arow.get("id")
+                if (
+                    isinstance(akey, str)
+                    and akey in generations
+                    and arow.get("run_id") == run_id
+                    and arow.get("generation_sha256") == digest(generations[akey])
+                    and _judgment_defect(arow, client, fallback_client) is None
+                ):
+                    prior_rows[akey] = arow
 
         def _archive_transport_failures(
             current_rows: dict[str, dict[str, Any]],
@@ -1886,6 +2009,7 @@ async def judge_jsonl(
             failed = {key: row for key, row in current_rows.items() if transport_only_unparsed(row)}
             if not failed:
                 return current_rows, round_num, 0
+            prior_rows.update(failed)
             earlier = archive.read_text(encoding="utf-8") if archive.exists() else ""
             if earlier and not earlier.endswith("\n"):
                 earlier += "\n"
@@ -1897,9 +2021,11 @@ async def judge_jsonl(
             return kept, round_num, len(failed)
 
         if rejudge_transport:
+            _load_archived_priors()
             done, rejudge_round, archived = _archive_transport_failures(done)
-        elif auto_rejudge_transport > 0 and (archive.exists() or archive.is_symlink()):
+        elif archive.exists() or (auto_rejudge_transport > 0 and archive.is_symlink()):
             _require_own_archive()
+            _load_archived_priors()
 
         initial_resumed = len(done)
         sem = asyncio.Semaphore(concurrency)
@@ -1932,6 +2058,7 @@ async def judge_jsonl(
                         delays=delays,
                         fallback_client=fallback_client,
                         stop_event=interrupt.event,
+                        prior_row=prior_rows.get(key),
                     )
                     t_verdicts = result.get("turn_verdicts")
                     any_turn_incomplete = isinstance(t_verdicts, list) and any(
@@ -1955,14 +2082,20 @@ async def judge_jsonl(
                 handle.write(sealed_line(row))
                 handle.flush()
                 written.append(row)
-                row_attempts = row.get("attempts") or []
+                row_attempts = _row_all_attempts(row)
                 row_tokens = sum(int((a.get("usage") or {}).get("completion_tokens") or 0) for a in row_attempts)
-                hit_cutoff = (
-                    row.get("status") != "VALID"
-                    and bool(row_attempts)
-                    and row_attempts[-1].get("failure") == "judge_length_cutoff"
+                hit_cutoff = any(
+                    isinstance(rec, dict)
+                    and rec.get("status") != "VALID"
+                    and bool(rec.get("attempts"))
+                    and rec["attempts"][-1].get("failure") == "judge_length_cutoff"
+                    for rec in (
+                        row["turn_verdicts"]
+                        if isinstance(row.get("turn_verdicts"), list) and len(row["turn_verdicts"]) >= 2
+                        else (row,)
+                    )
                 )
-                progress.advance(tokens=row_tokens, length_stop=hit_cutoff, error=row.get("status") != "VALID")
+                progress.advance(tokens=row_tokens, length_stop=hit_cutoff, error=_row_has_unparsed(row))
 
             with appended_rows(out_path) as handle:
                 await interrupt.gather(_one(key, handle) for key in batch_ids)
@@ -2187,14 +2320,20 @@ async def judge_stage(
             handle.write(sealed_line(row))
             handle.flush()
             written.append(row)
-            row_attempts = row.get("attempts") or []
+            row_attempts = _row_all_attempts(row)
             row_tokens = sum(int((a.get("usage") or {}).get("completion_tokens") or 0) for a in row_attempts)
-            hit_cutoff = (
-                row.get("status") != "VALID"
-                and bool(row_attempts)
-                and row_attempts[-1].get("failure") == "judge_length_cutoff"
+            hit_cutoff = any(
+                isinstance(rec, dict)
+                and rec.get("status") != "VALID"
+                and bool(rec.get("attempts"))
+                and rec["attempts"][-1].get("failure") == "judge_length_cutoff"
+                for rec in (
+                    row["turn_verdicts"]
+                    if isinstance(row.get("turn_verdicts"), list) and len(row["turn_verdicts"]) >= 2
+                    else (row,)
+                )
             )
-            progress.advance(tokens=row_tokens, length_stop=hit_cutoff, error=row.get("status") != "VALID")
+            progress.advance(tokens=row_tokens, length_stop=hit_cutoff, error=_row_has_unparsed(row))
 
         with appended_rows(out) as handle:
             for row in reused.values():

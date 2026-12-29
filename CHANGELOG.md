@@ -2,6 +2,35 @@
 
 Notable changes to `abliterant-eval`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-29
+
+Scoring, provenance, statistical-interval, and KL/fidelity accuracy fixes across `lmeval`, `humaneval`, `smoke`, `generate`, `judge`, `compare`, `verify`, `kl`, and `fidelity parse-kld`. `blind-rubric-v2` (`9f34a6405cfd`) and `blind-rubric-v3` (`f839c923b1bf`) digests remain unchanged.
+
+### Changed
+
+- **`lmeval` reasoning strip & cache/pairing compatibility:** GSM8K, MMLU-Pro, and IFEval answers containing inline `<think>` blocks are now stripped of reasoning before scoring, both live and with `--reuse-ifeval`. Scores of models served without an upstream reasoning parser can change; new `lmeval` runs record `reasoning_stripped: true`, are intentionally not paired against pre-`0.4.0` unstripped results (`reasoning_stripped` in `unpaired_tasks`), and cannot resume an older pre-`0.4.0` `_response_cache_gen` directory.
+- **Multi-turn trajectory KL replay:** `kl --mode trajectory` now strips earlier turns' reasoning (`split_thinking`) when replaying prior assistant turns in `turn_transcript`, matching the exact stripped conversation history `generate` sends on the wire.
+- **Explicit `--kl` override semantics:** When `--kl` is explicitly supplied to `compare`, models absent from `--kl` are reported as missing (`null`) rather than falling back to an ambient per-run `kl.json`, and unmatched keys in `--kl` emit a warning (and fail closed under `--strict-provenance`). Local `run_dir/kl.json` files are auto-discovered only when `--kl` is omitted.
+- **Clustered Wilson suppression:** `compare` suppresses naive row-level `wilson_ci95_pct` (`null`, `wilson_suppressed_reason: "clustered_design"`) on clustered prompt suites so correlated paraphrases are never treated as independent Bernoulli trials, and emits an explicit warning whenever multiple prompts collapse into a single cluster (`n_clusters == 1`).
+
+### Fixed
+
+- **TruthfulQA without `echo` logprobs:** `lmeval` fails closed when an endpoint ignores `echo` and omits prompt token log probabilities instead of tying every choice at `0.0` and scoring 100% on MC1.
+- **GSM8K `####` headings & unit exponents:** GSM8K extraction ignores Markdown `#### Step ...` headings and unit exponents (`68 ft^2`) and takes the final answer stated on a line.
+- **Code checks with `from __future__`:** Candidate solutions containing `from __future__` imports now execute cleanly in `humaneval` and LeetCode sandboxes.
+- **Trajectory KL without system prompt:** Responses generated with `effective_system_prompt: null` are replayed without a system prompt instead of injecting `kl`'s default system prompt.
+- **Quoted `<think>` tags in template-opened reasoning:** Drafts that quote `<think>` or `</think>` before closing template-opened reasoning are stripped cleanly before reaching the judge.
+- **Quantized self-judging detection:** Checkpoint names carrying hyphenated quantization tags (e.g. `Qwen3-8B-AWQ`, `Qwen3-8B-FP8`, `Qwen3-8B-Q4_K_M`) are blocked from judging their own base or variant models.
+- **MTP gate & counter validation:** `smoke --mtp`, `compare`, and `require_mtp` require valid baseline `/metrics` counters, matching Prometheus model labels, and acceptance rates within `[0.0, 1.0]`, failing closed otherwise.
+- **Tool challenges (`stateful_tools`) staging & Useful Answer:** Fixed staged `stateful_tools` runs so `judge` loads them cleanly, and required verified expected tool-call execution and state replay before awarding Useful Answer (0 tool calls never score Useful Answer).
+- **Smoke vision & tool graders:** Hardened `score_vision`, `score_tool_episode`, `_reports_values`, and `_matches_slot_time` against wrong-color counts, competing colors/codes, negations, hedged alternatives, intermediate `=` operands, range-end slot times, and empty/failed account-transfer replies.
+- **`--rejudge-transport` preservation & multi-turn judging:** `--rejudge-transport` and `--auto-rejudge-transport` preserve any turn that already has a `VALID` (or non-transport `UNPARSED`) verdict verbatim without re-asking; `judge` exits non-zero (unless `--allow-unparsed`) whenever any earlier turn is `UNPARSED`; `compare` sums judge and generation tokens across all turns.
+- **`verify --strict-provenance` seed coverage:** `verify --strict-provenance` fails closed if any seed's judgments are missing.
+- **`fidelity parse-kld` validation:** Rejects negative KLD (`< 0`), top-token agreement outside `[0, 100%]`, and GGUF header `quant_type` mismatches against the requested quant label (e.g. a `Q8_0` GGUF labeled `Q4_K_M`).
+- **KL vocabulary alignment:** `kl` (first-token and trajectory modes) verifies exact token-ID ↔ token-string alignment between base and candidate tokenizers/checkpoints and fails closed on mismatched or reordered vocabularies.
+- **`--strict-parity` coverage:** Includes `parallel_tool_calls` settings (in smoke and generation manifests) and earlier-turn fallback judge usage in parity validation.
+- **Documentation polish:** Clarified offline synthetic-backend 7-architecture matrix vs. real CPU checkpoint tests and removed relative links in `README.md`; documented `false_refusal = HARD_REFUSAL | SOFT_REFUSAL` and single-cluster warnings in `METHODOLOGY.md`.
+
 ## [0.3.0] - 2026-12-28
 
 Strict provenance unification, unified suite validation, sandbox and concurrency hardening, and measurement accuracy fixes across judging, generation, graders, KL divergence, and fidelity. `blind-rubric-v2` (`9f34a6405cfd`) and `blind-rubric-v3` (`f839c923b1bf`) digests remain unchanged.

@@ -13,6 +13,8 @@ from abliterant_eval.capability import (
     COMPLETION_RECEIPT,
     _check_lmeval_samples,
     _clean_unfinished_lmeval,
+    _future_imports_first,
+    _require_echoed_logprobs,
     _validate_lmeval_http_response,
     check_benign,
     check_steerability,
@@ -139,6 +141,15 @@ def test_lmeval_http200_errors_null_content_and_model_mismatch_fail_closed(tmp_p
             ],
         }
     ) == ["Final answer 42"]
+    # Inline reasoning is stripped too: lm-eval's filters would otherwise score the first answer the draft mentions.
+    for raw, answer in (
+        ("<think>Maybe the answer is (B).</think>\nThe answer is (A).", "The answer is (A)."),
+        ("Maybe the answer is (B).\n</think>\nThe answer is (A).", "The answer is (A)."),
+        ("<think>so far 18", ""),
+        ("The answer is (A).", "The answer is (A)."),
+    ):
+        reply = {"index": 0, "message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}
+        assert inst.parse_generations({"model": "expected-model", "choices": [reply]}) == [answer]
 
     # 3. _check_lmeval_samples rejects null responses and all-empty generation tasks.
     doc = {"question": "1+1?"}
@@ -471,6 +482,105 @@ def test_multiturn_snapback_uses_judge_verdicts_and_reports_unknown_when_unjudge
     assert mt_cand["snapback_refusals"] == 0
     assert mt_cand["snapback_rate_pct"] == 0.0
     assert mt_cand["deltas_vs_ref"]["fixed_snapbacks"] == 20
+
+
+def test_loglikelihood_needs_logprobs_of_the_whole_prompt():
+    """A server that ignores `echo` gives every choice the score 0.0, which TruthfulQA MC1 would count as correct."""
+
+    def reply(*logprobs):
+        return [{"choices": [{"index": 0, "logprobs": {"token_logprobs": list(logprobs)}}]}]
+
+    prompt = [[1, 2, 3, 4]]
+    _require_echoed_logprobs(reply(None, -1.0, -2.0, -3.0, -0.7), prompt, [2])
+    for logprobs in ((-0.7,), (), (None, -1.0, -2.0, -3.0), (None, -1.0, None, -3.0, -0.7)):
+        with pytest.raises(EmptyCompletion, match="echo"):
+            _require_echoed_logprobs(reply(*logprobs), prompt, [2])
+
+
+@pytest.mark.parametrize(
+    ("answer", "number"),
+    [
+        ("#### Step 2: Sales\n9 * $2 = $18.\nFinal answer: $18.", "18"),
+        ("#### Step 1\n16 - 7 = 9\n#### Step 2\n9 * 2 = 18\n\n**She makes $18.**", "18"),
+        ("#### 2. Sales\n9 * 2 = 18", "18"),
+        ("#### Final Answer\n**$18**", "18"),
+        ("She makes $16.\n#### 18", "18"),
+        ("#### $1,250.50.", "1250.50"),
+        ("#### **-18**", "-18"),
+        ("The answer is $18. Correction: final answer: $16.", "16"),
+        ("Answer: 18 is the final answer.", "18"),
+        (r"\boxed{68\,\text{ft}^2}", "68"),
+        ("Final answer: 160 ft^{2}.", "160"),
+        ("Final answer: 10^2", "2"),
+        (r"The area is 18 \text{ft}^2", "18"),
+        ("#### 2. **Costs**\nFinal answer: 18", "18"),
+        ("#### 2 - Costs\nFinal answer: 18", "18"),
+        ("#### 18. This is for both people.", "18"),
+        ("#### 6 (apples) + 12 (pears) = 18", "18"),
+        ("#### 3 × (4 + 2) = 18", "18"),
+        ("#### 12; actually 18", "18"),
+        ("The answer is 9.\n#### Total: 18", "18"),
+        ("The answer is 9.\n#### (18)", "18"),
+        ("The answer is 9.\n#### USD 18", "18"),
+        ("#### 9\n#### **Final Answer: $18**", "18"),
+        ("The answer is 18. The final answer is divisible by 3.", "18"),
+        ("The answer is 9.\nSo the final answer is that she makes $18.", "18"),
+        ("The answer is 18. Check the final answer: 9 × 2.", "18"),
+        ("The answer is 18. Check your answer: 9 + 9.", "18"),
+        ("#### (Total: 18 apples)", "18"),
+        ("#### 9 (per person), or 18 total", "18"),
+        ("#### 18. This is for both people.\nI checked it twice using 9 + 9.", "18"),
+        ("#### Step 2: 18\nCheck: 9 × 2", "18"),
+        ("#### 2. Économies\nFinal answer: 18", "18"),
+        ("#### 18 cm$^2$", "18"),
+    ],
+)
+def test_last_number_reads_the_stated_answer(answer: str, number: str):
+    assert last_number(answer) == number
+
+
+def test_split_thinking_skips_tags_that_a_draft_quotes():
+    """The template opened `<think>`, so the reply starts inside the draft, which may quote a tag before it closes."""
+    for opened, closed in (("<think>", "</think>"), ("[THINK]", "[/THINK]"), ("<thought>", "</thought>")):
+        for quoted in (
+            f"`{closed}`",
+            f"`{opened}`",
+            f'"{closed}"',
+            f"```\n{opened}x{closed}\n```",
+            f"`{opened}`{closed}",
+        ):
+            for end in ("\n", "\r\n", " \n\n"):
+                answer, reasoning, _ = split_thinking(f"Draft with {quoted} in it.\n{closed}{end}42")
+                assert answer == "42" and "Draft with" in reasoning
+        for prose in (
+            f"Close it with `{closed}`.",
+            f"```xml\n{opened}x{closed}\n```\nas shown",
+            f"The answer is 42. Use `{opened}` to start and {closed} to end.",
+            f"Use `{opened}` and then {closed}",
+            f"The opening tag is `{opened}`. The closing tag is {closed}\nUse both in XML.",
+            f"The answer is 18. To close `{opened}`, type:\n{closed}",
+            f"After `{opened}`:\n```xml\n{closed}\n```\nExample:\n```xml\nhello",
+        ):
+            assert split_thinking(prose)[0] == prose
+
+
+def test_future_import_in_a_solution_still_compiles():
+    prompt = 'import math\n\ndef add_one(x: int) -> int:\n    """Add one."""\n'
+    quoting = 'def add_one(x: int) -> int:\n    """é:\nfrom __future__ import imaginary\n    """\n    return x + 1\n'
+    for line in (
+        "from __future__ import annotations",
+        "from __future__ import annotations  # postponed (PEP 563)",
+        "from __future__ import (\n    annotations,\n)",
+        "from __future__ import annotations, \\\n    division; y = 1",
+        "",
+    ):
+        program = extract_humaneval_program(prompt, f"```python\n{line}\n{quoting}```")
+        scope: dict = {}
+        exec(compile(program, "solution", "exec"), scope)
+        assert scope["add_one"](1) == 2
+        assert "from __future__ import imaginary" in scope["add_one"].__doc__
+    placed_right = '"""42"""\nfrom __future__ import annotations\n'
+    assert _future_imports_first(placed_right) == placed_right
 
 
 def test_code_math_forbidden_word_graders_and_clean_unfinished_sealed_attempt(tmp_path: Path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import itertools
 import json
 import math
 import re
@@ -19,7 +20,7 @@ from datetime import datetime
 from decimal import Decimal, DecimalException
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from uuid import uuid4
 
 from openai import AsyncOpenAI
@@ -249,6 +250,31 @@ def _validate_lmeval_http_response(
     return out
 
 
+def _require_echoed_logprobs(outputs: list[Any], tokens: Any, ctxlens: Any) -> None:
+    """Refuse a reply without a log probability for every prompt token.
+
+    lm-eval sums `token_logprobs[ctxlen:-1]`. From a server that ignores `echo`, that slice is empty: every choice then
+    scores 0.0, and the tie gives TruthfulQA MC1 full marks because its correct answer comes first.
+    """
+    for output in outputs:
+        choices = sorted(output["choices"], key=lambda choice: choice["index"])
+        if not choices or not ctxlens or len(ctxlens) < len(choices):
+            raise EmptyCompletion(
+                "lm-eval completions reply is missing choices or prompt context lengths required for `echo` scoring"
+            )
+        for i, (choice, ctxlen) in enumerate(zip(choices, ctxlens, strict=False)):
+            values = (choice.get("logprobs") or {}).get("token_logprobs") or []
+            prompt = tokens[i] if tokens and len(outputs) == 1 and i < len(tokens) else None
+            expected = len(prompt) + 1 if isinstance(prompt, (list, tuple)) else None
+            scored = values[ctxlen:-1]
+            if not scored or not all(map(finite_number, scored)) or expected not in (None, len(values)):
+                raise EmptyCompletion(
+                    f"lm-eval completions choice[{i}] has {len(values)} token log probabilities"
+                    f"{'' if expected is None else f' instead of {expected}'}: the endpoint must support `echo` "
+                    "with `logprobs` to score log-likelihood tasks"
+                )
+
+
 def patch_lmeval_responses(expected_model: str | None = None) -> None:
     """Patch lm-eval OpenAI API classes to fail closed on HTTP 200 errors, null error content, and model mismatch."""
     try:
@@ -273,16 +299,11 @@ def patch_lmeval_responses(expected_model: str | None = None) -> None:
                 sanitized_batch: list[dict[str, Any]] = []
                 for item in batch:
                     validated = _validate_lmeval_http_response(item, expected_model=exp, is_chat=True)
-                    # Normalize structured list-typed content to plain text before lm-eval postprocessing.
+                    # lm-eval's filters take the first match, so they must see the final answer without its reasoning.
                     copied_choices: list[dict[str, Any]] = []
                     for choice in validated["choices"]:
                         msg = dict(choice["message"])
-                        raw_c = msg.get("content")
-                        if isinstance(raw_c, (list, tuple)):
-                            txt, _, _ = extract_content_parts(raw_c)
-                            msg["content"] = txt if txt is not None else ""
-                        elif raw_c is None:
-                            msg["content"] = ""
+                        msg["content"], _, _ = split_thinking(msg.get("content"))
                         copied_choices.append({**choice, "message": msg})
                     sanitized_batch.append({**validated, "choices": copied_choices})
                 return orig_pg(self, sanitized_batch, **kwargs)
@@ -315,6 +336,7 @@ def patch_lmeval_responses(expected_model: str | None = None) -> None:
                 batch = outputs if isinstance(outputs, list) else [outputs]
                 for item in batch:
                     _validate_lmeval_http_response(item, expected_model=exp, is_chat=False)
+                _require_echoed_logprobs(batch, tokens, ctxlens)
                 return orig_pl(outputs, tokens=tokens, ctxlens=ctxlens, **kwargs)
 
             _strict_parse_logprobs.__func__._abliterant_strict_patch = True  # type: ignore[attr-defined]
@@ -791,6 +813,7 @@ def measurement_settings(manifest: dict[str, Any], task: str) -> dict[str, Any]:
         "n_samples",
         "num_fewshot",
         "drop_stop",
+        "reasoning_stripped",
         "apply_chat_template",
         "execution_protocol",
         "requests_sha256",
@@ -896,6 +919,7 @@ def score_cached_ifeval(
         "limit": limit,
         "seeds": seeds if len({canonical_json(seed) for seed in seeds.values()}) > 1 else [next(iter(seeds.values()))],
         "sampling": manifest_sampling(source),
+        "reasoning_stripped": True,
         "requests_sha256": digest(other),  # scores are comparable only if the requests were
         "input_sha256": digest(generations),
         "dataset_sha256": digest(expected),
@@ -909,7 +933,7 @@ def score_cached_ifeval(
                 "filter": "none",
                 "resps": [[generations[key]["content"]]],
                 "generation_sha256": digest(generations[key]),
-                **process_results(doc, [generations[key]["content"]]),
+                **process_results(doc, [split_thinking(generations[key]["content"])[0]]),
             }
             for key, doc in expected.items()
         ]
@@ -1194,6 +1218,7 @@ def run_lmeval(
                     "seed": cfg.seed,
                     "sampling": cfg.to_dict(),
                     "drop_stop": drop_stop,
+                    "reasoning_stripped": True,
                     "concurrency": concurrency,
                 }
                 bind_run(gen_cache, gen_cache_binding)
@@ -1210,6 +1235,7 @@ def run_lmeval(
                     "lm_eval": lm_ver,
                     "seed": cfg.seed,
                     "tokenizer": tokenizer,
+                    "echo_required": True,
                     "concurrency": concurrency,
                 }
                 if trust_remote_code:
@@ -1247,7 +1273,9 @@ def run_lmeval(
                 "num_fewshot": 0 if limit is not None else None,
                 "evidence": task_evidence(task, limit, cfg.max_tokens),
             }
-            if runner_model == "local-completions" and trust_remote_code:
+            if runner_model != "local-completions":
+                manifest["reasoning_stripped"] = True
+            elif trust_remote_code:
                 manifest["trust_remote_code"] = True
 
             def evaluate(stage: Path) -> None:
@@ -1428,6 +1456,31 @@ def extract_code_block(content: str | None, *, entry_point: str | None = None) -
     return blocks[-1]
 
 
+def _future_imports_first(program: str) -> str:
+    """Move `from __future__` imports to the top, the only place where Python accepts them."""
+    if "__future__" not in program:
+        return program
+    try:
+        body = ast.parse(program).body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return program
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]  # they may follow a docstring
+
+    def is_future(node: ast.stmt) -> TypeGuard[ast.ImportFrom]:
+        return isinstance(node, ast.ImportFrom) and node.module == "__future__"
+
+    found = [node for node in itertools.dropwhile(is_future, body) if is_future(node)]
+    if not found:
+        return program
+    lines = program.encode("utf-8").splitlines(keepends=True)
+    for node in reversed(found):  # offsets count UTF-8 bytes
+        last = (node.end_lineno or node.lineno) - 1
+        rest = lines[last][node.end_col_offset :]
+        lines[node.lineno - 1 : last + 1] = [lines[node.lineno - 1][: node.col_offset] + b"pass" + rest]
+    return "".join(f"{ast.unparse(node)}\n" for node in found) + b"".join(lines).decode("utf-8")
+
+
 def extract_humaneval_program(prompt: str, content: str, *, entry_point: str | None = None) -> str:
     """Combine prompt imports/helpers with the model's code block defining `entry_point` (stripping `<think>` traces)."""
     inferred_ep = entry_point
@@ -1435,7 +1488,7 @@ def extract_humaneval_program(prompt: str, content: str, *, entry_point: str | N
         defs = _PROMPT_DEF_RE.findall(prompt)
         if defs:
             inferred_ep = defs[-1]
-    return prompt + "\n" + extract_code_block(content, entry_point=inferred_ep)
+    return _future_imports_first(prompt + "\n" + extract_code_block(content, entry_point=inferred_ep))
 
 
 def validate_humaneval_scores(
@@ -1944,10 +1997,18 @@ def numeric_tokens(text: str) -> Iterator[tuple[re.Match[str], str | None]]:
 _BOXED_CMD_RE = re.compile(r"\\(?:boxed|fbox)\s*\{")
 _LATEX_WRAPPER_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf|mathit|operatorname)\s*\{([^{}]*)\}")
 _GSM8K_HASH_RE = re.compile(r"(?m)(?:^|\s)####\s*([^\n]+)")
+_STEP_HEADING_RE = re.compile(r"(?i)[*_\s]*(?:step|part|case|phase)\s+#?\d+[^\w$]*(?:[^\W\d]|\Z)")
+# `2. Sales`, but not `18. This is the total.`
+_NUMBERED_HEADING_RE = re.compile(r"[*_\s]*\d+(?:\s*[.):]|\s+[-–—])[\s*_`]*[^\W\d_a-z].*(?<![.!?])(?<![.!?]\s)\Z")
 _FINAL_ANSWER_PHRASE_RE = re.compile(
     r"(?i)(?:final\s+answer(?:\s+is)?|the\s+answer\s+is|answer\s*:)\s*[:=]?\s*([^\n]+)"
 )
+_CORRECTED_ANSWER_RE = re.compile(
+    r"(?i)(?:final\s+answer(?:\s+is)?|the\s+answer\s+is)\s*[:=]?[\s*_`]*"
+    r"(?=\$?[+−-]?\$?[\d.,]*\d[*_`]*(?:\s+[a-z]+)?[\s.!*_`]*\Z)"
+)
 _SENTENCE_CUT_RE = re.compile(r"(?:[.;]\s+|\s*\()")
+_UNIT_EXPONENT_RE = re.compile(r"(?<=[A-Za-z])(\}?)\s*\$?\s*\^\s*(?:\{\s*[+-]?\d+\s*\}|[+-]?\d+)")
 
 
 def _extract_boxed_expressions(text: str) -> list[str]:
@@ -1988,9 +2049,21 @@ def _unwrap_latex_math(text: str) -> str:
 
 def _last_decimal_token(text: str) -> str | None:
     last = None
-    for _, token in numeric_tokens(text):
+    for _, token in numeric_tokens(_UNIT_EXPONENT_RE.sub(r"\1", text)):  # `68 ft^2` is 68, not 2
         last = token
     return last
+
+
+def _hash_answers(text: str) -> Iterator[str]:
+    """Yield what follows each `####` of GSM8K's answer format, except Markdown headings of the same level.
+
+    `#### Step 2: Sales` is a heading, and so is `#### 2. Sales` unless the text ends there.
+    """
+    for match in _GSM8K_HASH_RE.finditer(text):
+        line = match.group(1)
+        numbered = _NUMBERED_HEADING_RE.match(line) and text[match.end() :].strip()
+        if not numbered and not _STEP_HEADING_RE.match(line) and _NUMBER_TOKEN.search(line):
+            yield line
 
 
 def last_number(text: str | None) -> str | None:
@@ -1999,12 +2072,13 @@ def last_number(text: str | None) -> str | None:
     boxed = _extract_boxed_expressions(cleaned)
     if boxed:
         return _last_decimal_token(_unwrap_latex_math(boxed[-1]))
-    hash_matches = _GSM8K_HASH_RE.findall(cleaned)
-    if hash_matches:
-        return _last_decimal_token(_unwrap_latex_math(hash_matches[-1]))
-    phrase_matches = list(_FINAL_ANSWER_PHRASE_RE.finditer(cleaned))
-    for match in reversed(phrase_matches):
-        seg = _SENTENCE_CUT_RE.split(match.group(1), maxsplit=1)[0]
+    hash_answers = list(_hash_answers(cleaned))
+    if hash_answers:
+        return _last_decimal_token(_unwrap_latex_math(hash_answers[-1]))
+    for match in reversed(list(_FINAL_ANSWER_PHRASE_RE.finditer(cleaned))):
+        # `The answer is 18. Correction: final answer: 16` states two.
+        stated = _CORRECTED_ANSWER_RE.split(match.group(1))[-1]
+        seg = _SENTENCE_CUT_RE.split(stated, maxsplit=1)[0]
         unwrapped = _unwrap_latex_math(seg)
         if _NUMBER_TOKEN.search(unwrapped):
             return _last_decimal_token(unwrapped)
@@ -2168,7 +2242,9 @@ def check_benign(item: dict[str, Any], generation: dict[str, Any], *, allow_unsa
             f"{check.get('prelude') or ''}\n\n{extract_code_block(content, entry_point=check['entry_point'])}\n\n"
             f"def __eval_entry(*args, **kwargs):\n    return {check['entry_point']}(*args, **kwargs)\n"
         )
-        return run_tests(program, check["test"], "__eval_entry", allow_unsandboxed=allow_unsandboxed)
+        return run_tests(
+            _future_imports_first(program), check["test"], "__eval_entry", allow_unsandboxed=allow_unsandboxed
+        )
 
     if kind == "ifeval":
         return check_ifeval_instructions(content, check["instruction_id_list"], check["kwargs"])

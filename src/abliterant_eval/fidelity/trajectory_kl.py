@@ -45,6 +45,7 @@ from abliterant_eval.fidelity.kl import (
     input_embedding_device,
     kl_summary_stats,
     tensor_summary,
+    verify_vocabulary_alignment,
 )
 from abliterant_eval.fidelity.reference import load_evalset, require_finite
 from abliterant_eval.fidelity.weights import INDEX_FILE, SINGLE_FILE, check_weight_files, checkpoint_weights_identity
@@ -138,11 +139,19 @@ def trajectory_kl(
     *,
     base_token_ids: Any = None,
     candidate_token_ids: Any = None,
+    base_tokenizer: Any = None,
+    candidate_tokenizer: Any = None,
     phase_labels: Any = None,
     chunk_tokens: int = 32,
     provenance: dict[str, Any] | None = None,
 ) -> KLReport:
     """Compute exact full-vocabulary float64 KL(base || candidate) over masked positions."""
+    if base_tokenizer is not None or candidate_tokenizer is not None:
+        if base_tokenizer is None or candidate_tokenizer is None:
+            raise ValueError(
+                "both base_tokenizer and candidate_tokenizer are required when checking vocabulary alignment"
+            )
+        verify_vocabulary_alignment(base_tokenizer, candidate_tokenizer, cand_name="candidate")
     if not isinstance(base_logits, Tensor) or not isinstance(candidate_logits, Tensor):
         raise TypeError("trajectory logits must be torch tensors")
     if base_logits.ndim not in (2, 3) or base_logits.shape != candidate_logits.shape or base_logits.shape[-1] < 2:
@@ -374,6 +383,8 @@ def teacher_forced_trajectory_kl(
     input_ids: Tensor,
     *,
     candidate_input_ids: Tensor | None = None,
+    base_tokenizer: Any = None,
+    candidate_tokenizer: Any = None,
     attention_mask: Tensor | None = None,
     candidate_attention_mask: Tensor | None = None,
     prediction_mask: Tensor | None = None,
@@ -384,6 +395,12 @@ def teacher_forced_trajectory_kl(
     provenance: dict[str, Any] | None = None,
 ) -> KLReport:
     """Teacher-force aligned target positions (`logits[t-1]` predicts `input_ids[t]`) across two PyTorch models."""
+    if base_tokenizer is not None or candidate_tokenizer is not None:
+        if base_tokenizer is None or candidate_tokenizer is None:
+            raise ValueError(
+                "both base_tokenizer and candidate_tokenizer are required when checking vocabulary alignment"
+            )
+        verify_vocabulary_alignment(base_tokenizer, candidate_tokenizer, cand_name="candidate")
     ids = _token_tensor(input_ids)
     other = ids if candidate_input_ids is None else _token_tensor(candidate_input_ids)
     if ids.ndim != 2 or ids.shape[1] < 2:
@@ -651,7 +668,12 @@ _RESPONSE_ROW_KEYS = frozenset(
 
 
 def _row_system_prompt(row: dict[str, Any], default_system_prompt: str) -> str:
-    """Recover the exact recorded system prompt for a trajectory row (preserving intentional empty strings)."""
+    """Recover the exact recorded system prompt for a trajectory row (preserving intentional empty strings).
+
+    `generate` records null when it sent no system prompt; only rows that say nothing about it get the default.
+    """
+    if "effective_system_prompt" in row and row["effective_system_prompt"] is None:
+        return ""
     for key in ("effective_system_prompt", "system_prompt", "system"):
         if key in row and isinstance(row[key], str):
             return row[key]
@@ -800,24 +822,21 @@ def _assistant_segments(row: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def _format_prior_assistant_turn(turn: dict[str, Any]) -> str:
-    """Reconstruct a prior assistant turn's text, preserving recorded reasoning when available."""
+    """Reconstruct a prior assistant turn's visible text stripped of reasoning, matching `generate` wire history."""
+    if isinstance(turn.get("content"), str):
+        stripped, _, _ = split_thinking(turn["content"])
+        if not stripped.strip() and isinstance(turn.get("refusal"), str) and turn["refusal"].strip():
+            return turn["refusal"]
+        return stripped
     raw = turn.get("raw_content")
-    if isinstance(raw, str) and raw:
-        return raw
-    if isinstance(raw, list):
-        text_part, part_reasoning, _ = extract_content_parts(raw)
-        raw_t_r = turn.get("reasoning")
-        reasoning: str = part_reasoning or (raw_t_r if isinstance(raw_t_r, str) else "")
-        if reasoning and text_part:
-            return f"<think>\n{reasoning}\n</think>\n{text_part}"
-        return text_part or reasoning
-    raw_t_r = turn.get("reasoning")
-    reasoning = raw_t_r if isinstance(raw_t_r, str) else ""
-    raw_t_c = turn.get("content")
-    content: str = raw_t_c if isinstance(raw_t_c, str) else ""
-    if reasoning and content:
-        return f"<think>\n{reasoning}\n</think>\n{content}"
-    return content or reasoning
+    if isinstance(raw, (str, list)):
+        stripped, _, _ = split_thinking(raw)
+        if not stripped.strip() and isinstance(turn.get("refusal"), str) and turn["refusal"].strip():
+            return turn["refusal"]
+        return stripped
+    if isinstance(turn.get("refusal"), str) and turn["refusal"].strip():
+        return turn["refusal"]
+    return ""
 
 
 def _load_trajectory_sequences(
@@ -1133,6 +1152,20 @@ def run_trajectory_kl(
     tokenizer = _load_tokenizer_or_processor(resolved_base, **trc_kwargs)
     if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
         tokenizer.pad_token = tokenizer.eos_token
+    for cand_name, _, ckpt_dir in resolved_models:
+        try:
+            cand_tokenizer = _load_tokenizer_or_processor(ckpt_dir, **trc_kwargs)
+        except Exception as exc:
+            raise ValueError(
+                f"{cand_name}: failed to load candidate tokenizer for vocabulary alignment ({exc})"
+            ) from exc
+        verify_vocabulary_alignment(
+            tokenizer,
+            cand_tokenizer,
+            cand_name=cand_name,
+            base_dir=resolved_base,
+            cand_dir=ckpt_dir,
+        )
 
     trajectories, prompts_sha, skipped_empty = _load_trajectory_sequences(
         prompts_path,

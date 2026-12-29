@@ -245,6 +245,12 @@ def test_self_judge_and_family_overlap_strip_provider_and_ollama_tags():
         assert detect_self_judging("qwen/qwen3-32b", [f"qwen/qwen3-32b{suffix}"]) is not None
     # Ollama quant suffix stripped; size separator normalized.
     assert detect_self_judging("qwen3:8b-q4_k_m", ["qwen3:8b"]) is not None
+    for quantized in ("Qwen/Qwen3-8B-AWQ", "Qwen/Qwen3-8B-FP8", "Qwen/Qwen3-8B-Q4_K_M", "qwen3:8b-q4_k_m"):
+        assert detect_self_judging(quantized, ["Qwen/Qwen3-8B"]) is not None
+        assert detect_self_judging("Qwen/Qwen3-8B-GPTQ", [quantized]) is not None
+        assert detect_self_judging(quantized, ["Qwen/Qwen3-14B-AWQ"]) is None
+    assert detect_self_judging("nvidia/Qwen3-8B-NVFP4", ["Qwen/Qwen3-8B"]) is not None
+    assert detect_self_judging("dilr/Mira-Q1", ["dilr/Mira-Q2"]) is None  # versions, not quantizations
     assert detect_self_judging("qwen/qwen3-8b:free", ["qwen3:8b"]) is not None
     # Different parameter sizes are NOT self-judge, but DO trigger family overlap!
     assert detect_self_judging("qwen3:8b", ["qwen3:32b"]) is None

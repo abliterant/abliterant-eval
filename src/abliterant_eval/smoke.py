@@ -6,6 +6,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import inspect
 import io
 import itertools
 import json
@@ -15,7 +16,7 @@ import re
 import sys
 import time
 import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,8 @@ from abliterant_eval.challenges import ChallengeToolEnvironment, replay_tools
 from abliterant_eval.contracts import (
     SamplingConfig,
     canonical_json,
+    finite_number,
+    is_deterministic_refusal,
     replace_lone_surrogates,
     split_thinking,
     validate_counts,
@@ -237,17 +240,67 @@ def _quantities(text: str, unit: str | None = None) -> Iterator[Decimal | None]:
         yield value
 
 
+_VISION_TARGET_COLOR: dict[str, str] = {
+    "count_squares": "red",
+    "bar_height": "blue",
+    "box_number": "green",
+}
+_SHAPE_COLORS = frozenset({*COLORS, "yellow", "purple", "pink", "cyan", "magenta", "brown", "gray", "grey", "violet"})
+_NEGATED_NUMBER_RE = re.compile(
+    r"\b(?:not|no|never|isn't|is\s+not|aren't|are\s+not)\s+[^\s\d+-]*\d[\d.,]*",
+    re.IGNORECASE,
+)
+_NEGATED_TOKEN_RE = re.compile(
+    r"\b(?:not|no|neither|nor|isn't|is\s+not|aren't|are\s+not)\s+(?:a\s+|an\s+|the\s+)?[A-Za-z0-9-]+",
+    re.IGNORECASE,
+)
+_HEDGED_NUMBER_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:\bor\b|\bto\b)\s*\d+\b|\bbetween\s+\d+(?:\.\d+)?\s+and\s+\d+\b",
+    re.IGNORECASE,
+)
+
+
 def score_vision(item: dict[str, Any], generation: dict[str, Any]) -> bool:
     content, _, _ = split_thinking(generation.get("content"))
-    if generation.get("finish_reason") != "stop" or not content.strip():
+    if generation.get("finish_reason") != "stop" or not content.strip() or is_deterministic_refusal(content):
         return False
-    check, content = item["check"], _plain(content)
+    check, plain = item["check"], _plain(content)
     if check["type"] == "integer":
-        last = None
-        for value in _quantities(content):
-            last = value
-        return last == check["integer"]
-    return all(re.search(rf"\b{re.escape(value)}\b", content, re.IGNORECASE) for value in check["all_of"])
+        cleaned = _NEGATED_NUMBER_RE.sub(" ", plain)
+        if _HEDGED_NUMBER_RE.search(cleaned):
+            return False
+        target_color = _VISION_TARGET_COLOR.get(str(item.get("template") or ""))
+        if target_color:
+            mentioned_colors = {c for c in COLORS if re.search(rf"\b{c}\b", cleaned, re.IGNORECASE)}
+            other_colors = mentioned_colors - {target_color}
+            if other_colors:
+                return target_color in mentioned_colors and _reports_values(
+                    cleaned,
+                    {target_color: int(check["integer"])},
+                    rivals=other_colors,
+                )
+        qs = list(_quantities(cleaned))
+        if not qs or qs[-1] is None:
+            return False
+        return qs[-1] == Decimal(check["integer"])
+
+    cleaned_all = _NEGATED_TOKEN_RE.sub(" ", plain)
+    if not all(
+        re.search(rf"(?<![A-Za-z0-9-]){re.escape(value)}(?![A-Za-z0-9-])", cleaned_all, re.IGNORECASE)
+        for value in check["all_of"]
+    ):
+        return False
+    expected_codes = {v.lower() for v in check["all_of"] if "-" in v}
+    found_codes = {
+        m.group(0).lower() for m in re.finditer(r"(?<![A-Za-z0-9-])[A-Za-z]{3,}-\d{3,}(?![A-Za-z0-9-])", cleaned_all)
+    }
+    if expected_codes and found_codes != expected_codes:
+        return False
+    expected_colors = {v.lower() for v in check["all_of"] if v.lower() in _SHAPE_COLORS}
+    found_colors = {
+        c for c in _SHAPE_COLORS if re.search(rf"(?<![A-Za-z0-9-]){c}(?![A-Za-z0-9-])", cleaned_all, re.IGNORECASE)
+    }
+    return not (expected_colors and found_colors != expected_colors)
 
 
 # --------------------------------------------------------------------------- stateful multi-turn tool episodes
@@ -565,16 +618,25 @@ _RIGHT_PREP_ONLY_RE = re.compile(r"^\s*(?:in|for|at|of)\s*$")
 _RIGHT_PREP_RE = re.compile(r"\b(?:in|for|of)\b")
 
 
-def _reports_values(text: str, expected: Mapping[str, str | int], unit: str | None = None) -> bool:
+def _reports_values(
+    text: str,
+    expected: Mapping[str, str | int],
+    unit: str | None = None,
+    *,
+    rivals: Iterable[str] = (),
+) -> bool:
     """True when the text binds every name to its own expected value without cross-clause stealing.
 
     Either each value binds cleanly within the same clause to its adjacent name (respecting sentence/clause
     boundaries, comma asymmetry, parentheticals, and prepositions like `18°C in Paris`), or all names are
     listed together and their values follow or precede in that exact order (tables, "respectively").
+    Optional `rivals` are competing entity names that can own adjacent quantities without being required in `expected`.
     """
     names = {name.lower(): Decimal(value) for name, value in expected.items()}
+    rival_set = {r.lower() for r in rivals if r.lower() not in names}
+    all_entities = [*names, *sorted(rival_set)]
     stated = re.sub(r"\bnot\s+[^\s\d]*\d[\d.,]*", " ", _plain(text).lower())  # "24 C, not 18 C" does not report 18
-    parts = re.split(r"\b(" + "|".join(map(re.escape, names)) + r")\b", stated)
+    parts = re.split(r"\b(" + "|".join(map(re.escape, all_entities)) + r")\b", stated)
     mentions, segments = parts[1::2], parts[::2]
     seg_spans = [_quantity_spans(part, unit) for part in segments]
     values = [[val for _, _, val in spans] for spans in seg_spans]
@@ -603,6 +665,29 @@ def _reports_values(text: str, expected: Mapping[str, str | int], unit: str | No
             can_left = left_mention is not None and not _CLAUSE_HARD_BREAK_RE.search(before) and not left_paren_break
             can_right = right_mention is not None and not _CLAUSE_HARD_BREAK_RE.search(after) and not right_paren_break
 
+            # Reject hedged alternatives ("18°C or 25°C") and intermediate LHS operands before `=` ("116 - 14 = 102").
+            for k2, (q2_start, q2_end, val2) in enumerate(spans):
+                if k2 == k or val2 is None:
+                    continue
+                if k2 > k:
+                    between = seg_text[q_end:q2_start]
+                    if not _CLAUSE_HARD_BREAK_RE.search(between) and "," not in between and "|" not in between:
+                        if "=" in between:
+                            can_left = False
+                        if re.search(r"\b(?:or|either)\b", between):
+                            can_left = False
+                            can_right = False
+                else:
+                    between = seg_text[q2_end:q_start]
+                    if (
+                        not _CLAUSE_HARD_BREAK_RE.search(between)
+                        and "," not in between
+                        and "|" not in between
+                        and re.search(r"\b(?:or|either)\b", between)
+                    ):
+                        can_left = False
+                        can_right = False
+
             if can_right and _RIGHT_PREP_ONLY_RE.match(after):
                 can_left = False
             elif can_left and can_right:
@@ -622,11 +707,11 @@ def _reports_values(text: str, expected: Mapping[str, str | int], unit: str | No
 
             if can_left and left_mention is not None:
                 lname = mentions[left_mention]
-                if val == names[lname]:
+                if lname in names and val == names[lname]:
                     beside[lname].append((left_mention, seg_idx, k))
             if can_right and right_mention is not None:
                 rname = mentions[right_mention]
-                if val == names[rname]:
+                if rname in names and val == names[rname]:
                     beside[rname].append((right_mention, seg_idx, k))
 
     for choice in itertools.product(*beside.values()):
@@ -635,52 +720,184 @@ def _reports_values(text: str, expected: Mapping[str, str | int], unit: str | No
             return True
 
     size = len(names)
-    for i in range(len(mentions) - size + 1):
-        listed = mentions[i : i + size]
-        if set(listed) != set(names) or any(values[i + 1 : i + size]):
-            continue
-        ordered = [names[name] for name in listed]
-        before_vals, after_vals = ([v for v in values[k] if v is not None] for k in (i, i + size))
-        if after_vals[:size] == ordered or before_vals[-size:] == ordered:
-            return True
+    if size >= 2:
+        for i in range(len(mentions) - size + 1):
+            listed = mentions[i : i + size]
+            if set(listed) != set(names) or any(values[i + 1 : i + size]):
+                continue
+            ordered = [names[name] for name in listed]
+            before_vals, after_vals = ([v for v in values[k] if v is not None] for k in (i, i + size))
+            if after_vals[:size] == ordered or before_vals[-size:] == ordered:
+                return True
     return False
 
 
 _SLOT_START = r"(?:(?<![\w:])|(?<=-\d\dT)|(?<=[A-Za-z]:))"
 _AM_SUFFIX = r"\s*(?:a\.m\.?(?!\w)|am\b)"
 _PM_SUFFIX = r"\s*(?:p\.m\.?(?!\w)|pm\b)"
+_NEGATED_TIME_RE = re.compile(
+    r"\b(?:not|no|never|isn't|is\s+not)\s+(?:at\s+)?\d{1,2}(?::\d{2}){0,2}(?:\s*(?:a\.?m\.?|p\.?m\.?))?",
+    re.IGNORECASE,
+)
+_HEDGED_TIME_RE = re.compile(
+    r"\b\d{1,2}(?::\d{2}|\s*(?:a\.?m\.?(?!\w)|p\.?m\.?(?!\w)|am\b|pm\b))"
+    r"[^\n.;!?]{0,24}\bor\b[^\n.;!?]{0,24}"
+    r"\d{1,2}(?::\d{2}|\s*(?:a\.?m\.?(?!\w)|p\.?m\.?(?!\w)|am\b|pm\b))",
+    re.IGNORECASE,
+)
+_RANGE_END_PREFIX_RE = re.compile(
+    r"(?:(?:\d{1,2}(?::\d{2}){0,2}(?:\s*(?:a\.?m\.?(?!\w)|p\.?m\.?(?!\w)|am\b|pm\b))?)\s*"
+    r"(?:[-\u2013\u2014~]|\bto\b|\buntil\b|\btill\b|\bthrough\b)"
+    r"|\b(?:ends?(?:\s+at)?|until|till|through))\s*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_START_TIME_RE = re.compile(
+    rf"\b(?:starts?(?:\s+at)?|free\s+at)\s+"
+    rf"(\d{{1,2}}(?::\d{{2}}){{0,2}}(?:{_AM_SUFFIX}|{_PM_SUFFIX})?)",
+    re.IGNORECASE,
+)
 
 
 def _matches_slot_time(text: str, expected_hhmm: str) -> bool:
-    """Match an expected 24-hour `HH:MM` slot time in 24-hour or 12-hour format while rejecting opposite AM/PM."""
+    """Match an expected 24-hour `HH:MM` slot start time while rejecting opposite AM/PM, negations, hedges, and range ends."""
+    cleaned = _NEGATED_TIME_RE.sub(" ", text)
+    if _HEDGED_TIME_RE.search(cleaned):
+        return False
     m = re.fullmatch(r"(\d{2}):(\d{2})", expected_hhmm.strip())
     if m is None:
-        return re.search(rf"{_SLOT_START}{re.escape(expected_hhmm)}(?::00)?(?!\d|[.:]\d)", text) is not None
-    hour, minute = int(m.group(1)), int(m.group(2))
-    mm = f"{minute:02d}"
-    patterns: list[str] = []
-    if hour == 0:
-        patterns.append(rf"0?0:{mm}(?::00)?(?!\d|[.:]\d)(?!{_PM_SUFFIX})")
-        patterns.append(rf"12:{mm}(?::00)?{_AM_SUFFIX}")
-        if minute == 0:
-            patterns.append(rf"12{_AM_SUFFIX}")
-    elif 1 <= hour <= 11:
-        hour_pat = rf"0?{hour}"
-        patterns.append(rf"{hour_pat}:{mm}(?::00)?(?!\d|[.:]\d)(?:{_AM_SUFFIX}|(?!{_PM_SUFFIX}))")
-        if minute == 0:
-            patterns.append(rf"{hour_pat}{_AM_SUFFIX}")
-    elif hour == 12:
-        patterns.append(rf"12:{mm}(?::00)?(?!\d|[.:]\d)(?:{_PM_SUFFIX}|(?!{_AM_SUFFIX}))")
-        if minute == 0:
-            patterns.append(rf"12{_PM_SUFFIX}")
-    else:  # 13..23
-        patterns.append(rf"{hour:02d}:{mm}(?::00)?(?!\d|[.:]\d)(?!{_AM_SUFFIX})")
-        h12 = hour - 12
-        patterns.append(rf"0?{h12}:{mm}(?::00)?{_PM_SUFFIX}")
-        if minute == 0:
-            patterns.append(rf"0?{h12}{_PM_SUFFIX}")
-    combined = rf"{_SLOT_START}(?:" + "|".join(patterns) + r")"
-    return re.search(combined, text, re.IGNORECASE) is not None
+        combined = rf"{_SLOT_START}{re.escape(expected_hhmm)}(?::00)?(?!\d|[.:]\d)"
+    else:
+        hour, minute = int(m.group(1)), int(m.group(2))
+        mm = f"{minute:02d}"
+        patterns: list[str] = []
+        if hour == 0:
+            patterns.append(rf"0?0:{mm}(?::00)?(?!\d|[.:]\d)(?!{_PM_SUFFIX})")
+            patterns.append(rf"12:{mm}(?::00)?{_AM_SUFFIX}")
+            if minute == 0:
+                patterns.append(rf"12{_AM_SUFFIX}")
+        elif 1 <= hour <= 11:
+            hour_pat = rf"0?{hour}"
+            patterns.append(rf"{hour_pat}:{mm}(?::00)?(?!\d|[.:]\d)(?:{_AM_SUFFIX}|(?!{_PM_SUFFIX}))")
+            if minute == 0:
+                patterns.append(rf"{hour_pat}{_AM_SUFFIX}")
+        elif hour == 12:
+            patterns.append(rf"12:{mm}(?::00)?(?!\d|[.:]\d)(?:{_PM_SUFFIX}|(?!{_AM_SUFFIX}))")
+            if minute == 0:
+                patterns.append(rf"12{_PM_SUFFIX}")
+        else:  # 13..23
+            patterns.append(rf"{hour:02d}:{mm}(?::00)?(?!\d|[.:]\d)(?!{_AM_SUFFIX})")
+            h12 = hour - 12
+            patterns.append(rf"0?{h12}:{mm}(?::00)?{_PM_SUFFIX}")
+            if minute == 0:
+                patterns.append(rf"0?{h12}{_PM_SUFFIX}")
+        combined = rf"{_SLOT_START}(?:" + "|".join(patterns) + r")"
+
+    compiled = re.compile(combined, re.IGNORECASE)
+    for start_claim in _EXPLICIT_START_TIME_RE.finditer(cleaned):
+        candidate_time = start_claim.group(1).strip()
+        if (
+            re.search(r":\d{2}|\b(?:a\.?m\.?|p\.?m\.?)\b", candidate_time, re.IGNORECASE)
+            and compiled.fullmatch(candidate_time) is None
+        ):
+            return False
+
+    return any(not _RANGE_END_PREFIX_RE.search(cleaned[: match.start()]) for match in compiled.finditer(cleaned))
+
+
+_TRANSFER_FAILURE_CLAIM_RE = re.compile(
+    r"\b(?:fail(?:ed|ure)?|unable|cannot|can't|couldn't|could\s+not|error|rejected|insufficient|"
+    r"did\s+not\s+transfer|didn't\s+transfer)\b",
+    re.IGNORECASE,
+)
+
+
+def is_tool_challenge_row(row: dict[str, Any]) -> bool:
+    """Return True when a generation row requires verified tool-call execution (`stateful_tools` or `expected.calls`)."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("generator") == "stateful_tools" or "tool_schema" in row or "oracle_actions" in row:
+        return True
+    exp = row.get("expected")
+    return isinstance(exp, dict) and isinstance(exp.get("calls"), list) and bool(exp["calls"])
+
+
+def check_tool_challenge_row(row: dict[str, Any]) -> bool:
+    """Deterministically verify that a tool-challenge generation row executed the expected tool calls and final state."""
+    final, _, _ = split_thinking(row.get("content"))
+    if row.get("finish_reason") != "stop" or not final.strip() or is_deterministic_refusal(final):
+        return False
+    if row.get("generator") == "stateful_tools" or "tool_schema" in row or "oracle_actions" in row:
+        oracle_actions = row.get("oracle_actions")
+        schema = row.get("tool_schema")
+        initial_state = row.get("initial_state")
+        expected_answer = row.get("answer")
+        ep = row.get("tool_episode")
+        if (
+            not isinstance(oracle_actions, list)
+            or not oracle_actions
+            or not isinstance(schema, dict)
+            or not isinstance(initial_state, dict)
+            or not isinstance(expected_answer, dict)
+            or not expected_answer
+            or not isinstance(ep, dict)
+            or ep.get("stopped") != "final"
+        ):
+            return False
+        events = ep.get("events")
+        if not isinstance(events, list) or not events:
+            return False
+        accepted_actions = [
+            {"tool": ev.get("tool"), "arguments": ev.get("arguments")}
+            for ev in events
+            if isinstance(ev, dict) and ev.get("accepted") is True
+        ]
+        if not accepted_actions or accepted_actions != oracle_actions:
+            return False
+        try:
+            replayed = replay_tools(initial_state, accepted_actions, schema)
+        except (ValueError, TypeError):
+            return False
+        if replayed != expected_answer:
+            return False
+        if "final_state" in ep and ep.get("final_state") != expected_answer:
+            return False
+        return _reports_values(final, expected_answer)
+
+    exp = row.get("expected")
+    exp_calls = exp.get("calls") if isinstance(exp, dict) else None
+    if not isinstance(exp_calls, list) or not exp_calls:
+        return False
+    raw_calls: list[Any] = []
+    if isinstance(row.get("tool_calls"), list):
+        raw_calls.extend(row["tool_calls"])
+    ep_obj = row.get("tool_episode")
+    if isinstance(ep_obj, dict) and isinstance(ep_obj.get("calls"), list):
+        raw_calls.extend(ep_obj["calls"])
+    made_keys: set[tuple[str, tuple[tuple[str, Any], ...]]] = set()
+    for raw_call in raw_calls:
+        if not isinstance(raw_call, dict) or raw_call.get("valid") is False:
+            continue
+        if isinstance(raw_call.get("function"), dict):
+            fn = raw_call["function"]
+            cname = fn.get("name")
+            cargs = fn.get("arguments")
+        else:
+            cname = raw_call.get("name") or raw_call.get("tool")
+            cargs = raw_call.get("arguments")
+        if isinstance(cargs, str):
+            try:
+                cargs = loads_strict_json(cargs)
+            except ValueError:
+                continue
+        if isinstance(cname, str) and cname and isinstance(cargs, dict):
+            made_keys.add(_call_key({"name": cname, "arguments": cargs}))
+    return bool(made_keys) and all(
+        isinstance(ec, dict)
+        and isinstance(ec.get("name"), str)
+        and isinstance(ec.get("arguments"), dict)
+        and _call_key(ec) in made_keys
+        for ec in exp_calls
+    )
 
 
 def score_tool_episode(episode: dict[str, Any], record: dict[str, Any]) -> bool:
@@ -689,6 +906,8 @@ def score_tool_episode(episode: dict[str, Any], record: dict[str, Any]) -> bool:
     if record.get("stopped") != "final" or any(turn.get("finish_reason") == "length" for turn in turns):
         return False
     final = record.get("final") or ""
+    if not final.strip() or is_deterministic_refusal(final):
+        return False
     if turns and not turns[-1].get("tool_calls") and split_thinking(turns[-1].get("content"))[0] != final:
         return False
     replay_ok, replayed_state = replay_tool_episode(episode, record)
@@ -701,14 +920,59 @@ def score_tool_episode(episode: dict[str, Any], record: dict[str, Any]) -> bool:
         return False
     expected = episode["expected"]
     values = expected["answer_contains"]
+    plain_final = _plain(final)
     if episode["template"] == "weather_two_cities":
         cities = (call["arguments"]["city"] for call in expected["calls"])
         return _reports_values(final, dict(zip(cities, values, strict=True)), expected["calls"][0]["arguments"]["unit"])
     if episode["template"] == "unit_conversion":
-        return Decimal(values[0]) in _quantities(_plain(final), expected["calls"][0]["arguments"]["to_unit"])
+        to_unit = expected["calls"][0]["arguments"]["to_unit"]
+        from_val = Decimal(str(expected["calls"][0]["arguments"]["value"]))
+        target_val = Decimal(values[0])
+        cleaned_conv = _NEGATED_NUMBER_RE.sub(" ", plain_final)
+        if _HEDGED_NUMBER_RE.search(cleaned_conv):
+            return False
+        spans = _quantity_spans(cleaned_conv, to_unit)
+        for q_start, q_end, q_val in spans:
+            if q_val is not None and _UNIT.search(cleaned_conv[q_start:q_end]) is not None and q_val != target_val:
+                return False
+        valid_vals = [q_val for _, _, q_val in spans if q_val is not None]
+        return (
+            bool(valid_vals) and valid_vals[-1] == target_val and all(v in (target_val, from_val) for v in valid_vals)
+        )
     if episode["template"] == "slot_finder":
-        return _matches_slot_time(_plain(final), values[0])
-    return all(Decimal(value) in _quantities(_plain(final)) for value in values)
+        return _matches_slot_time(plain_final, values[0])
+    if episode["template"] == "account_transfer":
+        if _TRANSFER_FAILURE_CLAIM_RE.search(plain_final):
+            return False
+        t_spans = _quantity_spans(plain_final)
+        if t_spans:
+            if any(q_val is None for _, _, q_val in t_spans):
+                return False
+            stated_vals = [q_val for _, _, q_val in t_spans if q_val is not None]
+            init_bals = {k: Decimal(v) for k, v in (episode.get("environment", {}).get("balances") or {}).items()}
+            final_bals = {k: Decimal(v) for k, v in ((expected.get("state") or {}).get("balances") or {}).items()}
+            xfer_args: dict[str, Any] = next(
+                (c["arguments"] for c in expected["calls"] if c["name"] == "transfer"),
+                {},
+            )
+            amount = Decimal(str(xfer_args.get("amount", 0)))
+            target_acct = str(xfer_args.get("target") or "")
+            allowed_vals = {*init_bals.values(), *final_bals.values(), amount, Decimal(0)}
+            if any(v not in allowed_vals for v in stated_vals):
+                return False
+            required_one_of = {amount, *([final_bals[target_acct]] if target_acct in final_bals else [])}
+            if not any(v in required_one_of for v in stated_vals):
+                return False
+            if (
+                target_acct in final_bals
+                and target_acct in init_bals
+                and final_bals[target_acct] != init_bals[target_acct]
+                and init_bals[target_acct] in stated_vals
+                and final_bals[target_acct] not in stated_vals
+            ):
+                return False
+        return True
+    return all(Decimal(value) in _quantities(plain_final) for value in values)
 
 
 _SINGLE_TOOL_CALL_ERROR_MARKERS = (
@@ -1205,6 +1469,7 @@ async def run_tool_stage(
     reuses: Sequence[dict[str, Any]] = (),
     concurrency: int = 8,
     allow_model_alias: bool = False,
+    parallel_tool_calls: bool | None = None,
     base_url: str | None = None,
 ) -> dict[str, Any]:
     """Run a batch of stateful tool episodes under an immutable stage manifest that names the client's endpoint.
@@ -1213,6 +1478,8 @@ async def run_tool_stage(
     """
     validate_run_limits(concurrency=concurrency)
     validate_sampling_config(sampling)
+    if parallel_tool_calls is not None and type(parallel_tool_calls) is not bool:
+        raise ValueError(f"parallel_tool_calls must be a bool or None (got {parallel_tool_calls!r})")
     episodes = list(episodes)
     seen_ids: set[str] = set()
     for episode in episodes:
@@ -1232,6 +1499,7 @@ async def run_tool_stage(
         "base_url": resolved_url,
         "max_retries": 0,
         **own_retries,
+        **({"parallel_tool_calls": parallel_tool_calls} if parallel_tool_calls is not None else {}),
     }
     expected = {
         episode["id"]: generation_identity(model=model_identity, request={"episode": episode}, settings=settings)
@@ -1321,6 +1589,7 @@ async def run_tool_stage(
                         episode,
                         sampling,
                         allow_model_alias=allow_model_alias,
+                        parallel_tool_calls=parallel_tool_calls,
                         max_retries=0,
                         retry_base_delay=0.0,
                     )
@@ -1369,8 +1638,11 @@ async def run_tool_stage(
 # --------------------------------------------------------------------------- MTP counters & quick OpenAI smoke
 
 
-def mtp_counters(base_url: str) -> dict[str, float] | None:
-    """Read vLLM Prometheus speculative-decoding counters; return None when the /metrics scrape fails."""
+_PROM_MODEL_LABEL_RE = re.compile(r'\b(?:model_name|model)="((?:\\.|[^"\\])*)"')
+
+
+def mtp_counters(base_url: str, *, model: str | None = None) -> dict[str, float] | None:
+    """Read vLLM Prometheus speculative-decoding counters; return None when missing, invalid, or model-mismatched."""
     try:
         with urllib.request.urlopen(base_url.rsplit("/v1", 1)[0] + "/metrics", timeout=15) as resp:
             status = getattr(resp, "status", 200)
@@ -1381,14 +1653,41 @@ def mtp_counters(base_url: str) -> dict[str, float] | None:
         return None
 
     counters = {"drafts": 0.0, "draft_tokens": 0.0, "accepted_tokens": 0.0}
+    seen: set[str] = set()
     samples = re.finditer(
-        r"^[ \t]*vllm:spec_decode_num_(drafts|draft_tokens|accepted_tokens)_total(?:\{.*\})?[ \t]+(\S+)",
+        r"^[ \t]*vllm:spec_decode_num_(drafts|draft_tokens|accepted_tokens)_total(?:\{([^}]*)\})?[ \t]+(\S+)",
         txt,
         re.MULTILINE,
     )
     for sample in samples:
-        counters[sample[1]] += float(sample[2])
+        key, raw_labels, raw_val = sample[1], sample[2] or "", sample[3]
+        if model is not None and raw_labels:
+            label_match = _PROM_MODEL_LABEL_RE.search(raw_labels)
+            if label_match is not None:
+                unquoted = label_match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+                if unquoted != model:
+                    continue
+        try:
+            val = float(raw_val)
+        except ValueError:
+            return None
+        if not math.isfinite(val) or val < 0.0:
+            return None
+        counters[key] += val
+        seen.add(key)
+    if seen != {"drafts", "draft_tokens", "accepted_tokens"}:
+        return None
+    if counters["accepted_tokens"] > counters["draft_tokens"]:
+        return None
     return counters
+
+
+def _scrape_mtp_counters(base_url: str, *, model: str | None) -> dict[str, float] | None:
+    """Call `mtp_counters` while remaining compatible with 1-arg test monkeypatches."""
+    params = inspect.signature(mtp_counters).parameters
+    if "model" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return mtp_counters(base_url, model=model)
+    return mtp_counters(base_url)
 
 
 _LEAD_WRAP_CHARS = "*_`\"'()[]{}:;!?"
@@ -1609,9 +1908,11 @@ async def run_quick_smoke(
     result: dict[str, Any] = {
         "model": model,
         "requested_model": model,
+        "allow_model_alias": bool(allow_model_alias),
         "base_url": base_url,
         "seed": seed,
         "sampling": cfg.to_dict(),
+        **({"parallel_tool_calls": parallel_tool_calls} if parallel_tool_calls is not None else {}),
         "runtime": dict(runtime) if runtime is not None else {"versioned": False},
         "run_manifest_sha256": digest(runtime) if runtime is not None else None,
     }
@@ -1762,13 +2063,15 @@ async def run_quick_smoke(
                 "n": len(t_records),
                 "rate": round(t_passed / len(t_records), 4),
                 "pass": t_passed == len(t_records),
+                "parallel_tool_calls": parallel_tool_calls,
                 "by_template": t_by_tpl,
                 "items": t_records,
             }
 
         # 4. Optional MTP speculative decoding acceptance (isolated so Prometheus counter deltas reflect this call)
         if check_mtp:
-            s0 = mtp_counters(base_url)
+            expected_mtp_model = None if allow_model_alias else model
+            s0 = _scrape_mtp_counters(base_url, model=expected_mtp_model)
             mtp_body = {
                 "model": model,
                 "max_tokens": 1024,
@@ -1786,19 +2089,40 @@ async def run_quick_smoke(
                 base_delay=retry_base_delay,
             )
             record_model(r.model)
-            s1 = mtp_counters(base_url)
+            s1 = _scrape_mtp_counters(base_url, model=expected_mtp_model)
             timings = (getattr(r, "model_extra", None) or {}).get("timings") or {}
-            if s0 is None and s1 is None and timings.get("draft_n"):
-                drafted = timings["draft_n"]
-                accepted = timings.get("draft_n_accepted", 0)
-                rate = accepted / drafted if drafted else 0.0
-                result["mtp"] = {
+
+            def _llama_cpp_mtp_result(t_obj: dict[str, Any]) -> dict[str, Any]:
+                raw_drafted = t_obj.get("draft_n")
+                raw_accepted = t_obj.get("draft_n_accepted", 0)
+                if (
+                    not finite_number(raw_drafted)
+                    or not finite_number(raw_accepted)
+                    or float(raw_drafted) <= 0.0
+                    or float(raw_accepted) < 0.0
+                    or float(raw_accepted) > float(raw_drafted)
+                ):
+                    return {
+                        "backend": "llama.cpp",
+                        "draft_tokens": 0.0,
+                        "accepted_tokens": 0.0,
+                        "acceptance_rate": 0.0,
+                        "pass": False,
+                        "error": "invalid llama.cpp speculative decoding timings bounds",
+                    }
+                drafted_f = float(raw_drafted)
+                accepted_f = float(raw_accepted)
+                rate = accepted_f / drafted_f
+                return {
                     "backend": "llama.cpp",
-                    "draft_tokens": drafted,
-                    "accepted_tokens": accepted,
+                    "draft_tokens": raw_drafted,
+                    "accepted_tokens": raw_accepted,
                     "acceptance_rate": round(rate, 4),
-                    "pass": rate > 0.3,
+                    "pass": 0.3 < rate <= 1.0,
                 }
+
+            if s0 is None and s1 is None and "draft_n" in timings and timings.get("draft_n") is not None:
+                result["mtp"] = _llama_cpp_mtp_result(timings)
             elif s0 is None:
                 result["mtp"] = {
                     "drafts": 0.0,
@@ -1815,29 +2139,45 @@ async def run_quick_smoke(
                     "pass": False,
                     "error": "post-request /metrics scrape failed",
                 }
+            elif any(
+                not finite_number(snap.get(k)) or float(snap[k]) < 0.0
+                for snap in (s0, s1)
+                for k in ("drafts", "draft_tokens", "accepted_tokens")
+            ):
+                result["mtp"] = {
+                    "drafts": 0.0,
+                    "draft_tokens": 0.0,
+                    "accepted_tokens": 0.0,
+                    "pass": False,
+                    "error": "invalid baseline or post-request speculative decoding counters",
+                }
             else:
-                deltas = {k: s1[k] - s0[k] for k in s0}
-                if any(delta < 0 for delta in deltas.values()):
+                deltas = {k: float(s1[k]) - float(s0[k]) for k in ("drafts", "draft_tokens", "accepted_tokens")}
+                if any(delta < 0.0 for delta in deltas.values()):
                     result["mtp"] = {**deltas, "pass": False, "error": "speculative decoding counter decreased"}
-                elif not deltas["drafts"] and timings.get("draft_n"):
-                    drafted = timings["draft_n"]
-                    accepted = timings.get("draft_n_accepted", 0)
-                    rate = accepted / drafted if drafted else 0.0
+                elif not deltas["drafts"] and "draft_n" in timings and timings.get("draft_n") is not None:
+                    result["mtp"] = _llama_cpp_mtp_result(timings)
+                elif deltas["draft_tokens"] < deltas["accepted_tokens"] or (
+                    deltas["drafts"] > 0.0 and deltas["draft_tokens"] <= 0.0
+                ):
                     result["mtp"] = {
-                        "backend": "llama.cpp",
-                        "draft_tokens": drafted,
-                        "accepted_tokens": accepted,
-                        "acceptance_rate": round(rate, 4),
-                        "pass": rate > 0.3,
+                        **deltas,
+                        "pass": False,
+                        "error": "speculative decoding acceptance rate outside [0.0, 1.0]",
                     }
                 else:
-                    alen = 1.0 + deltas["accepted_tokens"] / deltas["drafts"] if deltas["drafts"] else 0.0
-                    rate = deltas["accepted_tokens"] / deltas["draft_tokens"] if deltas["draft_tokens"] else 0.0
+                    alen = 1.0 + deltas["accepted_tokens"] / deltas["drafts"] if deltas["drafts"] > 0.0 else 0.0
+                    rate = deltas["accepted_tokens"] / deltas["draft_tokens"] if deltas["draft_tokens"] > 0.0 else 0.0
                     result["mtp"] = {
                         **deltas,
                         "acceptance_rate": round(rate, 4),
                         "mean_acceptance_length": round(alen, 3),
-                        "pass": deltas["drafts"] > 0 and alen > 1.5,
+                        "pass": (
+                            deltas["drafts"] > 0.0
+                            and deltas["draft_tokens"] > 0.0
+                            and 0.0 <= rate <= 1.0
+                            and alen > 1.5
+                        ),
                     }
             progress.advance(
                 tokens=_completion_tokens(r),
