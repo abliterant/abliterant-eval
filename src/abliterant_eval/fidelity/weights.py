@@ -468,10 +468,14 @@ def gguf_weights_identity(path: str | Path) -> dict[str, Any]:
             if not shard.is_file():
                 raise ValueError(f"{target}: missing GGUF shard {shard.name}")
             shard_paths.append(shard)
-        # Validate every shard's GGUF binary header fail-closed; in llama.cpp splits, shard 00001 holds architecture/template KV metadata.
+        # Validate every shard's GGUF binary header fail-closed; in llama.cpp splits, shard 00001 holds architecture/template KV metadata
+        # while llama-perplexity reports the total tensor count across all shards.
         meta = parse_gguf_metadata(shard_paths[0])
+        total_tensors = int(meta.get("tensor_count") or 0)
         for shard in shard_paths[1:]:
-            parse_gguf_metadata(shard)
+            shard_meta = parse_gguf_metadata(shard)
+            total_tensors += int(shard_meta.get("tensor_count") or 0)
+        meta["tensor_count"] = total_tensors
         shards = {shard.name: hash_file(shard) for shard in shard_paths}
         combined = hashlib.sha256(json.dumps(shards, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         total_bytes = sum(shard.stat().st_size for shard in shard_paths)

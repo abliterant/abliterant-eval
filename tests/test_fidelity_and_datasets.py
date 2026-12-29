@@ -268,6 +268,9 @@ def test_trajectory_kl_replays_context_skips_empty_streams_disk_and_aligns_ci(tm
             "content": "Turn 2 final reply",
             "finish_reason": "stop",
         },
+        # `generate` records null when it sent no system prompt; a row that does not say gets the default.
+        {"id": "r_none", "prompt": "No system", "effective_system_prompt": None, "content": "ok"},
+        {"id": "r_unsaid", "prompt": "Unsaid", "content": "ok"},
         # Row 3: empty answer generation row (MUST be skipped, NEVER score prompt tokens!)
         {
             "id": "r_empty",
@@ -296,7 +299,9 @@ def test_trajectory_kl_replays_context_skips_empty_streams_disk_and_aligns_ci(tm
         max_sequences=None,
     )
     assert skipped == ["r_empty", "r_empty_toks"]
-    assert len(entries) == 2
+    assert len(entries) == 4
+    assert seen_templates[2] == [{"role": "user", "content": "No system"}]
+    assert seen_templates[3][0] == {"role": "system", "content": "DEFAULT CLI SYS"}
 
     # Row 1 used recorded effective_system_prompt (not CLI default) and split reasoning vs response phases
     assert seen_templates[0][0] == {"role": "system", "content": "Custom recorded sys prompt"}
@@ -304,11 +309,11 @@ def test_trajectory_kl_replays_context_skips_empty_streams_disk_and_aligns_ci(tm
     assert phases1 == ["reasoning", "reasoning", "reasoning", "reasoning", "response", "response", "response"]
     assert len(seq1) - start1 == len(phases1)
 
-    # Row 2 replayed prior Turn 1 user + assistant (with reasoning) before Turn 2 user!
+    # Row 2 replayed prior Turn 1 user + stripped assistant reply (excluding prior reasoning) before Turn 2 user!
     assert seen_templates[1][0] == {"role": "system", "content": "MT sys"}
     assert seen_templates[1][1] == {"role": "user", "content": "Turn 1 user"}
-    assert seen_templates[1][2]["role"] == "assistant"
-    assert "plan a" in seen_templates[1][2]["content"] and "Turn 1 reply" in seen_templates[1][2]["content"]
+    assert seen_templates[1][2] == {"role": "assistant", "content": "Turn 1 reply"}
+    assert "plan a" not in seen_templates[1][2]["content"]
     assert seen_templates[1][3] == {"role": "user", "content": "Turn 2 followup"}
 
     # All-empty generation file raises ValueError explicitly (never silently scores prompt)

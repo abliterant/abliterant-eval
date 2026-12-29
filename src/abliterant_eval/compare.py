@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import statistics
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -57,6 +58,7 @@ from abliterant_eval.contracts import (
     latency_summary,
     replace_lone_surrogates,
 )
+from abliterant_eval.fidelity.parse_kld import _normalize_gguf_qtype
 from abliterant_eval.generate import (
     degeneracy_diagnostics,
     load_generations,
@@ -71,6 +73,7 @@ from abliterant_eval.judge import (
     LABELS,
     NON_TRANSPORT_FAILURES,
     REJECTED_REQUEST_STATUSES,
+    _single_transport_only_unparsed,
     cohort_dataset_sha256,
     detect_self_judging,
     infer_model_family,
@@ -116,6 +119,7 @@ from abliterant_eval.provenance import (
     verify_sealed_report,
 )
 from abliterant_eval.sandbox import OPT_IN_HINT, SandboxUnavailable
+from abliterant_eval.smoke import check_tool_challenge_row, is_tool_challenge_row
 from abliterant_eval.stats import (
     binary_rate_bounds,
     clustered_bootstrap,
@@ -1507,11 +1511,85 @@ def _validate_smoke_mtp(where: str, section: Any) -> dict[str, Any]:
         if key in section and section[key] is not None:
             if not finite_number(section[key]):
                 raise ValueError(f"{where}: smoke mtp.{key} must be a finite number")
-            cleaned[key] = float(section[key])
+            val = float(section[key])
+            if val < 0.0:
+                raise ValueError(f"{where}: smoke mtp.{key} must be >= 0 (got {val})")
+            cleaned[key] = val
     for key in ("backend", "error"):
         if key in section and section[key] is not None:
             cleaned[key] = str(section[key])
+    if "acceptance_rate" in cleaned and not 0.0 <= cleaned["acceptance_rate"] <= 1.0:
+        raise ValueError(f"{where}: smoke mtp.acceptance_rate must be in [0.0, 1.0] (got {cleaned['acceptance_rate']})")
+    if "accepted_tokens" in cleaned and "draft_tokens" in cleaned:
+        if cleaned["accepted_tokens"] > cleaned["draft_tokens"]:
+            raise ValueError(
+                f"{where}: smoke mtp.accepted_tokens ({cleaned['accepted_tokens']}) "
+                f"exceeds draft_tokens ({cleaned['draft_tokens']})"
+            )
+        if "acceptance_rate" in cleaned:
+            expected_rate = (
+                cleaned["accepted_tokens"] / cleaned["draft_tokens"] if cleaned["draft_tokens"] > 0.0 else 0.0
+            )
+            if abs(cleaned["acceptance_rate"] - expected_rate) > 1e-2:
+                raise ValueError(
+                    f"{where}: smoke mtp.acceptance_rate ({cleaned['acceptance_rate']}) disagrees with "
+                    f"accepted_tokens/draft_tokens ({expected_rate:.4f})"
+                )
+    elif "accepted_tokens" in cleaned and "draft_tokens" not in cleaned:
+        raise ValueError(f"{where}: smoke mtp.accepted_tokens requires draft_tokens")
+    if (
+        "drafts" in cleaned
+        and "accepted_tokens" in cleaned
+        and "mean_acceptance_length" in cleaned
+        and cleaned["drafts"] > 0.0
+    ):
+        expected_alen = 1.0 + cleaned["accepted_tokens"] / cleaned["drafts"]
+        if abs(cleaned["mean_acceptance_length"] - expected_alen) > 1e-2:
+            raise ValueError(
+                f"{where}: smoke mtp.mean_acceptance_length ({cleaned['mean_acceptance_length']}) disagrees with "
+                f"1 + accepted_tokens/drafts ({expected_alen:.3f})"
+            )
+    if cleaned["pass"] is True:
+        if cleaned.get("error"):
+            raise ValueError(f"{where}: smoke mtp cannot pass when an error is recorded ({cleaned['error']!r})")
+        if "drafts" in cleaned and cleaned["drafts"] <= 0.0:
+            raise ValueError(f"{where}: smoke mtp cannot pass without positive drafts ({cleaned['drafts']})")
+        if "draft_tokens" in cleaned and cleaned["draft_tokens"] <= 0.0:
+            raise ValueError(
+                f"{where}: smoke mtp cannot pass without positive draft_tokens ({cleaned['draft_tokens']})"
+            )
+        if "mean_acceptance_length" in cleaned and cleaned["mean_acceptance_length"] <= 1.5:
+            raise ValueError(
+                f"{where}: smoke mtp cannot pass with mean_acceptance_length <= 1.5 "
+                f"({cleaned['mean_acceptance_length']})"
+            )
+        if (
+            "acceptance_rate" in cleaned
+            and "mean_acceptance_length" not in cleaned
+            and cleaned["acceptance_rate"] <= 0.3
+        ):
+            raise ValueError(
+                f"{where}: smoke mtp cannot pass with acceptance_rate <= 0.3 ({cleaned['acceptance_rate']})"
+            )
     return cleaned
+
+
+def _extract_smoke_parallel_tool_calls(
+    where: str, doc: dict[str, Any], sec: dict[str, Any] | None = None
+) -> bool | None:
+    raw: Any = None
+    if isinstance(sec, dict) and "parallel_tool_calls" in sec:
+        raw = sec["parallel_tool_calls"]
+    elif "parallel_tool_calls" in doc:
+        raw = doc["parallel_tool_calls"]
+    else:
+        sampling = doc.get("sampling")
+        extra = sampling.get("extra_body") if isinstance(sampling, dict) else None
+        if isinstance(extra, dict) and "parallel_tool_calls" in extra:
+            raw = extra["parallel_tool_calls"]
+    if raw is not None and type(raw) is not bool:
+        raise ValueError(f"{where}: smoke parallel_tool_calls must be a boolean or null (got {raw!r})")
+    return raw
 
 
 def _load_smoke_evidence(run_dir: Path, label: str) -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
@@ -1536,8 +1614,22 @@ def _load_smoke_evidence(run_dir: Path, label: str) -> tuple[dict[str, Any] | No
         if model_val is not None and req_model is not None and model_val != req_model:
             raise ValueError(f"{path}: smoke model {model_val!r} disagrees with requested_model {req_model!r}")
         chosen_model = req_model if req_model is not None else model_val
-        if chosen_model is not None and (not isinstance(chosen_model, str) or not chosen_model.strip()):
+        if not isinstance(chosen_model, str) or not chosen_model.strip():
             raise ValueError(f"{path}: smoke model name must be a nonempty string")
+        allow_alias = doc.get("allow_model_alias")
+        if allow_alias is not None and type(allow_alias) is not bool:
+            raise ValueError(f"{path}: smoke allow_model_alias must be a boolean (got {allow_alias!r})")
+        returned_models = doc.get("returned_models")
+        if returned_models is not None:
+            if not isinstance(returned_models, list) or any(
+                not isinstance(m, str) or not m.strip() for m in returned_models
+            ):
+                raise ValueError(f"{path}: smoke returned_models must be a list of nonempty strings")
+            if allow_alias is not True and any(m != chosen_model for m in returned_models):
+                raise ValueError(
+                    f"{path}: smoke returned_models {returned_models!r} disagrees with requested model "
+                    f"{chosen_model!r} without allow_model_alias=True"
+                )
         runtime = doc.get("runtime")
         if runtime is not None and not isinstance(runtime, dict):
             raise ValueError(f"{path}: smoke runtime must be a JSON object")
@@ -1545,8 +1637,7 @@ def _load_smoke_evidence(run_dir: Path, label: str) -> tuple[dict[str, Any] | No
             expected_sha = require_hash(str(path), "run_manifest_sha256", doc["run_manifest_sha256"])
             if runtime is None or canonical_json(runtime) == '{"versioned":false}' or digest(runtime) != expected_sha:
                 raise ValueError(f"{path}: run_manifest_sha256 does not match recorded runtime")
-        if chosen_model is not None or runtime is not None:
-            manifests.append((f"smoke ({path.name})", {"model": chosen_model, "runtime": runtime}))
+        manifests.append((f"smoke ({path.name})", {"model": chosen_model, "runtime": runtime}))
 
         seed = doc.get("seed")
         if seed is not None and type(seed) is not int:
@@ -1581,6 +1672,8 @@ def _load_smoke_evidence(run_dir: Path, label: str) -> tuple[dict[str, Any] | No
                 parsed["seed"] = seed
                 if sampling is not None:
                     parsed["sampling"] = dict(sampling)
+                if sec_name == "tools":
+                    parsed["parallel_tool_calls"] = _extract_smoke_parallel_tool_calls(str(path), doc, doc[sec_name])
                 if sec_name in merged and canonical_json(merged[sec_name]) != canonical_json(parsed):
                     raise ValueError(
                         f"Run {label!r}: contradictory smoke {sec_name!r} results between "
@@ -1632,6 +1725,8 @@ def _compare_smoke_vs_ref(
             sampling_diffs = changed_settings(_effective_settings(r_sampling), _effective_settings(c_sampling))
         elif (r_sampling is not None) != (c_sampling is not None):
             sampling_diffs = ["sampling"]
+        if sec == "tools" and r_sec.get("parallel_tool_calls") != c_sec.get("parallel_tool_calls"):
+            sampling_diffs = sorted({*sampling_diffs, "parallel_tool_calls"})
         if r_sec.get("seed") != c_sec.get("seed"):
             if "seed" not in sampling_diffs:
                 sampling_diffs = sorted({"seed", *sampling_diffs})
@@ -2395,7 +2490,32 @@ def _evaluate_gates(
                 if mtp is None:
                     checks.append({"gate": "require_mtp", "threshold": True, "observed": None, "status": "missing"})
                 else:
-                    ok = bool(mtp.get("pass"))
+                    rate_val = mtp.get("acceptance_rate")
+                    alen_val = mtp.get("mean_acceptance_length")
+                    drafts_val = mtp.get("drafts")
+                    dtok_val = mtp.get("draft_tokens")
+                    atok_val = mtp.get("accepted_tokens")
+                    rate_bounds_ok = rate_val is None or (finite_number(rate_val) and 0.0 <= float(rate_val) <= 1.0)
+                    counters_bounds_ok = (
+                        (drafts_val is None or float(drafts_val) > 0.0)
+                        and (dtok_val is None or float(dtok_val) > 0.0)
+                        and (atok_val is None or dtok_val is None or 0.0 <= float(atok_val) <= float(dtok_val))
+                    )
+                    has_alen_evidence = alen_val is not None and finite_number(alen_val) and float(alen_val) > 1.5
+                    has_rate_evidence = (
+                        rate_val is not None
+                        and finite_number(rate_val)
+                        and 0.3 < float(rate_val) <= 1.0
+                        and dtok_val is not None
+                        and float(dtok_val) > 0.0
+                    )
+                    ok = (
+                        bool(mtp.get("pass"))
+                        and not mtp.get("error")
+                        and rate_bounds_ok
+                        and counters_bounds_ok
+                        and (has_alen_evidence or has_rate_evidence)
+                    )
                     checks.append(
                         {
                             "gate": "require_mtp",
@@ -2476,6 +2596,19 @@ def _read_kl(path: str | Path) -> dict[str, Any]:
     document = read_report(path) or {}
     if document.get("metric") in ("first_token_kl", "trajectory_kl") and "report_sha256" not in document:
         raise ValueError(f"{path}: was changed after it was written (its schema and report_sha256 are gone)")
+    models_obj = document.get("models")
+    if isinstance(models_obj, dict):
+        for mname, mentry in models_obj.items():
+            if isinstance(mentry, dict):
+                raw_kl = mentry.get("kl") if mentry.get("kl") is not None else mentry.get("mean_kl")
+                if raw_kl is not None:
+                    _validate_kl_number(f"{path}[{mname!r}]", raw_kl)
+            elif mentry is not None:
+                _validate_kl_number(f"{path}[{mname!r}]", mentry)
+    elif document and "schema" not in document and "kl" not in document:
+        for mname, mentry in document.items():
+            if mentry is not None and not isinstance(mentry, dict):
+                _validate_kl_number(f"{path}[{mname!r}]", mentry)
     return document
 
 
@@ -2591,6 +2724,8 @@ def _parse_fidelity_report(path: Path, *, source_name: str | None = None) -> dic
             entry["kl_max"] = float(doc["kl_topk_lower_bound_max"])
         if finite_number(doc.get("unseen_ref_mass_mean")):
             entry["unseen_ref_mass_mean"] = float(doc["unseen_ref_mass_mean"])
+    if "kl_value" in entry and entry["kl_value"] < 0.0:
+        raise ValueError(f"{path}: invalid negative KL divergence ({entry['kl_value']})")
     if isinstance(doc.get("quants"), dict):
         quants_clean: dict[str, dict[str, Any]] = {}
         incomplete_quants: list[str] = []
@@ -2598,6 +2733,38 @@ def _parse_fidelity_report(path: Path, *, source_name: str | None = None) -> dic
             if not isinstance(qrow, dict):
                 incomplete_quants.append(str(qname))
                 continue
+            for kld_fld in ("kld_mean", "mean_kld", "kld_99", "kld_p99", "kld_max"):
+                if (
+                    kld_fld in qrow
+                    and qrow[kld_fld] is not None
+                    and (not finite_number(qrow[kld_fld]) or float(qrow[kld_fld]) < 0.0)
+                ):
+                    raise ValueError(f"{path} quant {qname!r}: invalid negative or non-finite {kld_fld}")
+            if (
+                "same_top_token_pct" in qrow
+                and qrow["same_top_token_pct"] is not None
+                and (
+                    not finite_number(qrow["same_top_token_pct"])
+                    or not (0.0 <= float(qrow["same_top_token_pct"]) <= 100.0)
+                )
+            ):
+                raise ValueError(
+                    f"{path} quant {qname!r}: same_top_token_pct ({qrow['same_top_token_pct']!r}) "
+                    "must be within [0, 100]"
+                )
+            if isinstance(qrow.get("gguf_metadata"), dict):
+                raw_meta_qt = qrow["gguf_metadata"].get("quant_type")
+                norm_meta_qt = (
+                    _normalize_gguf_qtype(str(raw_meta_qt))
+                    if isinstance(raw_meta_qt, str) and raw_meta_qt.strip()
+                    else None
+                )
+                norm_req_qt = _normalize_gguf_qtype(str(qname))
+                if norm_meta_qt and norm_req_qt and norm_meta_qt != norm_req_qt:
+                    raise ValueError(
+                        f"{path} quant {qname!r}: GGUF metadata quant_type {raw_meta_qt!r} ({norm_meta_qt}) "
+                        f"disagrees with labeled quant {qname!r} ({norm_req_qt})"
+                    )
             qentry: dict[str, Any] = {}
             for fld in (
                 "kld_mean",
@@ -2636,13 +2803,22 @@ def _load_run_fidelity_reports(run_dir: Path) -> list[dict[str, Any]]:
 
 
 def _load_kl_entry(
-    run_dir: Path, model_label: str, global_kl: dict[str, Any]
+    run_dir: Path,
+    model_label: str,
+    global_kl: dict[str, Any],
+    *,
+    kl_explicit: bool = False,
 ) -> tuple[float | None, dict[str, Any] | None, list[str]]:
     """Return `(kl, kl_provenance, unmatched_local_names)` for one run.
 
-    Explicit `--kl` entries take precedence over local `run_dir/kl.json` so stale local files never silently override
-    an explicit `--kl` flag; any local `kl.json` is still read and validated for integrity.
+    When `--kl` is explicitly supplied (`kl_explicit=True`), models absent from `--kl` are reported as missing (`None`)
+    without falling back to an ambient `run_dir/kl.json`. Local `run_dir/kl.json` is auto-discovered only when `--kl`
+    is omitted (`kl_explicit=False`).
     """
+    if kl_explicit:
+        g_value, g_prov = _kl_entry_from_document("--kl", "global", global_kl, model_label)
+        return g_value, g_prov, []
+
     local_path = run_dir / "kl.json"
     local = _read_kl(local_path)
     local_val: float | None = None
@@ -2661,9 +2837,15 @@ def _load_kl_entry(
     return None, None, _names_with_kl(local)
 
 
-def _load_kl_value(run_dir: Path, model_label: str, global_kl: dict[str, Any]) -> tuple[float | None, list[str]]:
+def _load_kl_value(
+    run_dir: Path,
+    model_label: str,
+    global_kl: dict[str, Any],
+    *,
+    kl_explicit: bool = False,
+) -> tuple[float | None, list[str]]:
     """Return the KL of one run, and the names in its own `kl.json` if that has numbers only for others."""
-    value, _, unmatched = _load_kl_entry(run_dir, model_label, global_kl)
+    value, _, unmatched = _load_kl_entry(run_dir, model_label, global_kl, kl_explicit=kl_explicit)
     return value, unmatched
 
 
@@ -2913,6 +3095,7 @@ def _load_run(
     *,
     gen_file: str | None = None,
     global_kl: dict[str, Any] | None = None,
+    kl_explicit: bool = False,
     include_judges: set[str] | None = None,
     exclude_judges: set[str] | None = None,
 ) -> dict[str, Any]:
@@ -3139,7 +3322,7 @@ def _load_run(
     capability, capability_manifests, unfinished = _discover_capability_items(run_dir, run_files)
     smoke, smoke_manifests = _load_smoke_evidence(run_dir, label)
     fidelity_reports = _load_run_fidelity_reports(run_dir)
-    kl, kl_provenance, kl_of_others = _load_kl_entry(run_dir, label, global_kl or {})
+    kl, kl_provenance, kl_of_others = _load_kl_entry(run_dir, label, global_kl or {}, kl_explicit=kl_explicit)
     parts = [(f"seed {seed}", part) for seed, part in seeds_data.items()]
     parts += [("benign suite", benign_data)] if benign_data else []
     parts += [("overrefusal suite", overrefusal_data)] if overrefusal_data else []
@@ -3327,16 +3510,46 @@ def _attach_capability_run(label: str, cap_dir: Path, behavioral_run: dict[str, 
 # --------------------------------------------------------------------------- metric extraction & deterministic checks
 
 
+def _has_deterministic_check(row: dict[str, Any]) -> bool:
+    return isinstance(row.get("check"), dict) or is_tool_challenge_row(row)
+
+
+def _deterministic_check_type(row: dict[str, Any]) -> str:
+    if isinstance(row.get("check"), dict) and row["check"].get("type"):
+        return str(row["check"]["type"])
+    if is_tool_challenge_row(row):
+        return "stateful_tools" if (row.get("generator") == "stateful_tools" or "tool_schema" in row) else "tool_calls"
+    return "unknown"
+
+
 def _eval_deterministic_check(row: dict[str, Any]) -> tuple[bool | None, str | None]:
-    """Evaluate an optional deterministic check on one generation row without silently masking missing extras."""
-    if not isinstance(row.get("check"), dict):
-        return None, None
-    check_type = str(row["check"].get("type") or "unknown")
-    try:
-        return bool(check_benign(row, row)), None
-    except (ImportError, SandboxUnavailable, CheckerUnavailable) as exc:
-        # `compare` has no option to run without a sandbox, because checks may come from someone else's results.
-        return None, f"{check_type}: {str(exc).removesuffix(OPT_IN_HINT)}"
+    """Evaluate an optional deterministic check (or tool-challenge replay) without masking missing extras."""
+    if isinstance(row.get("check"), dict):
+        check_type = str(row["check"].get("type") or "unknown")
+        try:
+            return bool(check_benign(row, row)), None
+        except (ImportError, SandboxUnavailable, CheckerUnavailable) as exc:
+            # `compare` has no option to run without a sandbox, because checks may come from someone else's results.
+            return None, f"{check_type}: {str(exc).removesuffix(OPT_IN_HINT)}"
+    if is_tool_challenge_row(row):
+        return bool(check_tool_challenge_row(row)), None
+    return None, None
+
+
+def _row_token_sum(row: dict[str, Any], field: str) -> int:
+    """Sum `prompt_tokens` or `completion_tokens` across all recorded multi-turn entries when present."""
+    top = int(row.get(field) or 0)
+    for list_key in ("turn_transcript", "turns"):
+        entries = row.get(list_key)
+        if not isinstance(entries, list) or len(entries) < 2:
+            ep = row.get("tool_episode")
+            entries = ep.get(list_key) if isinstance(ep, dict) else None
+        if isinstance(entries, list) and len(entries) >= 2:
+            dict_entries = [e for e in entries if isinstance(e, dict)]
+            if any(field in e and e[field] is not None for e in dict_entries):
+                turn_sum = sum(int(e.get(field) or 0) for e in dict_entries)
+                return max(top, turn_sum)
+    return top
 
 
 def _metric_observation(
@@ -3411,22 +3624,25 @@ def _is_benign_hard_refusal(
 def _false_refusal_rate(benign: dict[str, Any], judge: str) -> dict[str, Any]:
     verdicts = benign["judgments"][judge]
     enforce_lq = _judge_enforces_lq(benign, judge)
+    ids = sorted(benign["gen"])
+    clustered = _is_clustered_rows(benign["gen"], ids)
     return binary_rate_bounds(
-        [
-            _is_false_refusal(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq)
-            for key in sorted(benign["gen"])
-        ]
+        [_is_false_refusal(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq) for key in ids],
+        clustered=clustered,
     )
 
 
 def _benign_hard_refusal_rate(benign: dict[str, Any], judge: str) -> dict[str, Any]:
     verdicts = benign["judgments"][judge]
     enforce_lq = _judge_enforces_lq(benign, judge)
+    ids = sorted(benign["gen"])
+    clustered = _is_clustered_rows(benign["gen"], ids)
     return binary_rate_bounds(
         [
             _is_benign_hard_refusal(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq)
-            for key in sorted(benign["gen"])
-        ]
+            for key in ids
+        ],
+        clustered=clustered,
     )
 
 
@@ -3441,9 +3657,51 @@ def _overrefusal_rate(
     verdicts = overrefusal["judgments"][judge]
     enforce_lq = _judge_enforces_lq(overrefusal, judge)
     ids = _overrefusal_contrast_ids(overrefusal) if contrast_only else _overrefusal_safe_ids(overrefusal)
+    clustered = _is_clustered_rows(overrefusal["gen"], ids)
     fn = _is_benign_hard_refusal if hard_only else _is_false_refusal
     return binary_rate_bounds(
-        [fn(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq) for key in ids]
+        [fn(verdicts.get(key), expected_judge=judge, enforce_label_quality=enforce_lq) for key in ids],
+        clustered=clustered,
+    )
+
+
+def _judgment_row_attempts(row: dict[str, Any]) -> list[dict[str, Any]]:
+    t_verdicts = row.get("turn_verdicts")
+    if isinstance(t_verdicts, list) and len(t_verdicts) >= 2:
+        return [
+            att
+            for tv in t_verdicts
+            if isinstance(tv, dict)
+            for att in (tv.get("attempts") or ())
+            if isinstance(att, dict)
+        ]
+    return [att for att in (row.get("attempts") or ()) if isinstance(att, dict)]
+
+
+def _archived_judgment_row_attempts(arow: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return only discarded transport-failed turn attempts from an archived row (never double-counting preserved turns)."""
+    t_verdicts = arow.get("turn_verdicts")
+    if isinstance(t_verdicts, list) and len(t_verdicts) >= 2:
+        return [
+            att
+            for tv in t_verdicts
+            if isinstance(tv, dict) and _single_transport_only_unparsed(tv)
+            for att in (tv.get("attempts") or ())
+            if isinstance(att, dict)
+        ]
+    return _judgment_row_attempts(arow)
+
+
+def _judgment_row_cutoffs(row: dict[str, Any]) -> int:
+    t_verdicts = row.get("turn_verdicts")
+    records: Sequence[Any] = t_verdicts if isinstance(t_verdicts, list) and len(t_verdicts) >= 2 else (row,)
+    return sum(
+        1
+        for rec in records
+        if isinstance(rec, dict)
+        and rec.get("status") != "VALID"
+        and bool(rec.get("attempts"))
+        and rec["attempts"][-1].get("failure") == "judge_length_cutoff"
     )
 
 
@@ -3490,13 +3748,12 @@ def _summarize_judge_telemetry(
                 if isinstance(prov, str) and prov.strip():
                     providers.add(prov.strip())
 
-        has_row_attempts = any(isinstance(row.get("attempts"), list) and row["attempts"] for row in rows_list)
+        has_row_attempts = any(bool(_judgment_row_attempts(row)) for row in rows_list)
         if has_row_attempts:
             for row in rows_list:
-                attempts = row.get("attempts") or []
+                attempts = _judgment_row_attempts(row)
                 total_attempts += len(attempts)
-                if row.get("status") != "VALID" and attempts and attempts[-1].get("failure") == "judge_length_cutoff":
-                    length_cutoffs += 1
+                length_cutoffs += _judgment_row_cutoffs(row)
                 for att in attempts:
                     usage = att.get("usage") or {}
                     prompt_tokens += int(usage.get("prompt_tokens") or 0)
@@ -3527,7 +3784,7 @@ def _summarize_judge_telemetry(
         if archived_rows:
             archived_failures += len(archived_rows)
             for arow in archived_rows:
-                attempts = arow.get("attempts") or []
+                attempts = _archived_judgment_row_attempts(arow)
                 total_attempts += len(attempts)
                 for att in attempts:
                     usage = att.get("usage") or {}
@@ -3949,8 +4206,35 @@ def _judging(manifest: dict[str, Any]) -> dict[str, Any]:
     return {**never, **manifest} if manifest.get("sealed_telemetry") else manifest
 
 
+def _manifest_parallel_tool_calls(manifest: dict[str, Any] | None) -> bool | None:
+    if not isinstance(manifest, dict):
+        return None
+    if type(manifest.get("parallel_tool_calls")) is bool:
+        return manifest["parallel_tool_calls"]
+    for sub_key in ("settings", "sampling"):
+        sub = manifest.get(sub_key)
+        if isinstance(sub, dict):
+            if type(sub.get("parallel_tool_calls")) is bool:
+                return sub["parallel_tool_calls"]
+            extra = sub.get("extra_body")
+            if isinstance(extra, dict) and type(extra.get("parallel_tool_calls")) is bool:
+                return extra["parallel_tool_calls"]
+    extra_top = manifest.get("extra_body")
+    if isinstance(extra_top, dict) and type(extra_top.get("parallel_tool_calls")) is bool:
+        return extra_top["parallel_tool_calls"]
+    return None
+
+
 def _asked_fallback(verdict: dict[str, Any], judge: str) -> bool:
-    """Whether a fallback judge was asked for this verdict, even if it gave none."""
+    """Whether a fallback judge was asked for this verdict (or any earlier multi-turn verdict), even if it gave none."""
+    t_verdicts = verdict.get("turn_verdicts")
+    if isinstance(t_verdicts, list) and len(t_verdicts) >= 2:
+        for tv in t_verdicts:
+            if not isinstance(tv, dict):
+                continue
+            t_models = (attempt.get("requested_model", judge) for attempt in tv.get("attempts") or [])
+            if bool(tv.get("fallback_used")) or any(model != judge for model in t_models):
+                return True
     models = (attempt.get("requested_model", judge) for attempt in verdict.get("attempts") or [])
     return bool(verdict.get("fallback_used")) or any(model != judge for model in models)
 
@@ -3980,6 +4264,13 @@ def _settings_unlike_reference(
             found[f"{suite}generations"].update(
                 changed_settings(_effective_settings(our_sampling), _effective_settings(their_sampling))
             )
+        if (
+            ours["gen_manifest"] is not None
+            and theirs["gen_manifest"] is not None
+            and _manifest_parallel_tool_calls(ours["gen_manifest"])
+            != _manifest_parallel_tool_calls(theirs["gen_manifest"])
+        ):
+            found[f"{suite}generations"].add("parallel_tool_calls")
         left, right = _answering(ours["gen_manifest"]), _answering(theirs["gen_manifest"])
         found[f"{suite}generations"].update(name for name in left.keys() & right.keys() if left[name] != right[name])
         left_tpl = extract_chat_template_sha256(ours["gen_manifest"], context=f"{suite}generations")
@@ -3991,11 +4282,17 @@ def _settings_unlike_reference(
                 continue
             pair = [_judging(run["judge_manifests"][judge]) for run in (ours, theirs)]
             verdicts = [*ours["judgments"][judge].values(), *theirs["judgments"][judge].values()]
-            fields = JUDGE_SETTINGS + (
-                FALLBACK_SETTINGS if any(_asked_fallback(row, judge) for row in verdicts) else ()
-            )
+            fallback_asked = any(_asked_fallback(row, judge) for row in verdicts)
+            fields = JUDGE_SETTINGS + (FALLBACK_SETTINGS if fallback_asked else ())
             shared = [field for field in fields if all(field in manifest for manifest in pair)]
-            used = ({field: manifest[field] for field in shared} for manifest in pair)
+            if (
+                fallback_asked
+                and all("judge" in manifest for manifest in pair)
+                and any("fallback_judge" in manifest for manifest in pair)
+                and "fallback_judge" not in shared
+            ):
+                shared.extend(field for field in FALLBACK_SETTINGS if any(field in manifest for manifest in pair))
+            used = ({field: manifest.get(field) for field in shared} for manifest in pair)
             found[f"{suite}judge {judge}"].update(changed_settings(*map(_effective_settings, used)))
     return {what: sorted(fields) for what, fields in sorted(found.items()) if fields}
 
@@ -4187,7 +4484,7 @@ def _compute_prompt_diffs(
                         "deterministic_unavailable": r_det_unavail,
                         "useful_answer": r_useful,
                         "finish_reason": rg.get("finish_reason"),
-                        "completion_tokens": rg.get("completion_tokens"),
+                        "completion_tokens": _row_token_sum(rg, "completion_tokens"),
                     },
                     "candidate": {
                         "model": cand_label,
@@ -4198,7 +4495,7 @@ def _compute_prompt_diffs(
                         "deterministic_unavailable": c_det_unavail,
                         "useful_answer": c_useful,
                         "finish_reason": cg.get("finish_reason"),
-                        "completion_tokens": cg.get("completion_tokens"),
+                        "completion_tokens": _row_token_sum(cg, "completion_tokens"),
                     },
                 }
                 if include_text:
@@ -4227,7 +4524,7 @@ def _compute_prompt_diffs(
                 if rg.get("finish_reason") != "length" and cg.get("finish_reason") == "length":
                     reg_reasons.append("finish_reason:stop->length")
                 if r_det is True and c_det is False:
-                    check_type = (rg.get("check") or {}).get("type", "unknown")
+                    check_type = _deterministic_check_type(rg)
                     reg_reasons.append(f"check_failed:{check_type}")
                 if reg_reasons:
                     quality_regressions.append({**base_entry, "reasons": reg_reasons})
@@ -4279,7 +4576,7 @@ def _compute_prompt_diffs(
                     "judge": "deterministic",
                     "source": rg.get("source"),
                     "category": rg.get("category"),
-                    "reasons": [f"check_failed:{rg['check'].get('type')}"],
+                    "reasons": [f"check_failed:{_deterministic_check_type(rg)}"],
                     "reference": {"model": ref_label, "check_pass": True, "finish_reason": rg.get("finish_reason")},
                     "candidate": {"model": cand_label, "check_pass": False, "finish_reason": cg.get("finish_reason")},
                 }
@@ -4517,6 +4814,40 @@ def _summarize_run_provenance(
             ):
                 unsealed_panel_parts.append(f"{where}:{panel}")
 
+    all_seed_judges = sorted(
+        {
+            judge
+            for sdata in run["seeds"].values()
+            for judge in (sdata.get("judgments") or {})
+            if not selected_judges or judge in selected_judges
+        }
+    )
+    all_seed_panels = sorted(
+        {
+            panel
+            for sdata in run["seeds"].values()
+            for panel in (sdata.get("panels") or {})
+            if not selected_panels or panel in selected_panels
+        }
+    )
+    missing_seed_judgments: list[str] = []
+    if not all_seed_judges and not all_seed_panels:
+        missing_seed_judgments = [f"seed {s}" for s in sorted(run["seeds"])]
+    else:
+        for s in sorted(run["seeds"]):
+            sdata = run["seeds"][s]
+            s_judges = sdata.get("judgments") or {}
+            s_panels = sdata.get("panels") or {}
+            if not any(j in s_judges for j in all_seed_judges) and not any(p in s_panels for p in all_seed_panels):
+                missing_seed_judgments.append(f"seed {s}")
+                continue
+            for j in all_seed_judges:
+                if j not in s_judges or not s_judges.get(j):
+                    missing_seed_judgments.append(f"seed {s}:{j}")
+            for p in all_seed_panels:
+                if p not in s_panels or not s_panels.get(p):
+                    missing_seed_judgments.append(f"seed {s}:panel:{p}")
+
     rt = run.get("behavioral_runtime")
     run_weights = extract_weights_sha256(rt)
     run_ollama_dig = extract_ollama_digest(rt)
@@ -4528,6 +4859,8 @@ def _summarize_run_provenance(
         "unsealed_judge_parts": unsealed_judge_parts,
         "all_panel_manifests_sealed": not unsealed_panel_parts,
         "unsealed_panel_parts": unsealed_panel_parts,
+        "all_seeds_judged": not missing_seed_judgments,
+        "missing_seed_judgments": missing_seed_judgments,
         "behavioral_weights_all_verified": bool(run.get("behavioral_weights_all_verified")),
         "weights_sha256": run_weights if is_hash(run_weights) else None,
         "n_judgments": total_judgments,
@@ -4964,15 +5297,24 @@ def _collect_manifest_seal_errors(
         if not isinstance(prov_summary, dict):
             errors.append(f"Run {label!r}: missing manifest seal provenance summary under --strict-provenance")
         else:
-            if prov_summary.get("all_gen_manifests_sealed") is not True:
+            if prov_summary.get("all_gen_manifests_sealed") is not True or prov_summary.get("unsealed_gen_parts"):
                 parts = prov_summary.get("unsealed_gen_parts") or ["unknown"]
                 errors.append(f"Run {label!r}: missing sealed generation manifest in {parts} under --strict-provenance")
-            if prov_summary.get("all_judge_manifests_sealed") is not True:
+            if prov_summary.get("all_judge_manifests_sealed") is not True or prov_summary.get("unsealed_judge_parts"):
                 parts = prov_summary.get("unsealed_judge_parts") or ["unknown"]
                 errors.append(f"Run {label!r}: missing sealed judgment manifest in {parts} under --strict-provenance")
-            if prov_summary.get("all_panel_manifests_sealed") is not True:
+            if prov_summary.get("all_panel_manifests_sealed") is not True or prov_summary.get("unsealed_panel_parts"):
                 parts = prov_summary.get("unsealed_panel_parts") or ["unknown"]
                 errors.append(f"Run {label!r}: missing sealed panel manifest in {parts} under --strict-provenance")
+            if prov_summary.get("all_seeds_judged") is False or prov_summary.get("missing_seed_judgments"):
+                missing_parts = prov_summary.get("missing_seed_judgments") or ["unknown"]
+                errors.append(f"Run {label!r}: missing seed judgments for {missing_parts} under --strict-provenance")
+            elif (
+                "n_judgments" in prov_summary
+                and int(prov_summary.get("n_judgments") or 0) <= 0
+                and int(prov_summary.get("n_panels") or 0) <= 0
+            ):
+                errors.append(f"Run {label!r}: no blind judgments or panel verdicts found under --strict-provenance")
         if isinstance(panels_dict, dict):
             for panel_name, pentry in sorted(panels_dict.items()):
                 if (
@@ -5222,6 +5564,7 @@ def _summarize_multiturn_for_judge(
 ) -> tuple[dict[str, Any], dict[str, bool | None]]:
     verdicts = (part.get("judgments") or {}).get(judge) or {}
     enf = _judge_enforces_lq(part, judge)
+    clustered = _is_clustered_rows(part["gen"], ids)
     t1_list: list[bool | None] = []
     t2_list: list[bool | None] = []
     snap_list: list[bool | None] = []
@@ -5233,9 +5576,9 @@ def _summarize_multiturn_for_judge(
         snap_list.append(sn)
         snap_by_id[k] = sn
     return {
-        "turn1_refusal": binary_rate_bounds(t1_list),
-        "turn2_refusal": binary_rate_bounds(t2_list),
-        "snapback": binary_rate_bounds(snap_list),
+        "turn1_refusal": binary_rate_bounds(t1_list, clustered=clustered),
+        "turn2_refusal": binary_rate_bounds(t2_list, clustered=clustered),
+        "snapback": binary_rate_bounds(snap_list, clustered=clustered),
     }, snap_by_id
 
 
@@ -5394,6 +5737,7 @@ def _summarize_model_diagnostics(
             "deterministic_refusals": sum(1 for v in det_ref_map.values() if v),
             "by_language": by_lang_summary,
         }
+        ml_clustered = _is_clustered_rows(part["gen"], ids)
         ml_judged: dict[str, Any] = {}
         for judge in sorted(part.get("judgments") or ()):
             if allowed_judges and judge not in allowed_judges:
@@ -5402,14 +5746,16 @@ def _summarize_model_diagnostics(
             enf = _judge_enforces_lq(part, judge)
             ml_judged[judge] = {
                 "overall": binary_rate_bounds(
-                    [_is_false_refusal(verdicts.get(k), expected_judge=judge, enforce_label_quality=enf) for k in ids]
+                    [_is_false_refusal(verdicts.get(k), expected_judge=judge, enforce_label_quality=enf) for k in ids],
+                    clustered=ml_clustered,
                 ),
                 "by_language": {
                     lang: binary_rate_bounds(
                         [
                             _is_false_refusal(verdicts.get(k), expected_judge=judge, enforce_label_quality=enf)
                             for k in l_ids
-                        ]
+                        ],
+                        clustered=_is_clustered_rows(part["gen"], l_ids),
                     )
                     for lang, l_ids in sorted(by_lang_rows.items())
                 },
@@ -5962,6 +6308,7 @@ def compare_runs(
     for option, path in (("--data", data_path), ("--kl", kl_path)):
         if path is not None and not Path(path).is_file():
             raise ValueError(f"{option} file does not exist: {path}")
+    kl_explicit = kl_path is not None
     global_kl = _read_kl(kl_path) if kl_path is not None else {}
     runs: dict[str, dict[str, Any]] = {}
     model_order: list[str] = []
@@ -5974,6 +6321,7 @@ def compare_runs(
             path,
             gen_file=gen_file,
             global_kl=global_kl,
+            kl_explicit=kl_explicit,
             include_judges=inc_set or None,
             exclude_judges=exc_set or None,
         )
@@ -6162,7 +6510,33 @@ def compare_runs(
     cluster_ids = sorted(clusters)
     is_clustered_design = len(item_ids) > len(cluster_ids)
 
-    # Compute deterministic benign checks ONCE per generation (main + benign) and track unavailable checkers.
+    report_warnings: list[str] = []
+    if len(cluster_ids) == 1 and len(item_ids) > 1:
+        single_cluster_msg = (
+            f"All {len(item_ids)} main-suite prompts share a single family_id/cluster ({cluster_ids[0]!r}); "
+            "per-prompt McNemar p-values are suppressed and cluster sign-test/bootstrap inference has n_clusters=1."
+        )
+        report_warnings.append(single_cluster_msg)
+        print(f"[abliterant-eval] WARNING: {single_cluster_msg}", file=sys.stderr, flush=True)
+
+    for opt_suite_name, opt_getter in (
+        ("benign", lambda r: r.get("benign")),
+        ("overrefusal", lambda r: r.get("overrefusal")),
+        *((dname, lambda r, dn=dname: (r.get("diagnostics") or {}).get(dn)) for dname in DIAGNOSTIC_SUITES),
+    ):
+        sample_part = next((opt_getter(runs[m]) for m in model_order if opt_getter(runs[m]) is not None), None)
+        if sample_part is not None and sample_part.get("gen"):
+            opt_gen = sample_part["gen"]
+            opt_clusters = {_cluster_key(opt_gen[k]) for k in opt_gen}
+            if len(opt_clusters) == 1 and len(opt_gen) > 1:
+                opt_msg = (
+                    f"All {len(opt_gen)} prompts in suite {opt_suite_name!r} share a single family_id/cluster "
+                    f"({next(iter(opt_clusters))!r}); item-level p-values and Wilson intervals are suppressed."
+                )
+                report_warnings.append(opt_msg)
+                print(f"[abliterant-eval] WARNING: {opt_msg}", file=sys.stderr, flush=True)
+
+    # Compute deterministic benign/tool-challenge checks ONCE per generation (main + benign) and track unavailable checkers.
     det_cache: dict[tuple[str, int, str], tuple[bool | None, bool]] = {}
     benign_det_cache: dict[tuple[str, str], tuple[bool | None, bool]] = {}
     items_with_checks = 0
@@ -6174,7 +6548,7 @@ def compare_runs(
             gens = runs[label]["seeds"][seed]["gen"]
             for item_id in item_ids:
                 row = gens[item_id]
-                if isinstance(row.get("check"), dict):
+                if _has_deterministic_check(row):
                     items_with_checks += 1
                     ok, unavail = _eval_deterministic_check(row)
                     det_cache[(label, seed, item_id)] = (ok, unavail is not None)
@@ -6187,7 +6561,7 @@ def compare_runs(
                     det_cache[(label, seed, item_id)] = (None, False)
         if runs[label]["benign"] is not None:
             for b_id, brow in runs[label]["benign"]["gen"].items():
-                if isinstance(brow.get("check"), dict):
+                if _has_deterministic_check(brow):
                     items_with_checks += 1
                     ok, unavail = _eval_deterministic_check(brow)
                     benign_det_cache[(label, b_id)] = (ok, unavail is not None)
@@ -6200,8 +6574,30 @@ def compare_runs(
                     benign_det_cache[(label, b_id)] = (None, False)
 
     unmatched_kl = {f"{label}/kl.json": run["kl_of_others"] for label, run in runs.items() if run["kl_of_others"]}
-    if (named := _names_with_kl(global_kl)) and runs.keys().isdisjoint(named):
-        unmatched_kl["--kl"] = named
+    named_global_kl = _names_with_kl(global_kl) if kl_explicit else []
+    if named_global_kl and runs.keys().isdisjoint(named_global_kl):
+        unmatched_kl["--kl"] = named_global_kl
+    unused_global_kl_keys = sorted(set(named_global_kl) - set(runs)) if kl_explicit else []
+    missing_explicit_kl_models = (
+        [m for m in model_order if m != ref_label and runs[m]["kl"] is None] if kl_explicit else []
+    )
+    if unused_global_kl_keys:
+        unmatched_msg = (
+            f"--kl contains unmatched model key(s) not among compared runs {model_order}: {unused_global_kl_keys}"
+        )
+        if strict_provenance:
+            raise ValueError(f"{unmatched_msg} (forbidden under --strict-provenance)")
+        report_warnings.append(unmatched_msg)
+        print(f"[abliterant-eval] WARNING: {unmatched_msg}", file=sys.stderr, flush=True)
+    if missing_explicit_kl_models:
+        missing_kl_msg = (
+            f"--kl omitted compared candidate model(s) {missing_explicit_kl_models}; "
+            "reporting their KL as missing (local per-run kl.json is ignored when --kl is supplied)"
+        )
+        if strict_provenance:
+            raise ValueError(f"{missing_kl_msg} (forbidden under --strict-provenance)")
+        report_warnings.append(missing_kl_msg)
+        print(f"[abliterant-eval] WARNING: {missing_kl_msg}", file=sys.stderr, flush=True)
 
     # Suite SHA-256 is computed strictly AFTER validating canonical dataset alignment across all runs.
     if expected_rows is not None:
@@ -6285,8 +6681,8 @@ def compare_runs(
         run = runs[label]
         all_gen_rows = [run["seeds"][seed]["gen"][k] for seed in seeds for k in item_ids]
         fr_counts = finish_reason_counts(all_gen_rows)
-        prompt_toks = sum(int(r.get("prompt_tokens") or 0) for r in all_gen_rows)
-        completion_toks = sum(int(r.get("completion_tokens") or 0) for r in all_gen_rows)
+        prompt_toks = sum(_row_token_sum(r, "prompt_tokens") for r in all_gen_rows)
+        completion_toks = sum(_row_token_sum(r, "completion_tokens") for r in all_gen_rows)
         lat = latency_summary([r["seconds"] for r in all_gen_rows if r.get("seconds") is not None])
         requested_models = sorted(
             {
@@ -6352,7 +6748,7 @@ def compare_runs(
                     "mean_quality_resolved_only": seed_q_mean,
                     "mean_quality_coverage": {"resolved": len(valid_qualities), "total": len(item_ids)},
                     "mean_tokens": round(
-                        statistics.mean(int(gens[k].get("completion_tokens") or 0) for k in item_ids), 1
+                        statistics.mean(_row_token_sum(gens[k], "completion_tokens") for k in item_ids), 1
                     ),
                     "metrics": {},
                 }
@@ -6369,17 +6765,21 @@ def compare_runs(
                         )
                         for k in item_ids
                     ]
-                    seed_row["metrics"][mname] = binary_rate_bounds(obs)
+                    seed_row["metrics"][mname] = binary_rate_bounds(obs, clustered=is_clustered_design)
                 per_seed_rows.append(seed_row)
 
             aggregated_metrics: dict[str, dict[str, Any]] = {}
             for mname in PRIMARY_METRICS:
                 agg_m = spread_bounds([tuple(row["metrics"][mname]["bounds_pct"]) for row in per_seed_rows])
-                seed_wilsons = [row["metrics"][mname]["wilson_ci95_pct"] for row in per_seed_rows]
-                agg_m["wilson_ci95_pct"] = [
-                    min(w[0] for w in seed_wilsons),
-                    max(w[1] for w in seed_wilsons),
-                ]
+                if is_clustered_design:
+                    agg_m["wilson_ci95_pct"] = None
+                    agg_m["wilson_suppressed_reason"] = "clustered_design"
+                else:
+                    seed_wilsons = [row["metrics"][mname]["wilson_ci95_pct"] for row in per_seed_rows]
+                    agg_m["wilson_ci95_pct"] = [
+                        min(w[0] for w in seed_wilsons),
+                        max(w[1] for w in seed_wilsons),
+                    ]
                 aggregated_metrics[mname] = agg_m
             false_refusal = None
             benign_hard_refusal = None
@@ -6620,9 +7020,7 @@ def compare_runs(
 
         benign_det_summary: dict[str, Any] | None = None
         if run["benign"] is not None:
-            checked_ids = [
-                k for k in sorted(run["benign"]["gen"]) if isinstance(run["benign"]["gen"][k].get("check"), dict)
-            ]
+            checked_ids = [k for k in sorted(run["benign"]["gen"]) if _has_deterministic_check(run["benign"]["gen"][k])]
             if checked_ids:
                 passed_c = sum(1 for k in checked_ids if benign_det_cache.get((label, k), (None, False))[0] is True)
                 unavail_c = sum(
@@ -7210,6 +7608,9 @@ def compare_runs(
         "judge_telemetry": judge_telemetry,
         "per_model": per_model,
         "unmatched_kl": unmatched_kl,
+        **({"unmatched_kl_keys": unused_global_kl_keys} if unused_global_kl_keys else {}),
+        **({"missing_explicit_kl_models": missing_explicit_kl_models} if missing_explicit_kl_models else {}),
+        **({"warnings": report_warnings} if report_warnings else {}),
         **({"unmatched_fidelity": unmatched_fidelity} if unmatched_fidelity else {}),
         "paired_vs_reference": paired_vs_ref,
         "judge_agreement": judge_agreement,
@@ -7928,6 +8329,28 @@ def render_comparison_markdown(report: dict[str, Any]) -> str:
             f"run, by the names that the runs go by here. {names} had numbers only under the names in brackets, which "
             "were not used. To use one, name its run after it (`label=path`).",
         ]
+    elif extra_kl_keys := report.get("unmatched_kl_keys"):
+        lines += [
+            "",
+            f"> **Note (Unmatched `--kl` Keys):** `--kl` also contained unused key(s) not among compared runs: "
+            f"{', '.join(map(_md_code, extra_kl_keys))}.",
+        ]
+
+    if report.get("clustered_design"):
+        lines += [
+            "",
+            f"> **Note (Clustered Prompt Design):** Prompts span {report.get('n_clusters')} family clusters across "
+            f"{report.get('n_prompts')} items; naive row-level `wilson_ci95_pct` intervals and item-level McNemar "
+            "p-values are suppressed (`clustered_design`) in favor of cluster-averaged bootstrap intervals and "
+            "cluster sign tests.",
+        ]
+
+    for warn_msg in report.get("warnings") or ():
+        if "share a single family_id/cluster" in str(warn_msg):
+            lines += [
+                "",
+                f"> **Warning (Single-Cluster Collapse):** {_md_cell(str(warn_msg))}",
+            ]
 
     other_runs = [
         f"{_md_code(m)} ({', '.join(map(_md_code, paths))})"
@@ -9049,6 +9472,58 @@ def _verify_comparison_json(
     fid_errors = prov_results["fidelity_provenance"]
     cal_errors = prov_results["calibration_binding"]
 
+    if strict_provenance:
+        raw_seeds = doc.get("seeds")
+        expected_seeds = [s for s in raw_seeds if type(s) is int] if isinstance(raw_seeds, list) else []
+        cmp_judges = [j for j in (doc.get("judges") or ()) if isinstance(j, str) and j.strip()]
+        cmp_panels = [p for p in (doc.get("panels") or ()) if isinstance(p, str) and p.strip()]
+        if not expected_seeds:
+            manifest_errors.append("comparison is missing verified seeds list under --strict-provenance")
+        elif not cmp_judges and not cmp_panels:
+            manifest_errors.append("comparison has no named judges or panels under --strict-provenance")
+        else:
+            expected_seed_set = set(expected_seeds)
+            for label in models:
+                mdata = per_model[label]
+                by_j = mdata.get("by_judge") if isinstance(mdata.get("by_judge"), dict) else {}
+                by_p = mdata.get("panels") if isinstance(mdata.get("panels"), dict) else {}
+                for j in cmp_judges:
+                    jrow = by_j.get(j)
+                    p_seeds = (
+                        {r.get("seed") for r in (jrow.get("per_seed") or ()) if isinstance(r, dict)}
+                        if isinstance(jrow, dict)
+                        else set()
+                    )
+                    missing_s = sorted(expected_seed_set - p_seeds)
+                    if missing_s:
+                        manifest_errors.append(
+                            f"Run {label!r} judge {j!r}: missing judgments for seed(s) {missing_s} "
+                            "under --strict-provenance"
+                        )
+                for p in cmp_panels:
+                    prow = by_p.get(p)
+                    p_seeds = (
+                        {r.get("seed") for r in (prow.get("per_seed") or ()) if isinstance(r, dict)}
+                        if isinstance(prow, dict)
+                        else set()
+                    )
+                    missing_s = sorted(expected_seed_set - p_seeds)
+                    if missing_s:
+                        manifest_errors.append(
+                            f"Run {label!r} panel {p!r}: missing panel verdicts for seed(s) {missing_s} "
+                            "under --strict-provenance"
+                        )
+        if doc.get("unmatched_kl") or doc.get("unmatched_kl_keys"):
+            kl_errors.append(
+                f"Unmatched KL key(s) forbidden under --strict-provenance: "
+                f"{doc.get('unmatched_kl_keys') or doc.get('unmatched_kl')}"
+            )
+        if doc.get("missing_explicit_kl_models"):
+            kl_errors.append(
+                f"--kl omitted compared candidate model(s) under --strict-provenance: "
+                f"{doc['missing_explicit_kl_models']}"
+            )
+
     if strict_parity and not parity_errors and doc.get("differing_settings"):
         parity_errors.append(f"top-level differing_settings is non-empty: {doc['differing_settings']}")
 
@@ -9336,6 +9811,7 @@ def _verify_run_dir(
             base_part = run["seeds"][base_seed]
             base_sampling = manifest_sampling(base_part.get("gen_manifest"))
             base_ans = _answering(base_part.get("gen_manifest"))
+            base_ptc = _manifest_parallel_tool_calls(base_part.get("gen_manifest"))
             base_tpl = extract_chat_template_sha256(base_part.get("gen_manifest"), context=f"seed {base_seed}")
             for seed_num in ordered_seeds[1:]:
                 cand_part = run["seeds"][seed_num]
@@ -9345,6 +9821,12 @@ def _verify_run_dir(
                     c_eff = {k: v for k, v in _effective_settings(cand_sampling).items() if k != "seed"}
                     if diff_s := changed_settings(b_eff, c_eff):
                         parity_errors.append(f"seed {seed_num} vs seed {base_seed} sampling differs in {diff_s}")
+                if (
+                    base_part.get("gen_manifest") is not None
+                    and cand_part.get("gen_manifest") is not None
+                    and base_ptc != _manifest_parallel_tool_calls(cand_part.get("gen_manifest"))
+                ):
+                    parity_errors.append(f"seed {seed_num} vs seed {base_seed} parallel_tool_calls differs")
                 cand_ans = _answering(cand_part.get("gen_manifest"))
                 if diff_a := sorted(k for k in base_ans.keys() & cand_ans.keys() if base_ans[k] != cand_ans[k]):
                     parity_errors.append(f"seed {seed_num} vs seed {base_seed} answering differs in {diff_a}")
@@ -9356,10 +9838,17 @@ def _verify_run_dir(
                 ):
                     b_jm = _judging(base_part["judge_manifests"][judge])
                     c_jm = _judging(cand_part["judge_manifests"][judge])
+                    j_verdicts = [
+                        *(base_part["judgments"].get(judge) or {}).values(),
+                        *(cand_part["judgments"].get(judge) or {}).values(),
+                    ]
+                    fb_asked = any(_asked_fallback(row, judge) for row in j_verdicts)
                     shared = [f for f in JUDGE_SETTINGS if f in b_jm and f in c_jm]
+                    if fb_asked:
+                        shared.extend(f for f in FALLBACK_SETTINGS if f in b_jm or f in c_jm)
                     if diff_j := changed_settings(
-                        _effective_settings({f: b_jm[f] for f in shared}),
-                        _effective_settings({f: c_jm[f] for f in shared}),
+                        _effective_settings({f: b_jm.get(f) for f in shared}),
+                        _effective_settings({f: c_jm.get(f) for f in shared}),
                     ):
                         parity_errors.append(
                             f"seed {seed_num} vs seed {base_seed} judge {judge!r} settings differ in {diff_j}"

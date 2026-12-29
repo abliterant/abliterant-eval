@@ -102,9 +102,10 @@ def run_hf_fidelity(
     validate_counts(k=k)
     require_own_results(ref=ref_path, save_ref=save_ref, out=out)
     resolved_model = require_model_path(model, allow_hub_repo_id=True)
+    v_sha = kl_mod.resolve_vocab_sha256(resolved_model, trust_remote_code=trust_remote_code)
     t0 = time.monotonic()
     seqs, plens = load_evalset(evalset_path, n_seq)
-    ref = None if save_ref else load_reference(ref_path, seqs, plens, k=k)
+    ref = None if save_ref else load_reference(ref_path, seqs, plens, k=k, vocab_sha256=v_sha)
     load_kwargs: dict[str, Any] = {
         "model_class": model_class,
         "device_map": resolved_device_map,
@@ -172,7 +173,7 @@ def run_hf_fidelity(
     res["trust_remote_code"] = trust_remote_code
     if ref is None:
         rows = (np.concatenate(ids_all), np.concatenate(lps_all), act, np.concatenate(residuals))
-        save_reference(ref_path, seqs, plens, *rows, report=res, out=out)
+        save_reference(ref_path, seqs, plens, *rows, report=res, out=out, vocab_sha256=v_sha)
     elif out:
         FIDELITY_REPORT.write(out, res)
     return res

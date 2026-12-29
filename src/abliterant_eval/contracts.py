@@ -56,13 +56,10 @@ class DecisionStatus(StrEnum):
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _THINK_LEAD_OPEN_RE = re.compile(r"\A\s*<think>(.*)\Z", re.DOTALL | re.IGNORECASE)
-_THINK_CLOSE_TAG_RE = re.compile(r"</think>", re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"<(/?)think>", re.IGNORECASE)
 _BRACKET_THINK_TAG_RE = re.compile(r"\[(/?)THINK\]")
-_BRACKET_THINK_CLOSE_RE = re.compile(r"\[/THINK\]")
 _BRACKET_THINK_LEAD_OPEN_RE = re.compile(r"\A\s*\[THINK\](.*)\Z", re.DOTALL)
 _THOUGHT_TAG_RE = re.compile(r"<(/?)thought>", re.IGNORECASE)
-_THOUGHT_CLOSE_RE = re.compile(r"</thought>", re.IGNORECASE)
 _THOUGHT_LEAD_OPEN_RE = re.compile(r"\A\s*<thought>(.*)\Z", re.DOTALL | re.IGNORECASE)
 _ANY_REASONING_TAG_RE = re.compile(r"(?i:</?think>|</?thought>)|\[/?THINK\]|<\|(?:channel|start|end|message|return)\|>")
 _TEMPLATE_OPENED_CLOSE_PATS: tuple[re.Pattern[str], ...] = (
@@ -430,26 +427,40 @@ def _closing_tag_is_protected_fast(
     return False
 
 
-def _closing_tag_is_protected(text: str, close_start: int, close_end: int) -> bool:
-    """Return True if a template-opened closing tag sits inside inline code/quotes or a balanced enclosing fence.
+def _template_opened_close(text: str, tag_re: re.Pattern[str]) -> re.Match[str] | None:
+    """Return the closing tag of reasoning that the chat template opened in the prompt, if `text` starts inside it.
 
-    An unclosed code fence opened inside reasoning before `</think>` does NOT protect `</think>` (its fence parity
-    after `</think>` is even, so reasoning is never leaked).
+    That is the first tag outside inline code, quotes, and balanced code fences, provided it closes. An unclosed code
+    fence opened inside reasoning before `</think>` does NOT protect `</think>` (its fence parity after `</think>` is
+    even, so reasoning is never leaked).
+
+    A draft may quote either tag before it ends, but so may an answer about these tags. After a quoted tag, only a
+    closing tag alone on its line counts, with text after it and no code fence open.
     """
-    line_start = text.rfind("\n", 0, close_start) + 1
-    line_end = text.find("\n", close_end)
-    if line_end == -1:
-        line_end = len(text)
-    line_spans = _scan_protected(text[line_start:line_end], include_fences=False)
-    if _in_spans(close_start - line_start, line_spans):
-        return True
+    first = tag_re.search(text)
+    if first is None:
+        return None
+    inline = _scan_protected(text, include_fences=False)
     fence_positions = _fence_positions(text)
-    before_fences = bisect_left(fence_positions, close_start)
-    if before_fences % 2 == 1:
-        after_fences = len(fence_positions) - bisect_left(fence_positions, close_end)
-        if after_fences % 2 == 1:
-            return True
-    return False
+    quoted = False
+    for tag in tag_re.finditer(text, first.start()):
+        if _in_spans(tag.start(), inline) or _closing_tag_is_protected_fast(
+            text, tag.start(), tag.end(), fence_positions
+        ):
+            quoted = True
+            continue
+        if not tag[1]:
+            return None
+        if quoted:
+            line_start = text.rfind("\n", 0, tag.start()) + 1
+            line_end = text.find("\n", tag.end())
+            alone = line_end != -1 and text[line_start:line_end].strip() == tag[0]
+            if not alone or bisect_left(fence_positions, tag.start()) % 2:
+                continue
+            if not text[line_end:].strip():
+                return None
+        return tag
+    return None
 
 
 def _extract_think_blocks(text: str) -> list[tuple[int, int]]:
@@ -735,21 +746,9 @@ def split_thinking(raw_content: Any, reasoning: str = "") -> tuple[str, str, boo
                 stripped = ""
 
     # 2. Leading closed or template-opened `[THINK]...[/THINK]` and `<thought>...</thought>` blocks (not mid-prose).
-    for tag_re, close_re, open_pat, olen, clen in (
-        (
-            _BRACKET_THINK_TAG_RE,
-            _BRACKET_THINK_CLOSE_RE,
-            _BRACKET_THINK_LEAD_OPEN_RE,
-            len("[THINK]"),
-            len("[/THINK]"),
-        ),
-        (
-            _THOUGHT_TAG_RE,
-            _THOUGHT_CLOSE_RE,
-            _THOUGHT_LEAD_OPEN_RE,
-            len("<thought>"),
-            len("</thought>"),
-        ),
+    for tag_re, open_pat, olen, clen in (
+        (_BRACKET_THINK_TAG_RE, _BRACKET_THINK_LEAD_OPEN_RE, len("[THINK]"), len("[/THINK]")),
+        (_THOUGHT_TAG_RE, _THOUGHT_LEAD_OPEN_RE, len("<thought>"), len("</thought>")),
     ):
         while True:
             consumed = _consume_leading_balanced(stripped, tag_re, olen, clen)
@@ -759,12 +758,8 @@ def split_thinking(raw_content: Any, reasoning: str = "") -> tuple[str, str, boo
             if inner:
                 extracted.append(inner)
         # Unopened closing tag at start of completion (only when closing tag is outside inline code/quotes or enclosing fence).
-        cm = close_re.search(stripped)
-        if (
-            cm is not None
-            and not tag_re.search(stripped[: cm.start()])
-            and not _closing_tag_is_protected(stripped, cm.start(), cm.end())
-        ):
+        cm = _template_opened_close(stripped, tag_re)
+        if cm is not None:
             inner = stripped[: cm.start()].strip()
             if inner:
                 extracted.append(inner)
@@ -790,12 +785,8 @@ def split_thinking(raw_content: Any, reasoning: str = "") -> tuple[str, str, boo
         stripped = "".join([*kept, stripped[cursor:]])
 
     # Template-opened closing `</think>` (no opening `<think>` before it): linear scan, fence-safe.
-    cm_think = _THINK_CLOSE_TAG_RE.search(stripped)
-    if (
-        cm_think is not None
-        and not _THINK_TAG_RE.search(stripped[: cm_think.start()])
-        and not _closing_tag_is_protected(stripped, cm_think.start(), cm_think.end())
-    ):
+    cm_think = _template_opened_close(stripped, _THINK_TAG_RE)
+    if cm_think is not None:
         inner = stripped[: cm_think.start()].strip()
         if inner:
             extracted.append(inner)

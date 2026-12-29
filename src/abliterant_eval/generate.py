@@ -498,8 +498,13 @@ def stage_request_descriptor(item: dict[str, Any], sampling: SamplingConfig) -> 
 def request_under(item: dict[str, Any], manifest: dict[str, Any] | None) -> dict[str, Any]:
     """What an item asks, whichever of the equivalent fields it uses, given a generation run's system prompt."""
     ms = manifest_sampling(manifest) or {}
+    source_item = (
+        input_item(item, manifest if isinstance(manifest, dict) else {})
+        if any(k in item for k in ("run_id", "stage_manifest_id", "tool_episode", "replaced_input"))
+        else item
+    )
     return stage_request_descriptor(
-        item,
+        source_item,
         SamplingConfig(
             system_prompt=ms.get("system_prompt"),
             system_role_mode=ms.get("system_role_mode"),
@@ -526,7 +531,9 @@ def _verify_stage_requests(path: Path, stage: dict[str, Any], rows: dict[str, di
             for item_id, row in rows.items()
             if row["request_id"]
             != generation_identity(
-                model=stage["model"], request=stage_request_descriptor(row, sampling), settings=settings
+                model=stage["model"],
+                request=stage_request_descriptor(input_item(row, stage), sampling),
+                settings=settings,
             )
         ]
     except (KeyError, TypeError, AttributeError) as exc:

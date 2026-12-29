@@ -14,6 +14,7 @@ import numpy as np
 
 from abliterant_eval.fidelity.reference import (
     FIDELITY_REPORT,
+    checkpoint_vocab_sha256,
     full_logit_metrics,
     load_evalset,
     load_reference,
@@ -45,9 +46,10 @@ def run_onnx_fidelity(
     require_own_results(ref=ref_path, save_ref=False, out=out)
     resolved_model = require_model_path(model, allow_hub_repo_id=False)
     check_config_files(resolved_model)
+    v_sha = checkpoint_vocab_sha256(resolved_model)
     t0 = time.monotonic()
     seqs, plens = load_evalset(evalset_path, n_seq)
-    ref = load_reference(ref_path, seqs, plens)
+    ref = load_reference(ref_path, seqs, plens, vocab_sha256=v_sha)
     m = og.Model(resolved_model)
     tok = og.Tokenizer(m)
     kl_all, top1, act_all = [], [], []

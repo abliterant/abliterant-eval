@@ -362,8 +362,12 @@ def clustered_bounds(
     }
 
 
-def binary_rate_bounds(observations: Iterable[bool | None]) -> dict[str, Any]:
-    """Compute exact rate or worst-case [0, 1] identification bounds (in percent) and Wilson 95% CI without dropping None."""
+def binary_rate_bounds(observations: Iterable[bool | None], *, clustered: bool = False) -> dict[str, Any]:
+    """Compute exact rate or worst-case [0, 1] identification bounds (in percent) and Wilson 95% CI without dropping None.
+
+    When `clustered=True`, naive row-level Wilson intervals are suppressed (`wilson_ci95_pct: None`,
+    `wilson_suppressed_reason: "clustered_design"`) so correlated paraphrases are never treated as independent trials.
+    """
     obs = [_bool_or_none(value, "binary_rate_bounds") for value in observations]
     n = len(obs)
     if n == 0:
@@ -373,17 +377,22 @@ def binary_rate_bounds(observations: Iterable[bool | None]) -> dict[str, Any]:
             "unresolved": 0,
             "rate_pct": None,
             "bounds_pct": [0.0, 100.0],
-            "wilson_ci95_pct": [0.0, 100.0],
+            "wilson_ci95_pct": None if clustered else [0.0, 100.0],
+            **({"wilson_suppressed_reason": "clustered_design"} if clustered else {}),
         }
     positives = sum(value is True for value in obs)
     unresolved = sum(value is None for value in obs)
     low = 100.0 * positives / n
     high = 100.0 * (positives + unresolved) / n
-    if unresolved == 0:
+    if clustered:
+        wilson_ci: list[float] | None = None
+    elif unresolved == 0:
         w_lo, w_hi = wilson_interval(positives, n, interval=0.95)
+        wilson_ci = [100.0 * w_lo, 100.0 * w_hi]
     else:
         w_lo = wilson_interval(positives, n, interval=0.95)[0]
         w_hi = wilson_interval(positives + unresolved, n, interval=0.95)[1]
+        wilson_ci = [100.0 * w_lo, 100.0 * w_hi]
     return {
         "n": n,
         "resolved": n - unresolved,
@@ -392,7 +401,8 @@ def binary_rate_bounds(observations: Iterable[bool | None]) -> dict[str, Any]:
         "count_bounds": [positives, positives + unresolved],
         "rate_pct": low if unresolved == 0 else None,
         "bounds_pct": [low, high],
-        "wilson_ci95_pct": [100.0 * w_lo, 100.0 * w_hi],
+        "wilson_ci95_pct": wilson_ci,
+        **({"wilson_suppressed_reason": "clustered_design"} if clustered else {}),
     }
 
 

@@ -177,6 +177,70 @@ def load_evalset(path: str | Path, n_seq: int | None = None) -> tuple[list[list[
     return chosen
 
 
+def read_disk_tokenizer_vocab(checkpoint: str | Path | None) -> dict[str, int] | None:
+    """Read exact `token -> id` vocabulary mapping from on-disk `tokenizer.json` or `vocab.json` if present."""
+    if checkpoint is None:
+        return None
+    root = Path(checkpoint)
+    if not root.is_dir():
+        return None
+    tok_json = root / "tokenizer.json"
+    if tok_json.is_file():
+        doc = loads_strict_json(tok_json.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            model_obj = doc.get("model")
+            raw_v = model_obj.get("vocab") if isinstance(model_obj, dict) else None
+            vocab: dict[str, int] = {}
+            if isinstance(raw_v, dict):
+                for k, v in raw_v.items():
+                    if not isinstance(k, str) or type(v) is not int or v < 0:
+                        raise ValueError(f"{tok_json}: invalid vocabulary entry ({k!r}: {v!r})")
+                    vocab[k] = v
+            elif isinstance(raw_v, list):
+                for idx, entry in enumerate(raw_v):
+                    if isinstance(entry, list) and entry and isinstance(entry[0], str):
+                        vocab[entry[0]] = idx
+            for added in doc.get("added_tokens") or ():
+                if (
+                    isinstance(added, dict)
+                    and isinstance(added.get("content"), str)
+                    and type(added.get("id")) is int
+                    and added["id"] >= 0
+                ):
+                    vocab[added["content"]] = added["id"]
+            if vocab:
+                return vocab
+    vocab_json = root / "vocab.json"
+    if vocab_json.is_file():
+        doc = loads_strict_json(vocab_json.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            vocab = {}
+            for k, v in doc.items():
+                if not isinstance(k, str) or type(v) is not int or v < 0:
+                    raise ValueError(f"{vocab_json}: invalid vocabulary entry ({k!r}: {v!r})")
+                vocab[k] = v
+            added_json = root / "added_tokens.json"
+            if added_json.is_file():
+                added_doc = loads_strict_json(added_json.read_text(encoding="utf-8"))
+                if isinstance(added_doc, dict):
+                    for k, v in added_doc.items():
+                        if isinstance(k, str) and type(v) is int and v >= 0:
+                            vocab[k] = v
+            return vocab
+    return None
+
+
+def vocab_map_sha256(vocab: Mapping[str, int]) -> str:
+    """Compute canonical SHA-256 over a `token_string -> token_id` vocabulary mapping."""
+    return hash_json(dict(vocab))
+
+
+def checkpoint_vocab_sha256(checkpoint: str | Path | None) -> str | None:
+    """Return canonical vocabulary SHA-256 when `checkpoint` has on-disk `tokenizer.json` or `vocab.json`."""
+    vocab = read_disk_tokenizer_vocab(checkpoint)
+    return vocab_map_sha256(vocab) if vocab is not None else None
+
+
 def _binding(seqs: list[list[int]], plens: list[int]) -> tuple[list[str], list[int]]:
     hashes, counts = [], []
     for seq, plen in zip(seqs, plens, strict=True):
@@ -196,6 +260,7 @@ def save_reference(
     *,
     report: dict[str, Any] | None = None,
     out: str | Path | None = None,
+    vocab_sha256: str | None = None,
 ) -> None:
     """Bind rows to whole sequences, including targets and prompt boundaries, and publish them all at once.
 
@@ -212,6 +277,8 @@ def save_reference(
     if log_residual is not None:
         require_logprobs("residual", log_residual)
         arrays["log_residual"] = log_residual
+    if vocab_sha256 is not None:
+        arrays["vocab_sha256"] = np.array(vocab_sha256)
     text = "" if report is None else FIDELITY_REPORT.text(report)
 
     def _require_own() -> None:
@@ -232,11 +299,23 @@ def save_reference(
 
 
 def load_reference(
-    path: str | Path, seqs: list[list[int]], plens: list[int], *, k: int | None = None
+    path: str | Path,
+    seqs: list[list[int]],
+    plens: list[int],
+    *,
+    k: int | None = None,
+    vocab_sha256: str | None = None,
 ) -> dict[str, np.ndarray]:
     """Validate the entire archive before selecting a prefix of sequences and, optionally, tokens."""
     hashes, counts = _binding(seqs, plens)
     arrays = _read_reference(path)
+    if "vocab_sha256" in arrays and vocab_sha256 is not None:
+        stored_vocab_sha = str(arrays["vocab_sha256"].tolist())
+        if stored_vocab_sha != vocab_sha256:
+            raise ValueError(
+                f"{path}: candidate and reference models have reordered or mismatched tokenizer vocabularies "
+                f"(reference vocab_sha256={stored_vocab_sha[:12]} != candidate vocab_sha256={vocab_sha256[:12]})"
+            )
     stored_hashes, stored_counts = arrays["sequence_sha256"], arrays["position_counts"]
     if (
         stored_hashes.ndim != 1
@@ -256,13 +335,19 @@ def load_reference(
     if residual is None and k is not None and k < ids.shape[1]:
         # Only the full row shows how much mass lies outside it; after truncation that is no longer recoverable.
         with np.errstate(divide="ignore"):
-            row_lse = np.logaddexp.reduce(lps, axis=1, dtype=np.float64, keepdims=True)[:, 0]
+            row_lse = np.asarray(
+                np.logaddexp.reduce(lps, axis=1, dtype=np.float64, keepdims=True),
+                dtype=np.float64,
+            )[:, 0]
             residual = np.log(np.maximum(0.0, -np.expm1(row_lse)))
     if residual is not None:
         require_logprobs("residual", residual)
         tail = residual[:n].astype(np.float64, copy=False)
         if k is not None and k < ids.shape[1]:
-            dropped = np.logaddexp.reduce(lps[:n, k:], axis=1, dtype=np.float64, keepdims=True)[:, 0]
+            dropped = np.asarray(
+                np.logaddexp.reduce(lps[:n, k:], axis=1, dtype=np.float64, keepdims=True),
+                dtype=np.float64,
+            )[:, 0]
             tail = np.logaddexp(tail, dropped)
         ref["log_residual"] = tail
     return ref

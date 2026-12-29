@@ -16,8 +16,10 @@ from typing import Any
 import numpy as np
 
 from abliterant_eval.contracts import validate_counts
+from abliterant_eval.fidelity.kl import verify_vocabulary_alignment
 from abliterant_eval.fidelity.reference import (
     FIDELITY_REPORT,
+    checkpoint_vocab_sha256,
     full_logit_metrics,
     gather_ids,
     load_evalset,
@@ -88,9 +90,10 @@ def run_mlx_fidelity(
     require_own_results(ref=ref_path, save_ref=save_ref, out=out)
     resolved_model = require_model_path(model, allow_hub_repo_id=True)
     check_config_files(resolved_model)
+    v_sha = checkpoint_vocab_sha256(resolved_model)
     t0 = time.monotonic()
     seqs, plens = load_evalset(evalset_path, n_seq)
-    ref = None if save_ref else load_reference(ref_path, seqs, plens, k=k)
+    ref = None if save_ref else load_reference(ref_path, seqs, plens, k=k, vocab_sha256=v_sha)
     loaded: Any = None
     lm: Any = None
     ids_all, lps_all, act_all, residuals, kl_all, top1 = [], [], [], [], [], []
@@ -157,7 +160,7 @@ def run_mlx_fidelity(
         res["weights_sha256"] = weights_sha
     if ref is None:
         rows = (np.concatenate(ids_all), np.concatenate(lps_all), act, np.concatenate(residuals))
-        save_reference(ref_path, seqs, plens, *rows, report=res, out=out)
+        save_reference(ref_path, seqs, plens, *rows, report=res, out=out, vocab_sha256=v_sha)
     elif out:
         FIDELITY_REPORT.write(out, res)
     return res
@@ -226,7 +229,11 @@ def run_mlx_chunk_kld(
         }
         for name, qdir in resolved_quants:
             t0 = time.monotonic()
-            qmodel, _ = load(qdir)
+            qmodel, qproc = load(qdir)
+            qtok = getattr(qproc, "tokenizer", qproc)
+            verify_vocabulary_alignment(tok, qtok, cand_name=name, base_dir=resolved_ref, cand_dir=qdir)
+            qproc = None
+            qtok = None
             kls, same, nll_r, nll_q = [], 0, 0.0, 0.0
             for chunk in windows:
                 lr = _chunk_logprobs(ref, chunk)

@@ -98,14 +98,25 @@ _LOG_FTYPE_RE = re.compile(
 
 
 def _normalize_gguf_qtype(raw: str) -> str | None:
-    """Normalize llama.cpp file type descriptions (e.g. 'mostly Q4_K - Medium') to canonical quant tokens."""
+    """Normalize llama.cpp file type descriptions (e.g. 'mostly Q4_K - Medium', 'MOSTLY_Q8_0') to canonical quant tokens."""
     text = raw.strip().lower()
-    text = re.sub(r"^(?:mostly|all)\s+", "", text)
+    text = re.sub(r"^(?:mostly|all)[_\s]+", "", text)
+    text = re.sub(r"^fp(16|32)\b", r"f\1", text)
+    if re.match(r"^mxfp4[_\s]+moe\b", text):
+        return "mxfp4_moe"
+    # In llama.cpp, LLAMA_FTYPE_MOSTLY_Q2_K prints "Q2_K - Medium" (there is no Q2_K_M; Q2_K_S prints "Q2_K - Small").
+    if re.match(r"^q2_k\s*-\s*medium\b", text):
+        return "q2_k"
+    # LLAMA_FTYPE_MOSTLY_IQ3_M prints "IQ3_S mix - 3.66 bpw"; LLAMA_FTYPE_MOSTLY_IQ2_M prints "IQ2_S - 2.7 bpw" / "IQ2_S mix".
+    if re.match(r"^iq3_s\s+mix\b", text):
+        return "iq3_m"
+    if re.match(r"^(?:iq2_xxs/iq2_xs/)?iq2_s\s+mix\b|^iq2_s\s*-\s*2\.7\d*\s*bpw\b", text):
+        return "iq2_m"
     size_map = {"small": "s", "medium": "m", "large": "l"}
     m = re.match(r"^((?:i?q|tq)\d+_[a-z0-9]+)\s*-\s*(small|medium|large)\b", text)
     if m:
         return f"{m.group(1)}_{size_map[m.group(2)]}"
-    m2 = re.match(r"^((?:i?q|tq)\d+(?:_[a-z0-9]+)*|bf16|f16|f32)\b", text)
+    m2 = re.match(r"^((?:i?q|tq)\d+(?:_[a-z0-9]+)*|bf16|f16|f32|mxfp4(?:_moe)?)\b", text)
     if m2:
         return m2.group(1)
     return None
@@ -190,6 +201,22 @@ def _verify_kld_log_correspondence(
 
     if ginfo is not None:
         meta = ginfo.get("gguf_metadata") or {}
+        meta_qtype_raw = meta.get("quant_type")
+        meta_qtype = (
+            _normalize_gguf_qtype(str(meta_qtype_raw))
+            if isinstance(meta_qtype_raw, str) and meta_qtype_raw.strip()
+            else None
+        )
+        if meta_qtype and req_ftype and meta_qtype != req_ftype:
+            raise ValueError(
+                f"{gguf or log_path}: GGUF header quant_type {meta_qtype_raw!r} ({meta_qtype}) "
+                f"does not match requested quant type {qtype!r} ({req_ftype})"
+            )
+        if meta_qtype and logged_ftype and meta_qtype != logged_ftype:
+            raise ValueError(
+                f"{log_path}: KLD log file type {log_info['file_type_raw']!r} ({logged_ftype}) "
+                f"disagrees with GGUF header quant_type {meta_qtype_raw!r} ({meta_qtype})"
+            )
         if (
             log_info["architecture"]
             and meta.get("architecture")
@@ -254,9 +281,25 @@ def parse_llama_perplexity_kld(
         log_info = _extract_kld_log_model_info(text)
 
         mean_kld, kld_err = _grab(text, r"Mean\s+KLD")
-        p99, _ = _grab(text, r"99\.0%\s+KLD")
+        p99, p99_err = _grab(text, r"99\.0%\s+KLD")
         same_top, same_top_err = _grab(text, r"Same top p")
         ppl, ppl_err = _grab(text, r"Mean PPL\(Q\)")
+        if mean_kld is not None and mean_kld < 0.0:
+            raise ValueError(f"{path}: invalid negative Mean KLD ({mean_kld}); KL divergence must be >= 0")
+        if p99 is not None and p99 < 0.0:
+            raise ValueError(f"{path}: invalid negative 99.0% KLD ({p99}); KL divergence must be >= 0")
+        if kld_err is not None and kld_err < 0.0:
+            raise ValueError(f"{path}: invalid negative Mean KLD error ({kld_err})")
+        if p99_err is not None and p99_err < 0.0:
+            raise ValueError(f"{path}: invalid negative 99.0% KLD error ({p99_err})")
+        if same_top is not None and not (0.0 <= same_top <= 100.0):
+            raise ValueError(f"{path}: Same top p agreement {same_top}% is outside [0, 100%]")
+        if same_top_err is not None and same_top_err < 0.0:
+            raise ValueError(f"{path}: invalid negative Same top p error ({same_top_err})")
+        if ppl is not None and ppl <= 0.0:
+            raise ValueError(f"{path}: invalid non-positive Mean PPL(Q) ({ppl})")
+        if ppl_err is not None and ppl_err < 0.0:
+            raise ValueError(f"{path}: invalid negative Mean PPL(Q) error ({ppl_err})")
         gguf = _find_gguf_for_quant(root, model_name, qtype)
         ginfo = gguf_weights_identity(gguf) if gguf is not None else None
         log_verified = _verify_kld_log_correspondence(
