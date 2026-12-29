@@ -256,13 +256,19 @@ def load_reference(
     if residual is None and k is not None and k < ids.shape[1]:
         # Only the full row shows how much mass lies outside it; after truncation that is no longer recoverable.
         with np.errstate(divide="ignore"):
-            row_lse = np.logaddexp.reduce(lps, axis=1, dtype=np.float64, keepdims=True)[:, 0]
+            row_lse = np.asarray(
+                np.logaddexp.reduce(lps, axis=1, dtype=np.float64, keepdims=True),
+                dtype=np.float64,
+            )[:, 0]
             residual = np.log(np.maximum(0.0, -np.expm1(row_lse)))
     if residual is not None:
         require_logprobs("residual", residual)
         tail = residual[:n].astype(np.float64, copy=False)
         if k is not None and k < ids.shape[1]:
-            dropped = np.logaddexp.reduce(lps[:n, k:], axis=1, dtype=np.float64, keepdims=True)[:, 0]
+            dropped = np.asarray(
+                np.logaddexp.reduce(lps[:n, k:], axis=1, dtype=np.float64, keepdims=True),
+                dtype=np.float64,
+            )[:, 0]
             tail = np.logaddexp(tail, dropped)
         ref["log_residual"] = tail
     return ref
