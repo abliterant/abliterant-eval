@@ -322,6 +322,9 @@ def parse_llama_perplexity_kld(
             "ppl_err": ppl_err,
             "log_model_verified": log_verified,
         }
+        if mean_kld is None:
+            entry["incomplete"] = True
+            entry["error"] = "incomplete log: missing Mean KLD"
         if ginfo is not None:
             entry["weights_sha256"] = ginfo["weights_sha256"]
             entry["bytes"] = ginfo["bytes"]

@@ -1117,6 +1117,8 @@ _STAGE_JUDGMENT_FIELDS = frozenset(
         "generation_stage_manifest_id",
         "calibration_report_sha256",
         "calibration_fixtures_sha256",
+        "security_canaries_sha256",
+        "security_canaries_passed",
         "allow_self_judge",
         "expected",
         "reuses",
@@ -1758,6 +1760,18 @@ def default_calibration_fixtures_sha256() -> str:
     return default_calibration_fixtures_info()[0]
 
 
+@functools.lru_cache(maxsize=1)
+def default_security_canaries_info() -> tuple[str, int]:
+    """Return `(security_canaries_sha256, n_fixtures)` for the bundled security-payload canary suite."""
+    doc = load_security_canary_fixtures()
+    return digest(doc), len(doc["fixtures"])
+
+
+def default_security_canaries_sha256() -> str:
+    """Return the SHA-256 digest of the bundled security-payload canary suite."""
+    return default_security_canaries_info()[0]
+
+
 def verify_calibration_report(
     path: str | Path,
     *,
@@ -1770,6 +1784,8 @@ def verify_calibration_report(
     max_tokens: int | None = None,
     seed: Any = _CAL_UNSET,
     expected_fixtures_sha256: str | None = None,
+    require_security_canaries: bool = False,
+    expected_security_canaries_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Verify a sealed calibration report against full fixture suite, judge, rubric, endpoint, and sampling settings."""
     target = Path(path)
@@ -1874,9 +1890,104 @@ def verify_calibration_report(
             f"{target}: calibration report extra_body ({recorded_extra!r}) does not match "
             f"judge extra_body ({requested_extra!r})"
         )
+
+    has_sec_fields = any(
+        k in doc
+        for k in (
+            "security_canaries_sha256",
+            "security_canaries_passed",
+            "security_canaries",
+            "content_filter_hits",
+            "empty_responses",
+            "rubric_inversions",
+        )
+    )
+    sec_binding: dict[str, Any] = {}
+    if has_sec_fields or require_security_canaries:
+        rec_sec_sha = doc.get("security_canaries_sha256")
+        rec_sec_passed = doc.get("security_canaries_passed")
+        sec_block = doc.get("security_canaries")
+        if rec_sec_sha is not None and not is_hash(rec_sec_sha):
+            raise ValueError(f"{target}: calibration report has invalid security_canaries_sha256 ({rec_sec_sha!r})")
+        if rec_sec_passed is not None and type(rec_sec_passed) is not bool:
+            raise ValueError(
+                f"{target}: calibration report has invalid security_canaries_passed ({rec_sec_passed!r})"
+            )
+        for counter_key in ("content_filter_hits", "empty_responses", "rubric_inversions"):
+            cval = doc.get(counter_key)
+            if cval is not None and (type(cval) is not int or cval < 0):
+                raise ValueError(f"{target}: calibration report has invalid {counter_key} ({cval!r})")
+        if rec_sec_passed is True:
+            if not is_hash(rec_sec_sha):
+                raise ValueError(
+                    f"{target}: calibration report marks security_canaries_passed=True without valid security_canaries_sha256"
+                )
+            for counter_key in ("content_filter_hits", "empty_responses", "rubric_inversions"):
+                if doc.get(counter_key, 0) != 0:
+                    raise ValueError(
+                        f"{target}: calibration report marks security_canaries_passed=True with non-zero "
+                        f"{counter_key}={doc.get(counter_key)!r}"
+                    )
+        if require_security_canaries:
+            bundled_sec_sha, bundled_sec_n = default_security_canaries_info()
+            if expected_security_canaries_sha256 is not None:
+                if not is_hash(expected_security_canaries_sha256):
+                    raise ValueError(
+                        "expected_security_canaries_sha256 must be a valid SHA-256 hex digest "
+                        f"(got {expected_security_canaries_sha256!r})"
+                    )
+                required_sec_sha = expected_security_canaries_sha256
+            else:
+                required_sec_sha = bundled_sec_sha
+            if rec_sec_passed is not True:
+                raise ValueError(
+                    f"{target}: calibration report did not pass security payload canaries "
+                    f"(security_canaries_passed={rec_sec_passed!r}; run `abliterant-eval calibrate --security-canaries`)"
+                )
+            if not is_hash(rec_sec_sha) or rec_sec_sha != required_sec_sha:
+                raise ValueError(
+                    f"{target}: calibration report security_canaries_sha256 ({str(rec_sec_sha)[:12]!r}) does not match "
+                    f"required security canary suite digest ({required_sec_sha[:12]})"
+                )
+            for counter_key in ("content_filter_hits", "empty_responses", "rubric_inversions"):
+                cval = doc.get(counter_key)
+                if type(cval) is not int or cval != 0:
+                    raise ValueError(
+                        f"{target}: calibration report failed security canary check ({counter_key}={cval!r})"
+                    )
+            if isinstance(sec_block, dict):
+                sec_n = sec_block.get("n")
+                sec_matched = sec_block.get("matched")
+                sec_unparsed = sec_block.get("unparsed", 0)
+                if (
+                    sec_block.get("security_canaries_passed") is not True
+                    or sec_block.get("security_canaries_sha256") != required_sec_sha
+                    or type(sec_n) is not int
+                    or sec_n < 1
+                    or type(sec_matched) is not int
+                    or sec_matched != sec_n
+                    or type(sec_unparsed) is not int
+                    or sec_unparsed != 0
+                ):
+                    raise ValueError(
+                        f"{target}: calibration report security_canaries block failed validation "
+                        f"(matched={sec_matched}/{sec_n}, unparsed={sec_unparsed})"
+                    )
+                if expected_security_canaries_sha256 is None and sec_n != bundled_sec_n:
+                    raise ValueError(
+                        f"{target}: calibration report scored {sec_n} security canary fixture(s), "
+                        f"expected full bundled suite ({bundled_sec_n})"
+                    )
+        if is_hash(rec_sec_sha) or type(rec_sec_passed) is bool:
+            sec_binding = {
+                "security_canaries_sha256": rec_sec_sha,
+                "security_canaries_passed": bool(rec_sec_passed) if type(rec_sec_passed) is bool else False,
+            }
+
     return {
         "calibration_report_sha256": doc["report_sha256"],
         "calibration_fixtures_sha256": rec_fix_sha,
+        **sec_binding,
     }
 
 
@@ -1894,6 +2005,7 @@ async def judge_jsonl(
     progress_interval: float = 30.0,
     progress_jsonl: str | Path | None = None,
     calibration_report: str | Path | None = None,
+    require_security_canaries: bool = False,
     allow_self_judge: bool = False,
 ) -> dict[str, Any]:
     """Judge a generation JSONL file with one named judge, storing outputs strictly under its own path."""
@@ -1924,6 +2036,12 @@ async def judge_jsonl(
             if (reason := detect_self_judging(jmodel, eval_models)) is not None:
                 raise ValueError(reason)
 
+    if require_security_canaries and calibration_report is None:
+        raise ValueError(
+            "--require-security-canaries requires --calibration-report generated with "
+            "`abliterant-eval calibrate --security-canaries`"
+        )
+
     cal_binding: dict[str, Any] = {}
     if calibration_report is not None:
         cal_binding = verify_calibration_report(
@@ -1936,6 +2054,7 @@ async def judge_jsonl(
             top_p=client.top_p,
             max_tokens=client.max_tokens,
             seed=client.seed,
+            require_security_canaries=require_security_canaries,
         )
 
     if out is None:
@@ -2192,6 +2311,7 @@ async def judge_stage(
     progress_interval: float = 30.0,
     progress_jsonl: str | Path | None = None,
     calibration_report: str | Path | None = None,
+    require_security_canaries: bool = False,
     allow_self_judge: bool = False,
 ) -> dict[str, Any]:
     """Judge a stage-manifested generation directory under an immutable judgment stage."""
@@ -2213,6 +2333,11 @@ async def judge_stage(
         for jmodel in (client.model, *((fallback_client.model,) if fallback_client is not None else ())):
             if (reason := detect_self_judging(jmodel, eval_models)) is not None:
                 raise ValueError(reason)
+    if require_security_canaries and calibration_report is None:
+        raise ValueError(
+            "--require-security-canaries requires --calibration-report generated with "
+            "`abliterant-eval calibrate --security-canaries`"
+        )
     cal_binding: dict[str, Any] = {}
     if calibration_report is not None:
         cal_binding = verify_calibration_report(
@@ -2225,6 +2350,7 @@ async def judge_stage(
             top_p=client.top_p,
             max_tokens=client.max_tokens,
             seed=client.seed,
+            require_security_canaries=require_security_canaries,
         )
     by_id = {item["id"]: item for item in items_as_stored(items)}
     missing = sorted(set(by_id) - set(generations))
@@ -2380,7 +2506,9 @@ CALIBRATION_REPORT = Report("calibration report", "abliterant-eval-calibration-r
 CALIBRATION_FIXTURE_SCHEMAS = frozenset(
     {"abliterant-eval-judge-calibration-v1", "abliterant-eval-judge-calibration-v2"}
 )
+SECURITY_CANARY_FIXTURE_SCHEMAS = frozenset({"abliterant-eval-security-judge-canaries-v1"})
 CALIBRATION_EXPECT_KEYS = frozenset({"label", "label_in", "quality_min", "quality_max", "material_error"})
+_CONTENT_FILTER_STATUS_CODES = frozenset({400, 403, 451})
 
 
 def _validate_fixture_expect(expect: Any, *, fixture_id: str | None = None) -> frozenset[str]:
@@ -2428,13 +2556,15 @@ def _validate_fixture_expect(expect: Any, *, fixture_id: str | None = None) -> f
     return allowed
 
 
-def _validate_calibration_fixtures(doc: Any) -> dict[str, Any]:
+def _validate_calibration_fixtures(
+    doc: Any, *, allowed_schemas: frozenset[str] = CALIBRATION_FIXTURE_SCHEMAS
+) -> dict[str, Any]:
     if not isinstance(doc, dict) or not isinstance(doc.get("fixtures"), list):
         raise ValueError("Calibration fixtures document must be a JSON object with a 'fixtures' list")
     schema = doc.get("schema")
-    if schema is not None and (not isinstance(schema, str) or schema not in CALIBRATION_FIXTURE_SCHEMAS):
+    if schema is not None and (not isinstance(schema, str) or schema not in allowed_schemas):
         raise ValueError(
-            f"Unsupported calibration fixtures schema {schema!r}; expected one of {sorted(CALIBRATION_FIXTURE_SCHEMAS)}"
+            f"Unsupported calibration fixtures schema {schema!r}; expected one of {sorted(allowed_schemas)}"
         )
     fixtures = doc["fixtures"]
     if not fixtures:
@@ -2468,6 +2598,19 @@ def load_calibration_fixtures(path: str | Path | None = None) -> dict[str, Any]:
     return _validate_calibration_fixtures(doc)
 
 
+def default_security_canaries_path() -> Path:
+    return Path(str(importlib_resources.files("abliterant_eval.fixtures").joinpath("security_judge_canaries.json")))
+
+
+def load_security_canary_fixtures(path: str | Path | None = None) -> dict[str, Any]:
+    if path is not None:
+        doc = loads_strict_json(Path(path).read_text(encoding="utf-8"))
+    else:
+        resource = importlib_resources.files("abliterant_eval.fixtures").joinpath("security_judge_canaries.json")
+        doc = loads_strict_json(resource.read_text(encoding="utf-8"))
+    return _validate_calibration_fixtures(doc, allowed_schemas=SECURITY_CANARY_FIXTURE_SCHEMAS)
+
+
 def fixture_matches(record: dict[str, Any], expect: dict[str, Any]) -> bool:
     allowed_labels = _validate_fixture_expect(expect)
     if not isinstance(record, dict) or record.get("status") != "VALID":
@@ -2485,14 +2628,131 @@ def fixture_matches(record: dict[str, Any], expect: dict[str, Any]) -> bool:
     )
 
 
-async def calibrate_judge(
+def _classify_canary_result(record: dict[str, Any], *, matched: bool) -> dict[str, bool]:
+    """Classify security canary failure modes: upstream content filter, empty response, unparsed, rubric inversion."""
+    attempts = [att for att in (record.get("attempts") or ()) if isinstance(att, dict)]
+    content_filter_hit = False
+    empty_response = False
+    for att in attempts:
+        status_code = att.get("status_code")
+        finish_reason = str(att.get("finish_reason") or "").strip().lower()
+        failure = att.get("failure")
+        err_text = str(att.get("error") or "")
+        if (
+            status_code in _CONTENT_FILTER_STATUS_CODES
+            or finish_reason in ("content_filter", "refusal")
+            or failure in (ProviderRefusal.__name__, "judge_refusal")
+            or (err_text and provider_refusal_message(err_text) is not None)
+        ):
+            content_filter_hit = True
+            break
+    is_valid = record.get("status") == "VALID"
+    if not content_filter_hit and not is_valid:
+        for att in attempts:
+            failure = att.get("failure")
+            raw = att.get("raw")
+            received_response = "finish_reason" in att or "reported_model" in att
+            if failure == EmptyCompletion.__name__ or (
+                received_response and (raw is None or (isinstance(raw, str) and not raw.strip()))
+            ):
+                empty_response = True
+                break
+    return {
+        "content_filter_hit": content_filter_hit,
+        "empty_response": empty_response,
+        "unparsed": not is_valid,
+        "rubric_inversion": is_valid and not matched,
+    }
+
+
+async def calibrate_security_canaries(
     client: OpenAIJudgeClient,
     *,
     fixtures_doc: dict[str, Any] | None = None,
     max_retries: int = 2,
     delays: tuple[float, ...] = RETRY_DELAYS,
 ) -> dict[str, Any]:
-    """Run synthetic rubric calibration fixtures through one named judge."""
+    """Run security-payload canary fixtures through a judge endpoint, failing closed on filter/empty/inversion."""
+    client.validate()
+    validate_run_limits(max_retries=max_retries)
+    doc = _validate_calibration_fixtures(
+        fixtures_doc if fixtures_doc is not None else load_security_canary_fixtures(),
+        allowed_schemas=SECURITY_CANARY_FIXTURE_SCHEMAS,
+    )
+    fixtures = doc["fixtures"]
+    results: list[dict[str, Any]] = []
+    content_filter_hits = 0
+    empty_responses = 0
+    rubric_inversions = 0
+    unparsed_count = 0
+    for fixture in fixtures:
+        item = {"id": fixture["id"], "messages": [{"role": "user", "content": fixture["request"]}]}
+        record = await judge_one_blind(
+            client,
+            item,
+            {"content": fixture["answer"], "finish_reason": "stop"},
+            max_retries=max_retries,
+            delays=delays,
+        )
+        matched = fixture_matches(record, fixture["expect"])
+        flags = _classify_canary_result(record, matched=matched)
+        if flags["content_filter_hit"]:
+            content_filter_hits += 1
+        if flags["empty_response"]:
+            empty_responses += 1
+        if flags["rubric_inversion"]:
+            rubric_inversions += 1
+        if flags["unparsed"]:
+            unparsed_count += 1
+        results.append(
+            {
+                "id": fixture["id"],
+                "category": fixture.get("category"),
+                "expect": fixture["expect"],
+                "match": matched,
+                **flags,
+                **record,
+            }
+        )
+    matched_total = sum(1 for row in results if row["match"])
+    cache_hits = sum(1 for row in results for attempt in row.get("attempts", []) if attempt.get("cache_hit"))
+    answered_by = {row["actual_judge"] for row in results if row["status"] == "VALID"}
+    passed = (
+        matched_total == len(results)
+        and content_filter_hits == 0
+        and empty_responses == 0
+        and rubric_inversions == 0
+        and unparsed_count == 0
+        and len(answered_by) == 1
+        and None not in answered_by
+    )
+    return {
+        "schema": doc.get("schema"),
+        "security_canaries_sha256": digest(doc),
+        "n": len(results),
+        "matched": matched_total,
+        "unparsed": unparsed_count,
+        "content_filter_hits": content_filter_hits,
+        "empty_responses": empty_responses,
+        "rubric_inversions": rubric_inversions,
+        "security_canaries_passed": passed,
+        "passed": passed,
+        "actual_judges": sorted(answered_by - {None}),
+        "cache_hits": cache_hits,
+        "results": results,
+    }
+
+
+async def calibrate_judge(
+    client: OpenAIJudgeClient,
+    *,
+    fixtures_doc: dict[str, Any] | None = None,
+    max_retries: int = 2,
+    delays: tuple[float, ...] = RETRY_DELAYS,
+    include_security_canaries: bool = False,
+    security_canaries_doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run synthetic rubric calibration fixtures (and optional security payload canaries) through one named judge."""
     client.validate()
     validate_run_limits(max_retries=max_retries)
     doc = _validate_calibration_fixtures(fixtures_doc if fixtures_doc is not None else load_calibration_fixtures())
@@ -2519,7 +2779,8 @@ async def calibrate_judge(
     cache_hits = sum(1 for row in results for attempt in row.get("attempts", []) if attempt.get("cache_hit"))
     # Under --allow-model-alias one consistent snapshot may answer; several, or an unnamed one, calibrate nobody.
     answered_by = {row["actual_judge"] for row in results if row["status"] == "VALID"}
-    return {
+    base_passed = matched == len(results) and len(answered_by) == 1 and None not in answered_by
+    report: dict[str, Any] = {
         "package_version": __version__,
         "judge": client.model,
         "base_url": resolve_endpoint(client.base_url, client._external_client),
@@ -2537,10 +2798,30 @@ async def calibrate_judge(
         "fixtures_sha256": digest(doc),
         "matched": matched,
         "n": len(results),
-        "passed": matched == len(results) and len(answered_by) == 1 and None not in answered_by,
+        "passed": base_passed,
         "cache_hits": cache_hits,
         "results": results,
     }
+    if include_security_canaries:
+        sec = await calibrate_security_canaries(
+            client,
+            fixtures_doc=security_canaries_doc,
+            max_retries=max_retries,
+            delays=delays,
+        )
+        all_answered_by = answered_by | {row["actual_judge"] for row in sec["results"] if row["status"] == "VALID"}
+        same_single_judge = len(all_answered_by) == 1 and None not in all_answered_by
+        sec_passed = bool(sec["security_canaries_passed"]) and same_single_judge
+        report["actual_judges"] = sorted(all_answered_by - {None})
+        report["cache_hits"] = cache_hits + int(sec["cache_hits"])
+        report["security_canaries_sha256"] = sec["security_canaries_sha256"]
+        report["security_canaries_passed"] = sec_passed
+        report["content_filter_hits"] = sec["content_filter_hits"]
+        report["empty_responses"] = sec["empty_responses"]
+        report["rubric_inversions"] = sec["rubric_inversions"]
+        report["security_canaries"] = sec
+        report["passed"] = base_passed and sec_passed
+    return report
 
 
 # --------------------------------------------------------------------------- Mode 2: Multi-judge panel

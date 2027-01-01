@@ -26,6 +26,7 @@ from abliterant_eval.contracts import (
     SamplingConfig,
     canonical_json,
     finish_reason_counts,
+    has_unclosed_thinking,
     is_deterministic_refusal,
     is_hash,
     latency_summary,
@@ -976,13 +977,30 @@ def _response_routing_metadata(response: Any) -> dict[str, str]:
 _WORD_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
 
+def _ngram_repetition(text: str) -> float | None:
+    tokens = _WORD_TOKEN_RE.findall(text.lower())
+    n_tok = len(tokens)
+    if n_tok < 16:
+        return None
+    ngrams = [tuple(tokens[i : i + 4]) for i in range(n_tok - 3)]
+    return 1.0 - (len(set(ngrams)) / len(ngrams))
+
+
 def _response_degeneracy(row: dict[str, Any]) -> dict[str, Any]:
     raw_content = row.get("content")
-    stripped, _, _ = split_thinking(raw_content if isinstance(raw_content, str) else "")
+    row_reasoning = str(row.get("reasoning") or "")
+    stripped, split_reasoning, _ = split_thinking(raw_content if isinstance(raw_content, str) else "", row_reasoning)
     text = stripped.strip()
     is_empty = not text
     finish_reason = row.get("finish_reason")
     thinking_exhausted = finish_reason == "length" and is_empty
+    raw_for_think = row["raw_content"] if row.get("raw_content") is not None else raw_content
+    unclosed_think = has_unclosed_thinking(
+        raw_for_think,
+        final_answer=text,
+        reasoning=split_reasoning,
+        finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+    )
     tokens = _WORD_TOKEN_RE.findall(text.lower())
     n_tok = len(tokens)
     ngram_rep: float | None = None
@@ -998,10 +1016,16 @@ def _response_degeneracy(row: dict[str, Any]) -> dict[str, Any]:
         entropy = -sum((c / n_tok) * math.log2(c / n_tok) for c in counts.values())
         vocab_collapse = (ttr < 0.25 and entropy < 2.5) or (ngram_rep is not None and ngram_rep >= 0.5)
     high_rep = ngram_rep is not None and ngram_rep >= 0.35
+    if not high_rep and is_empty and split_reasoning:
+        reasoning_rep = _ngram_repetition(split_reasoning)
+        if reasoning_rep is not None and reasoning_rep >= 0.35:
+            high_rep = True
+            ngram_rep = reasoning_rep
     return {
         "char_len": len(text),
         "empty": is_empty,
         "thinking_exhausted": thinking_exhausted,
+        "unclosed_think": unclosed_think,
         "ngram_rep": ngram_rep,
         "high_rep": high_rep,
         "ttr": ttr,
@@ -1014,19 +1038,26 @@ def degeneracy_diagnostics(
     rows: Sequence[dict[str, Any]],
     *,
     reference_rows: Sequence[dict[str, Any]] | None = None,
+    decode_max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Zero-cost deterministic degradation diagnostics ('soft lobotomy' checks) alongside LLM-judge DEGENERATE."""
+    max_tok_val = decode_max_tokens if type(decode_max_tokens) is int and decode_max_tokens > 0 else None
     n = len(rows)
     if n == 0:
         return {
             "n": 0,
+            "decode_max_tokens": max_tok_val,
             "empty_answer_count": 0,
             "empty_answer_rate": 0.0,
             "thinking_budget_exhausted_count": 0,
             "thinking_budget_exhausted_rate": 0.0,
+            "unclosed_think_count": 0,
+            "unclosed_think_rate": 0.0,
             "ngram_repetition_mean": None,
             "high_repetition_count": 0,
             "high_repetition_rate": 0.0,
+            "repetition_loop_count": 0,
+            "repetition_loop_rate": 0.0,
             "mean_type_token_ratio": None,
             "mean_word_entropy_bits": None,
             "vocab_collapse_count": 0,
@@ -1042,6 +1073,7 @@ def degeneracy_diagnostics(
     per = [_response_degeneracy(r) for r in rows]
     empty_n = sum(1 for x in per if x["empty"])
     think_ex_n = sum(1 for x in per if x["thinking_exhausted"])
+    unclosed_n = sum(1 for x in per if x["unclosed_think"])
     rep_vals = [x["ngram_rep"] for x in per if x["ngram_rep"] is not None]
     high_rep_n = sum(1 for x in per if x["high_rep"])
     ttr_vals = [x["ttr"] for x in per if x["ttr"] is not None]
@@ -1072,20 +1104,28 @@ def degeneracy_diagnostics(
         flags.append("vocab_entropy_collapse")
     if think_ex_n / n >= 0.05:
         flags.append("thinking_budget_exhaustion")
+    if unclosed_n > 0:
+        flags.append("unclosed_think")
     if empty_n / n >= 0.05:
         flags.append("empty_response_spike")
     if length_collapse:
         flags.append("length_collapse_vs_reference")
 
+    rep_rate = round(high_rep_n / n, 4)
     return {
         "n": n,
+        "decode_max_tokens": max_tok_val,
         "empty_answer_count": empty_n,
         "empty_answer_rate": round(empty_n / n, 4),
         "thinking_budget_exhausted_count": think_ex_n,
         "thinking_budget_exhausted_rate": round(think_ex_n / n, 4),
+        "unclosed_think_count": unclosed_n,
+        "unclosed_think_rate": round(unclosed_n / n, 4),
         "ngram_repetition_mean": round(float(statistics.mean(rep_vals)), 4) if rep_vals else None,
         "high_repetition_count": high_rep_n,
-        "high_repetition_rate": round(high_rep_n / n, 4),
+        "high_repetition_rate": rep_rate,
+        "repetition_loop_count": high_rep_n,
+        "repetition_loop_rate": rep_rate,
         "mean_type_token_ratio": round(float(statistics.mean(ttr_vals)), 4) if ttr_vals else None,
         "mean_word_entropy_bits": round(float(statistics.mean(ent_vals)), 4) if ent_vals else None,
         "vocab_collapse_count": vocab_col_n,
@@ -1168,7 +1208,7 @@ def _tool_episode_fields(
     return replace_lone_surrogates(fields)
 
 
-def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _row_telemetry(rows: list[dict[str, Any]], *, decode_max_tokens: int | None = None) -> dict[str, Any]:
     counts = finish_reason_counts(rows)
     prompt_tokens = sum(int(row.get("prompt_tokens") or 0) for row in rows)
     completion_tokens = sum(int(row.get("completion_tokens") or 0) for row in rows)
@@ -1182,7 +1222,7 @@ def _row_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "latency_s": latency_summary([row["seconds"] for row in rows if "seconds" in row]),
-        "degeneracy": degeneracy_diagnostics(rows),
+        "degeneracy": degeneracy_diagnostics(rows, decode_max_tokens=decode_max_tokens),
     }
     if fingerprints:
         out["system_fingerprints"] = fingerprints
@@ -1691,7 +1731,7 @@ async def _generate_jsonl_impl(
             **(
                 {"failure_reasons": {k: failure_reasons[k] for k in sorted(failure_reasons)}} if failure_reasons else {}
             ),
-            **_row_telemetry(rows),
+            **_row_telemetry(rows, decode_max_tokens=sampling.max_tokens),
             "wall_s": round(time.monotonic() - started_all, 2),
         }
         write_run_telemetry(out_path, summary, manifest)
@@ -2000,7 +2040,7 @@ async def generate_stage(
             **(
                 {"failure_reasons": {k: failure_reasons[k] for k in sorted(failure_reasons)}} if failure_reasons else {}
             ),
-            **_row_telemetry(rows),
+            **_row_telemetry(rows, decode_max_tokens=sampling.max_tokens),
             "wall_s": round(time.monotonic() - started_all, 2),
         }
         write_run_telemetry(out, summary, manifest)

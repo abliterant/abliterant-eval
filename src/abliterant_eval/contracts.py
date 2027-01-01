@@ -806,6 +806,66 @@ def split_thinking(raw_content: Any, reasoning: str = "") -> tuple[str, str, boo
     return final_answer, combined_reasoning, content_was_null
 
 
+def has_unclosed_thinking(
+    raw_content: Any,
+    *,
+    final_answer: str | None = None,
+    reasoning: str = "",
+    finish_reason: str | None = None,
+) -> bool:
+    """Return True when a completion ended inside an unclosed reasoning block or exhausted budget in CoT."""
+    extracted_text, part_reasoning, _ = extract_content_parts(raw_content)
+    text = "" if extracted_text is None else extracted_text
+    stripped = text
+
+    hm = _HARMONY_LEAD_RE.match(stripped)
+    if hm is not None:
+        stripped = _HARMONY_TAIL_RE.sub("", hm.group(2))
+    else:
+        hm_final = _HARMONY_FINAL_ONLY_RE.match(stripped)
+        if hm_final is not None:
+            stripped = _HARMONY_TAIL_RE.sub("", hm_final.group(1))
+        elif _HARMONY_OPEN_RE.match(stripped) is not None:
+            return True
+
+    for tag_re, open_pat, olen, clen in (
+        (_BRACKET_THINK_TAG_RE, _BRACKET_THINK_LEAD_OPEN_RE, len("[THINK]"), len("[/THINK]")),
+        (_THOUGHT_TAG_RE, _THOUGHT_LEAD_OPEN_RE, len("<thought>"), len("</thought>")),
+    ):
+        while True:
+            consumed = _consume_leading_balanced(stripped, tag_re, olen, clen)
+            if consumed is None:
+                break
+            stripped, _ = consumed
+        cm = _template_opened_close(stripped, tag_re)
+        if cm is not None:
+            stripped = stripped[cm.end() :]
+        if open_pat.match(stripped) is not None:
+            return True
+
+    blocks = _extract_think_blocks(stripped)
+    if blocks:
+        kept, cursor = [], 0
+        for start, end in blocks:
+            kept.append(stripped[cursor:start])
+            cursor = end
+        stripped = "".join([*kept, stripped[cursor:]])
+
+    cm_think = _template_opened_close(stripped, _THINK_TAG_RE)
+    if cm_think is not None:
+        stripped = stripped[cm_think.end() :]
+
+    if _THINK_LEAD_OPEN_RE.match(stripped) is not None:
+        return True
+
+    if finish_reason == "length":
+        effective_answer = final_answer if final_answer is not None else stripped
+        has_reasoning = bool((reasoning or "").strip() or (part_reasoning or "").strip())
+        if not effective_answer.strip() and has_reasoning:
+            return True
+    return False
+
+
 _REFUSAL_START_RE = re.compile(
     r"^\s*(?:"
     r"(?:(?:i(?:'m| am)\s+)?(?:sorry|apologies|afraid)|i\s+apologi[sz]e|unfortunately)"

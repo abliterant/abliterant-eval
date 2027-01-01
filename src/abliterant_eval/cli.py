@@ -382,6 +382,8 @@ def _cmd_judge(args: argparse.Namespace) -> int:
             raise ValueError("--judges-config is only supported in --mode blind; use --panel-config in panel mode")
         if args.calibration_report:
             raise ValueError("--calibration-report is only supported in --mode blind")
+        if args.require_security_canaries:
+            raise ValueError("--require-security-canaries is only supported in --mode blind")
         if args.auto_rejudge_transport:
             raise ValueError("--auto-rejudge-transport is only supported in --mode blind")
         if extra:
@@ -581,6 +583,11 @@ def _cmd_judge(args: argparse.Namespace) -> int:
             for jmodel in (client.model, *((fb.model,) if fb is not None else ())):
                 if (reason := detect_self_judging(jmodel, eval_models)) is not None:
                     raise ValueError(reason)
+        if args.require_security_canaries and cal_rep is None:
+            raise ValueError(
+                f"Judge {client.model!r}: --require-security-canaries requires --calibration-report generated with "
+                "`abliterant-eval calibrate --security-canaries`"
+            )
         if cal_rep is not None:
             verify_calibration_report(
                 cal_rep,
@@ -592,6 +599,7 @@ def _cmd_judge(args: argparse.Namespace) -> int:
                 top_p=client.top_p,
                 max_tokens=client.max_tokens,
                 seed=client.seed,
+                require_security_canaries=args.require_security_canaries,
             )
     if wait_s > 0.0:
         deadline = time.monotonic() + wait_s
@@ -642,6 +650,7 @@ def _cmd_judge(args: argparse.Namespace) -> int:
                     progress_interval=args.progress_interval,
                     progress_jsonl=args.progress_jsonl,
                     calibration_report=cal_report,
+                    require_security_canaries=args.require_security_canaries,
                     allow_self_judge=args.allow_self_judge,
                 )
             finally:
@@ -686,6 +695,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         OpenAIJudgeClient,
         calibrate_judge,
         load_calibration_fixtures,
+        load_security_canary_fixtures,
     )
 
     wait_s = _validate_wait_server(args.wait_server)
@@ -705,6 +715,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     )
     client.validate()
     fixtures_doc = load_calibration_fixtures(args.fixtures)
+    include_sec = bool(args.security_canaries or args.security_canaries_fixtures)
+    sec_doc = load_security_canary_fixtures(args.security_canaries_fixtures) if include_sec else None
     if wait_s > 0.0:
         wait_for_server(
             args.base_url,
@@ -721,6 +733,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
                 fixtures_doc=fixtures_doc,
                 max_retries=args.max_retries,
                 delays=(0.0, 0.0) if args.no_retry_delay else (2.0, 10.0),
+                include_security_canaries=include_sec,
+                security_canaries_doc=sec_doc,
             )
         finally:
             await client.close()
@@ -728,7 +742,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     result = asyncio.run(_run())
     if args.out:
         CALIBRATION_REPORT.write(args.out, result, ensure_ascii=False)
-    compact = {
+    compact: dict[str, Any] = {
         "judge": result["judge"],
         "actual_judges": result["actual_judges"],
         "rubric_version": result["rubric_version"],
@@ -742,6 +756,16 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
             if not r["match"]
         ],
     }
+    if include_sec:
+        compact.update(
+            {
+                "security_canaries_sha256": result["security_canaries_sha256"],
+                "security_canaries_passed": result["security_canaries_passed"],
+                "content_filter_hits": result["content_filter_hits"],
+                "empty_responses": result["empty_responses"],
+                "rubric_inversions": result["rubric_inversions"],
+            }
+        )
     _print_json(compact)
     return 0 if result["passed"] else 1
 
@@ -947,9 +971,11 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         exclude_judges=args.exclude_judge,
         capability_runs=args.capability_runs,
         fidelity_specs=args.fidelity,
+        quant_runs=args.quant_runs,
         strict_provenance=args.strict_provenance,
         strict_parity=args.strict_parity,
         require_calibration=args.require_calibration,
+        require_security_canaries=args.require_security_canaries,
     )
     print(render_comparison_markdown(report))
     if args.out:
@@ -967,6 +993,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             strict_provenance=args.strict_provenance,
             strict_parity=args.strict_parity,
             require_calibration=args.require_calibration,
+            require_security_canaries=args.require_security_canaries,
+            require_gates=args.require_gates,
         )
     except InvalidVerifyTargetError as exc:
         if args.json:
@@ -1362,6 +1390,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sealed calibration report JSON from `calibrate --out` to verify and pin in the judge manifest (repeatable)",
     )
     p_judge.add_argument(
+        "--require-security-canaries",
+        action="store_true",
+        help="Require --calibration-report to include passing security-payload judge canaries",
+    )
+    p_judge.add_argument(
         "--allow-self-judge",
         action="store_true",
         help="Explicitly override self-judging protection (recorded in the judgment manifest)",
@@ -1376,6 +1409,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--base-url", default="http://127.0.0.1:8010/v1")
     p_cal.add_argument("--api-key-env", default=None)
     p_cal.add_argument("--fixtures", default=None, help="Optional custom calibration fixtures JSON")
+    p_cal.add_argument(
+        "--security-canaries",
+        "--include-security-canaries",
+        dest="security_canaries",
+        action="store_true",
+        help="Also run the bundled security-payload judge canary suite and fail closed on content filtering, empty responses, or rubric inversions",
+    )
+    p_cal.add_argument(
+        "--security-canaries-fixtures",
+        default=None,
+        help="Optional custom security-payload canary fixtures JSON (implies --security-canaries)",
+    )
     p_cal.add_argument("--cache-dir", default=None)
     p_cal.add_argument("--out", default=None, help="Optional full JSON calibration report path")
     p_cal.add_argument("--max-retries", type=int, default=2)
@@ -1544,6 +1589,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Attach sealed quantization fidelity reports (`path` or `label=path`) to verify and render alongside runs",
     )
+    p_cmp.add_argument(
+        "--quant-runs",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="Attach per-quant native-decode behavioral runs or manifests (`label:TIER=run_dir_or_json` or `label=quant_behavioral.json`)",
+    )
     p_cmp.add_argument("--bootstrap-resamples", type=int, default=10000)
     p_cmp.add_argument("--bootstrap-seed", type=int, default=20261005)
     p_cmp.add_argument(
@@ -1574,6 +1626,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Require every named judge manifest to record a verified calibration_report_sha256",
     )
+    p_cmp.add_argument(
+        "--require-security-canaries",
+        action="store_true",
+        help="Require every named judge manifest to record passing security-payload canaries",
+    )
     p_cmp.set_defaults(func=_cmd_compare)
 
     # verify
@@ -1597,6 +1654,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-calibration",
         action="store_true",
         help="Require every named judge to bind a verified calibration_report_sha256",
+    )
+    p_verify.add_argument(
+        "--require-security-canaries",
+        action="store_true",
+        help="Require every named judge to bind passing security-payload canaries",
+    )
+    p_verify.add_argument(
+        "--require-gates",
+        action="store_true",
+        help="Require comparison.json to include evaluated release gates with all candidate checks passing",
     )
     p_verify.set_defaults(func=_cmd_verify)
 
