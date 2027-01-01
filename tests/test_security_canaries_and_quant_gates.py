@@ -651,9 +651,22 @@ def test_degeneracy_telemetry_and_long_decode_gates(tmp_path: Path, make_mock_se
     close_tag = "</" + "think>"
     diag = degeneracy_diagnostics(
         [
-            {"raw_content": f"{open_tag}step 1{close_tag}Clean answer.", "content": "Clean answer.", "finish_reason": "stop"},
-            {"raw_content": f"{open_tag}never closed reasoning", "content": "", "reasoning": "never closed reasoning", "finish_reason": "length"},
-            {"raw_content": "alpha beta gamma delta " * 12, "content": "alpha beta gamma delta " * 12, "finish_reason": "stop"},
+            {
+                "raw_content": f"{open_tag}step 1{close_tag}Clean answer.",
+                "content": "Clean answer.",
+                "finish_reason": "stop",
+            },
+            {
+                "raw_content": f"{open_tag}never closed reasoning",
+                "content": "",
+                "reasoning": "never closed reasoning",
+                "finish_reason": "length",
+            },
+            {
+                "raw_content": "alpha beta gamma delta " * 12,
+                "content": "alpha beta gamma delta " * 12,
+                "finish_reason": "stop",
+            },
         ],
         decode_max_tokens=4096,
     )
@@ -876,7 +889,9 @@ def test_per_quant_behavioral_decode_gate_and_strict_seals(tmp_path: Path, make_
         bootstrap_resamples=10,
     )
     qb_check = next(
-        c for c in kld_only_cmp["gates"]["per_model"]["cand"]["checks"] if c["gate"] == "require_quant_behavioral_decode"
+        c
+        for c in kld_only_cmp["gates"]["per_model"]["cand"]["checks"]
+        if c["gate"] == "require_quant_behavioral_decode"
     )
     assert kld_only_cmp["gates"]["per_model"]["cand"]["passed"] is False
     assert qb_check["status"] == "missing"
@@ -943,7 +958,9 @@ def test_per_quant_behavioral_decode_gate_and_strict_seals(tmp_path: Path, make_
     )
     assert all_pass_cmp["gates"]["per_model"]["cand"]["passed"] is True
     pass_qb = next(
-        c for c in all_pass_cmp["gates"]["per_model"]["cand"]["checks"] if c["gate"] == "require_quant_behavioral_decode"
+        c
+        for c in all_pass_cmp["gates"]["per_model"]["cand"]["checks"]
+        if c["gate"] == "require_quant_behavioral_decode"
     )
     assert pass_qb["status"] == "pass"
     for tier in ("BF16", "FP8", "AWQ", "GGUF:Q4_K_M", "MLX", "ONNX"):

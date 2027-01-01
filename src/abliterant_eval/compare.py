@@ -3546,9 +3546,7 @@ def _attach_quant_runs(
 
         if target.is_dir():
             if not explicit_tier:
-                raise ValueError(
-                    f"--quant-runs directory {target} requires an explicit tier prefix: `label:TIER=path`"
-                )
+                raise ValueError(f"--quant-runs directory {target} requires an explicit tier prefix: `label:TIER=path`")
             runs[label]["quant_behavioral"].append(
                 _summarize_quant_run_dir(
                     label,
@@ -5943,7 +5941,9 @@ def _collect_fidelity_provenance_errors(
                         )
                     if is_hash(run_weights) and fw != run_weights:
                         tier_tag = entry.get("quant_tier")
-                        norm_tier = _canonical_quant_tier(tier_tag) if isinstance(tier_tag, str) and tier_tag.strip() else None
+                        norm_tier = (
+                            _canonical_quant_tier(tier_tag) if isinstance(tier_tag, str) and tier_tag.strip() else None
+                        )
                         is_separate_quant_tier = (
                             norm_tier is not None
                             and norm_tier != "BF16"
@@ -5963,8 +5963,10 @@ def _collect_fidelity_provenance_errors(
                                 f"Run {label!r}: fidelity report {src!r} weights_sha256 ({fw[:12]}) "
                                 f"does not match run manifest weights_sha256 ({run_weights[:12]})"
                             )
-            elif strict_provenance and (has_top_metrics or not has_quants) and not (
-                isinstance(incomplete_quants, list) and incomplete_quants
+            elif (
+                strict_provenance
+                and (has_top_metrics or not has_quants)
+                and not (isinstance(incomplete_quants, list) and incomplete_quants)
             ):
                 ollama_binds_run = is_hash(ollama_w) and is_hash(run_weights) and ollama_w == run_weights
                 if not ollama_binds_run:
@@ -10621,7 +10623,9 @@ def _verify_comparison_json(
                     gate_errors.append(
                         f"candidate {cand!r}: release gates failed ({', '.join(failed_names) or 'no passing checks'})"
                     )
-        _record("release_gates", not gate_errors, "; ".join(gate_errors) if gate_errors else "all candidate gates passed")
+        _record(
+            "release_gates", not gate_errors, "; ".join(gate_errors) if gate_errors else "all candidate gates passed"
+        )
 
     return {
         "valid": not errors,

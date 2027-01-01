@@ -1910,9 +1910,7 @@ def verify_calibration_report(
         if rec_sec_sha is not None and not is_hash(rec_sec_sha):
             raise ValueError(f"{target}: calibration report has invalid security_canaries_sha256 ({rec_sec_sha!r})")
         if rec_sec_passed is not None and type(rec_sec_passed) is not bool:
-            raise ValueError(
-                f"{target}: calibration report has invalid security_canaries_passed ({rec_sec_passed!r})"
-            )
+            raise ValueError(f"{target}: calibration report has invalid security_canaries_passed ({rec_sec_passed!r})")
         for counter_key in ("content_filter_hits", "empty_responses", "rubric_inversions"):
             cval = doc.get(counter_key)
             if cval is not None and (type(cval) is not int or cval < 0):
